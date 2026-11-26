@@ -105,7 +105,7 @@ test('配置で左揃え・上下に整列し、前面へ・背面へは選ん�
   await x.press('Control+A');
   await menu(x, '#shape-align', '上下に整列');
   await clickShape(x, 'a');
-  await x.click('[data-action="shape-front"]');
+  await x.palette('#shape-front-menu', '最前面へ移動');
   assert.deepEqual((await saved(x)).shapes.map(q => q.id), ['b', 'c', 'a'], '最前面へ');
 });
 
@@ -180,10 +180,10 @@ test('画像も図形と同じ重なり順に入り、図形の前にも後ろ�
   assert.equal(await x.nameBox(), '図 1');
   assert.equal(await x.evaluate(() => document.querySelector('[data-tab="shape"]').textContent), '図の形式', '画像だけを選んだときは「図の形式」');
   await x.click('[data-tab="shape"]');
-  await x.click('[data-action="shape-front"]');
+  await x.palette('#shape-front-menu', '最前面へ移動');
   const s = await saved(x);
   assert.deepEqual([s.images, s.shapes.map(q => q.id)], [undefined, ['a', 'p']], '最前面へ：画像が図形の前に');
-  await x.click('[data-action="shape-rot-right"]');
+  await x.palette('#shape-rotate', '右へ 90 度回転');
   assert.equal(find((await saved(x)).shapes, 'p').rot, 90, '画像も回せる');
   assert.equal(await x.evaluate(() => document.querySelectorAll('[data-picture="p"] .shape-handle').length), 8, '大きさの白い丸は8つ');
 });

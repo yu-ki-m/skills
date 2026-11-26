@@ -386,6 +386,14 @@ const SAMPLES = [
     back: w => assert.deepEqual(w.sheets[0].shapes, [{id: 'group-1', group: [{id: 'shape-1', shape: 'rect', x: 0, y: 0, w: 100, h: 40},
       {id: 'group-2', group: [{id: 'shape-2', shape: 'ellipse', x: 0, y: 0, w: 40, h: 40}, {id: 'shape-3', shape: 'triangle', x: 50, y: 10, w: 30, h: 30}], x: 120, y: 20, flipV: true}],
       rot: 20, flipH: true, r: 2, c: 1, x: 6, y: 4}])},
+  // Names of objects (Excel's 名前ボックス): a name given is written as the object's name and read back; an object without
+  // one is written with Excel's default (its kind and its number among the objects) and read back without a name.
+  {name: '図形・画像・グループの名前', covers: ['shape.name', 'image.name', 'group.name'],
+    book: () => bookOf({}, {assets: {logo: PNG}, sheet: {images: [{id: 'p', name: 'ロゴ', asset: 'logo', r: 1, c: 1, x: 0, y: 0, w: 40, h: 20}],
+      shapes: [{id: 'a', name: '受付の箱', shape: 'rect', r: 3, c: 1, x: 0, y: 0, w: 96, h: 44}, {id: 'b', shape: 'ellipse', r: 3, c: 4, x: 0, y: 0, w: 96, h: 44},
+        {id: 'g', name: '凡例', group: [{id: 'g1', shape: 'rect', x: 0, y: 0, w: 40, h: 20}, {id: 'g2', shape: 'rect', x: 60, y: 0, w: 40, h: 20}], r: 8, c: 1, x: 0, y: 0}]}}),
+    excel: x => assert.deepEqual(x.sheets[0].drawings.map(d => d.name), ['ロゴ', '受付の箱', '楕円 3', '凡例']),
+    back: w => { const s = w.sheets[0]; assert.deepEqual([s.images[0].name, s.shapes[0].name, s.shapes[1].name, s.shapes[2].name], ['ロゴ', '受付の箱', undefined, '凡例']); }},
   // A connector's ends are Excel's connections (stCxn, endCxn: the id of the shape and the index of its site), which
   // Excel keeps: moving a connected shape in Excel routes the connector again. A connector written without its route
   // (w, h of 0) is routed first, as the page shows it.

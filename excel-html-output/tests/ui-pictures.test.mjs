@@ -10,7 +10,8 @@ const PNG_1PX = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
 
 const pictures = x => x.evaluate(() => [...document.querySelectorAll('#pictures .picture')].map(el => {
   const r = el.getBoundingClientRect();
-  return {id: el.dataset.picture, picked: el.classList.contains('picked'), handle: !!el.querySelector('.picture-handle'), zIndex: el.style.zIndex,
+  // The handles of a chosen picture are in a frame of their own above every object (Excel draws them on top).
+  return {id: el.dataset.picture, picked: el.classList.contains('picked'), handle: !!document.querySelector(`.handle-frame[data-picture="${CSS.escape(el.dataset.picture)}"] .picture-handle`), zIndex: el.style.zIndex,
     left: r.left, top: r.top, width: r.width, height: r.height};
 }));
 

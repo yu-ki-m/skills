@@ -240,7 +240,7 @@ function drawingXml(w, s, pictureRels, ctx) {
   let n = 1;
   C.eachDrawing(s, p => ids.set(p.id, ++n));
   // The objects' names: the kind and a number, the object's place among all (as the page names them).
-  const name = p => attr((C.drawingKind(p) === 'group' ? 'グループ化' : C.drawingKind(p) === 'picture' ? '図' : p.textbox ? 'テキスト ボックス' : S.nameOf(p.shape)) + ' ' + (ids.get(p.id) - 1));
+  const name = p => attr(p.name ?? (C.drawingKind(p) === 'group' ? 'グループ化' : C.drawingKind(p) === 'picture' ? '図' : p.textbox ? 'テキスト ボックス' : S.nameOf(p.shape)) + ' ' + (ids.get(p.id) - 1));
   const xfrm = (p, x, y, wd, ht, group) => '<a:xfrm' + (p.rot ? ' rot="' + angle(p.rot) + '"' : '') + (p.flipH ? ' flipH="1"' : '') + (p.flipV ? ' flipV="1"' : '') + '>' +
     '<a:off x="' + emu(x) + '" y="' + emu(y) + '"/><a:ext cx="' + emu(wd) + '" cy="' + emu(ht) + '"/>' +
     (group ? '<a:chOff x="' + emu(x) + '" y="' + emu(y) + '"/><a:chExt cx="' + emu(wd) + '" cy="' + emu(ht) + '"/>' : '') + '</a:xfrm>';

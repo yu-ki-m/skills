@@ -30,9 +30,9 @@
   const FIELDS={book:['schema','id','revision','title','activeSheet','defaultStyle','view','assets','sheets'],
     sheet:['id','name','rows','cols','cells','merges','colWidths','rowHeights','freeze','gridlines','images','shapes','defaultStyle'],
     cell:['t','v','f','s','link'],view:['zoom','active','selection','scrollTop','scrollLeft'],freeze:['rows','cols'],
-    range:['r1','c1','r2','c2'],image:['id','asset','r','c','x','y','w','h','rot','flipH','flipV','bind'],
-    shape:['id','shape','r','c','x','y','w','h','rot','flipH','flipV','adj','textbox','text','textLink','bind','from','to','s'],
-    group:['id','group','r','c','x','y','rot','flipH','flipV'],connection:['id','site'],
+    range:['r1','c1','r2','c2'],image:['id','name','asset','r','c','x','y','w','h','rot','flipH','flipV','bind'],
+    shape:['id','name','shape','r','c','x','y','w','h','rot','flipH','flipV','adj','textbox','text','textLink','bind','from','to','s'],
+    group:['id','name','group','r','c','x','y','rot','flipH','flipV'],connection:['id','site'],
     shapeStyle:['fill','line','lineWidth','lineDash','headEnd','tailEnd','font','size','bold','italic','underline','strike','color','align','valign','shadow','glow','softEdge','reflection']};
   const clone = value => JSON.parse(JSON.stringify(value));
   // A key of the object itself: toString or constructor, which every object has, are not style keys.
@@ -312,8 +312,13 @@
     L.colX=c=>xs[Math.max(0,Math.min(s.cols,c))];L.rowY=r=>ys[Math.max(0,Math.min(s.rows,r))];
     return L;
   }
-  /** Anchors p (an object at the top of s) with its box's top left at (left, top) of the sheet. */
-  function anchorAt(s,p,left,top){let c=0,x=Math.max(0,left),r=0,y=Math.max(0,top);
+  /**
+   * Anchors p (an object at the top of s) with its box's top left at (left, top) of the sheet. What stays on the sheet
+   * is the box Excel places the object with (boundBox: for one turned by about a quarter, its box turned), so the
+   * object's own box may go over the top or left edge: x or y below 0 in the first row or column (Excel reports such a
+   * shape's Top below 0). A box past the edge is moved onto the sheet.
+   */
+  function anchorAt(s,p,left,top){const z=drawingSize(p),b=boundBox(p,left,top,z.w,z.h);left-=Math.min(0,b.l);top-=Math.min(0,b.t);let c=0,x=left,r=0,y=top;
     while(c<s.cols-1&&x>=width(s,c)){x-=width(s,c);c++;}while(r<s.rows-1&&y>=height(s,r)){y-=height(s,r);r++;}
     p.c=c;p.r=r;p.x=round2(Math.min(20000,x));p.y=round2(Math.min(20000,y));}
   /** The box of f's object as seen on the sheet, {l, t, r, b} (or in the coordinates of matrix m given). */
@@ -323,6 +328,10 @@
   const parentMatrix=(L,f)=>f.parent?L.get(f.parent.id).m:S.mat.id;
   /** The box of f's object in its group's box, as {l, t, r, b}: what it covers there, turned. */
   const boxInParent=(L,f)=>seenBox(f,S.mat.box(f.left,f.top,f.w,f.h,f.item.rot||0,!!f.item.flipH,!!f.item.flipV));
+  /** Excel's name for an object without one: its kind and n, its place among the sheet's objects (図 1, 楕円 3). */
+  function defaultDrawingName(p,n){const k=drawingKind(p);return (k==='group'?'グループ化':k==='picture'?'図':p.textbox?'テキスト ボックス':S.nameOf(p.shape))+' '+n;}
+  /** The name of each object of s: its own, or the default from its place. A Map from id to name. */
+  function drawingNames(s){const out=new Map();let n=0;eachDrawing(s,p=>{n++;out.set(p.id,p.name||defaultDrawingName(p,n));});return out;}
   /** The object with id: {item, parent, list (the array it is in)}, or null. */
   function findDrawing(s,id){let out=null;eachDrawing(s,(p,parent)=>{if(!out&&p.id===id)out={item:p,parent,list:parent?parent.group:(s.images||[]).includes(p)?s.images:s.shapes};});return out;}
   function setOwn(p,k,v){if(v)p[k]=v;else delete p[k];}
@@ -493,7 +502,8 @@
       // from the group's top left.
       const placeCheck=(p,where,top)=>{
         if(top){if(!integer(p.r,0,s.rows-1)||!integer(p.c,0,s.cols-1)) fail(where+' の r・c（左上を置くセルの行と列。0 から数える）');
-          if(![p.x,p.y].every(v=>Number.isFinite(v)&&v>=0&&v<=20000)) fail(where+' の x・y（そのセルの左上からの位置。0〜20000 px）');}
+          const edge=()=>{try{const z=drawingSize(p);return boundBox(p,p.x,p.y,z.w,z.h);}catch(e){return null;}},out=p.x<0||p.y<0?edge():null;
+          if(![p.x,p.y].every(v=>Number.isFinite(v)&&v>=-20000&&v<=20000)||p.x<0&&(p.c!==0||!(out?.l>=-0.01))||p.y<0&&(p.r!==0||!(out?.t>=-0.01))) fail(where+' の x・y（そのセルの左上からの位置。0〜20000 px。1行目・A列では、Excelが置く箱（45°〜135°回したものは回した後の箱）がシートの中にあれば、負でもよい）');}
         else{if(p.r!==undefined||p.c!==undefined) fail(where+' の r・c（グループの中の図形には書かない。x・y がグループの左上からの位置）');
           if(![p.x,p.y].every(v=>Number.isFinite(v)&&v>=-20000&&v<=20000)) fail(where+' の x・y（グループの左上からの位置。px）');}
         if(p.rot!==undefined&&!(Number.isFinite(p.rot)&&p.rot>=0&&p.rot<360)) fail(where+'.rot（右回りの角度。0 以上 360 未満）');
@@ -503,6 +513,7 @@
         const kind=drawingKind(p);count.all++;
         if(typeof p.id!=='string'||!p.id||seen.has(p.id)) fail(where+'.id（空でない文字。同じシートの画像・図形・グループと重ならない）');
         seen.add(p.id);
+        if(p.name!==undefined&&!(typeof p.name==='string'&&p.name.trim()&&p.name.length<=255)) fail(where+'.name（名前。1〜255文字）');
         if(kind==='group'){
           fields('group',p,where+'.');placeCheck(p,where,top);
           if(p.group.length<2) fail(where+'.group（グループには図形や画像を2つ以上入れる）');
@@ -510,7 +521,7 @@
           p.group.forEach((c,i)=>drawingCheck(c,where+'.group['+i+']',false,depth+1));return;}
         if(kind==='picture'){count.pictures++;
           fields('image',p,where+'.');placeCheck(p,'画像 '+where,top);
-          if(!p.asset||![p.w,p.h].every(v=>Number.isFinite(v)&&v>=4&&v<=10000)) fail('画像 '+p.id+'（asset と、4〜10000 px の w・h）');
+          if(!p.asset||![p.w,p.h].every(v=>Number.isFinite(v)&&v>=0&&v<=10000)) fail('画像 '+p.id+'（asset と、0〜10000 px の w・h）');
           if(!assetsDetached&&!(w.assets&&Object.prototype.hasOwnProperty.call(w.assets,p.asset))) fail('画像の中身がありません '+p.id);
           bindCheck(p,where,'SVG ');
           if(p.bind!==undefined&&!assetsDetached&&!isSvg(w.assets[p.asset]))fail(where+'.bind（bind は SVG の画像にだけ書ける）');
@@ -1198,6 +1209,6 @@
     fontCharset,cssUnescape,parseDecls,parseRules,cssHex,formatFromMso,borderFromCss,styleFromDecls,valueFromDisplay,clone,esc,colName,addr,coord,rect,range,within,overlap,same,each,get,style,mergeAt,expanded,validate,expand,cautions,borderConflicts,width,height,infer,raw,isErr,calculate,evalFormula,display,css,mapRefs,sheetName,shiftFormula,rangeData,clipboard,markdown,parseTSV,paste,
     isSvg,pictureSrc,svgInfo,pictureProblem,findText,findMatcher,findCells,findNext,replaceText,replaceCell,mapSvgText,bindText,boundSvg,svgBindNames,
     SHAPES:S,shapeStyleProblem,cellRefProblem,shapeText,textBindNames,
-    drawingKind,drawings,setDrawings,eachDrawing,drawingSize,drawingLayout,anchorAt,seenBox,boxInParent,findDrawing,placeDrawings,groupDrawings,ungroupDrawing,
+    drawingKind,drawings,setDrawings,eachDrawing,defaultDrawingName,drawingNames,isQuarter,boundBox,drawingSize,drawingLayout,anchorAt,seenBox,boxInParent,findDrawing,placeDrawings,groupDrawings,ungroupDrawing,
     removeDrawings,unlinkMissing,reorderDrawings,scaleDrawing,alignDrawings,sitesOf,siteOf,rerouteConnectors,fitConnectors,isQuarter};
 });

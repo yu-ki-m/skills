@@ -71,9 +71,9 @@ test('フォント・サイズ・文字色・塗りつぶし・塗りなし・�
   const x = await env.open(t, book);
   await x.clickCell('B4');
   await x.setControl('font', 'Meiryo');
-  await x.setControl('font-size', '16');
-  await x.setControl('font-color', '#c00000');
-  await x.setControl('fill-color', '#fce4d6');
+  await x.typeInto('#font-size', '16');
+  await x.palette('#font-color-menu', '濃い赤');
+  await x.palette('#fill-color-menu', 'オレンジ、アクセント 2、白 + 基本色 80%');
   await x.setControl('align', 'center');
   await x.setControl('valign', 'top');
   await x.click('[data-style="wrap"]');
@@ -85,7 +85,7 @@ test('フォント・サイズ・文字色・塗りつぶし・塗りなし・�
   assert.equal(cell.style.whiteSpace, 'pre-wrap');
   const s = (await x.cells()).B4.s;
   assert.deepEqual([s.font, s.size, s.color, s.fill, s.align, s.valign, s.wrap], ['Meiryo', 16, '#c00000', '#fce4d6', 'center', 'top', true]);
-  await x.click('#fill-none');
+  await x.palette('#fill-color-menu', '塗りつぶしなし');
   cell = await x.cell('B4');
   assert.equal(cell.style.backgroundColor, 'rgba(0, 0, 0, 0)', '塗りなしのセルは透明で、後ろのシートの白が見える');
   assert.equal((await x.cells()).B4.s.fill, 'none', '白で塗るのではなく「塗りなし」になる（Excelで枠線が消えないように）');
@@ -150,7 +150,7 @@ test('罫線の種類の一覧は、Excelに貼ったときの線の名前で、
   for (const [i, [line]] of options.entries()) {
     await x.clickCell(targets[i]);
     await x.setControl('border-line', line);
-    await x.setControl('border-color', '#000000');
+    await x.palette('#border-color', '黒、テキスト 1');
     await x.setControl('border', 'bottom');
     assert.equal(await x.dialog(), null, line + ' はエラーにならない');
   }
@@ -161,7 +161,7 @@ test('罫線の種類の一覧は、Excelに貼ったときの線の名前で、
 test('罫線の格子・外枠・下罫線・罫線なしは、選んだ範囲の決まった辺に線を引く', async t => {
   const x = await env.open(t, book);
   await x.setControl('border-line', '1px solid');
-  await x.setControl('border-color', '#000000');
+  await x.palette('#border-color', '黒、テキスト 1');
   const line = '1px solid #000000';
   const sides = s => ['borderTop', 'borderRight', 'borderBottom', 'borderLeft'].map(k => s[k] ?? 'none');
   await x.select('B20:C21');
@@ -190,7 +190,7 @@ test('隣り合うセルの境界の罫線は、画面では片方のセルの�
   assert.equal((await x.cell('C18')).inline.borderLeft, '');
   // A grid of borders: the shared edges are drawn once, not twice.
   await x.setControl('border-line', '1px solid');
-  await x.setControl('border-color', '#000000');
+  await x.palette('#border-color', '黒、テキスト 1');
   await x.select('B20:C21');
   await x.setControl('border', 'all');
   assert.equal((await x.cell('C20')).inline.borderLeft, '', '右隣の左の線は描かない');

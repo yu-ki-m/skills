@@ -160,7 +160,11 @@ function Open-Xlsx($xl) {
       if ($sh.Type -eq 6) { Add-Objects @(for ($i = 1; $i -le $sh.GroupItems.Count; $i++) { $sh.GroupItems.Item($i) }); continue }
       if (@(1, 9, 13, 17, 28) -notcontains $sh.Type) { continue }
       $o = [ordered]@{ name = $sh.Name; type = $sh.Type; picture = ($sh.Type -eq 13 -or $sh.Type -eq 28); left = $sh.Left; top = $sh.Top; width = $sh.Width; height = $sh.Height
-        rotation = $sh.Rotation; flipH = $sh.HorizontalFlip; flipV = $sh.VerticalFlip; text = $(try { $sh.TextFrame2.TextRange.Text } catch { $null }) }
+        rotation = $sh.Rotation; flipH = $sh.HorizontalFlip; flipV = $sh.VerticalFlip; text = $(try { $sh.TextFrame2.TextRange.Text } catch { $null })
+        # Its fill and line as Excel draws them: the colour (BGR, as Excel gives it) or 'none', and the line's weight (pt).
+        fill = $(try { if ($sh.Fill.Visible -eq -1) { Num $sh.Fill.ForeColor.RGB } else { 'none' } } catch { $null })
+        line = $(try { if ($sh.Line.Visible -eq -1) { Num $sh.Line.ForeColor.RGB } else { 'none' } } catch { $null })
+        lineWeight = $(try { if ($sh.Line.Visible -eq -1) { $sh.Line.Weight } else { $null } } catch { $null }) }
       if ($sh.Connector) {
         $cf = $sh.ConnectorFormat
         if ($cf.BeginConnected) { $o.from = [ordered]@{ name = $cf.BeginConnectedShape.Name; site = $cf.BeginConnectionSite } }

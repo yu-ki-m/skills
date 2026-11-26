@@ -686,14 +686,17 @@ function readSheet(parts, book, info, index, report) {
     let left = at.x + at.dx, top = at.y + at.dy;
     for (let c = 0; c < at.c; c++) left += C.width(sheet, c);
     for (let r = 0; r < at.r; r++) top += C.height(sheet, r);
-    left = Math.max(0, left); top = Math.max(0, top);
+    const z = C.drawingSize(item), b = C.boundBox(item, left, top, z.w, z.h);
+    left -= Math.min(0, b.l); top -= Math.min(0, b.t);
     let c = 0, r = 0;
     while (c < cols - 1 && left >= C.width(sheet, c)) left -= C.width(sheet, c++);
     while (r < rows - 1 && top >= C.height(sheet, r)) top -= C.height(sheet, r++);
-    Object.assign(item, {r, c, x: Math.round(Math.min(20000, left)), y: Math.round(Math.min(20000, top))});
+    const whole = v => v < 0 ? Math.ceil(v) : Math.round(Math.min(20000, v)); // below 0 rounds toward the sheet
+    Object.assign(item, {r, c, x: whole(left), y: whole(top)});
     placed.push(item);
   }
   C.setDrawings(sheet, placed);
+  {let n = 0; C.eachDrawing(sheet, p => { n++; if (p.name === C.defaultDrawingName(p, n) || p.name !== undefined && !(p.name.trim() && p.name.length <= 255)) delete p.name; });}
   C.unlinkMissing(sheet);
   return {sheet, notes, view: out2, tabSelected: view?.attrs.tabSelected === '1'};
 }
@@ -776,6 +779,7 @@ function readObject(el, ctx, anchorExt, top = false) {
     } else ctx.other++;
   }
   if (obj && cNvPr?.attrs.id) ctx.ids.set(cNvPr.attrs.id, obj.item.id);
+  if (obj && cNvPr?.attrs.name) obj.item.name = cNvPr.attrs.name;
   return obj;
 }
 // A group: its objects with their places from its child coordinates (chOff), scaled by its size against them (ext /

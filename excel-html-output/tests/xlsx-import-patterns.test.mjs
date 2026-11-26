@@ -385,8 +385,9 @@ test('画像は、セルからのずれで置いた画像・絶対位置の画�
     'xl/media/image1.png': media.png, 'xl/media/image2.jpg': media.jpg, 'xl/media/image3.emf': media.emf, 'xl/media/image4.gif': media.gif,
   }}));
   const {workbook: w} = result;
-  assert.deepEqual(w.sheets[0].images, [{id: 'pic-1', asset: 'img-1', r: 2, c: 1, x: 2, y: 1, w: 100, h: 50}, {id: 'pic-2', asset: 'img-1', r: 4, c: 2, x: 56, y: 0, w: 50, h: 50},
-    {id: 'pic-3', asset: 'img-2', r: 0, c: 4, x: 0, y: 0, w: 30, h: 30, rot: 90}, {id: 'pic-4', asset: 'img-3', r: 0, c: 9, x: 0, y: 0, w: 20, h: 20}], '同じ画像の中身は、1つの画像データを使う');
+  // The names Excel gave the pictures (図 2 ...) come with them, as the name box shows them in Excel.
+  assert.deepEqual(w.sheets[0].images, [{id: 'pic-1', name: '図 2', asset: 'img-1', r: 2, c: 1, x: 2, y: 1, w: 100, h: 50}, {id: 'pic-2', name: '図 3', asset: 'img-1', r: 4, c: 2, x: 56, y: 0, w: 50, h: 50},
+    {id: 'pic-3', name: '図 4', asset: 'img-2', r: 0, c: 4, x: 0, y: 0, w: 30, h: 30, rot: 90}, {id: 'pic-4', name: '図 9', asset: 'img-3', r: 0, c: 9, x: 0, y: 0, w: 20, h: 20}], '同じ画像の中身は、1つの画像データを使う');
   assert.deepEqual(w.assets, {'img-1': 'data:image/png;base64,' + media.png.toString('base64'), 'img-2': 'data:image/jpeg;base64,' + media.jpg.toString('base64'),
     'img-3': 'data:image/gif;base64,' + media.gif.toString('base64')});
   for (const text of ['画像の切り抜きは移せないので、元の画像全体を表示した', '画像 1 個は、HTMLで扱えない形式（EMF・BMPなど）なので移せなかった',

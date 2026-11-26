@@ -47,7 +47,9 @@ test('pictures need real image data and stay inside the sheet',()=>{const w=make
   assert.doesNotThrow(()=>C.validate(w,{assetsDetached:true}),'the editor keeps the data apart while editing');
   w.assets={a1:png};C.validate(w);
   for(const bad of ['data:image/svg+xml;base64,PHN2Zz4=','data:text/html;base64,PGI+','data:image/png;base64,<script>','javascript:alert(1)']){w.assets={a1:bad};assert.throws(()=>C.validate(w),/画像データ/,bad);}
-  w.assets={a1:png};for(const patch of [{r:30},{c:15},{w:2},{x:-1},{id:''}]){s.images=[{id:'p1',asset:'a1',r:2,c:3,x:5,y:6,w:120,h:80,...patch}];assert.throws(()=>C.validate(w),/画像/,JSON.stringify(patch));}});
+  w.assets={a1:png};assert.doesNotThrow(()=>{s.images=[{id:'p1',asset:'a1',r:2,c:3,x:5,y:6,w:2,h:0}];C.validate(w);},'a picture made 2px wide on the page is kept');
+  for(const patch of [{name:''},{name:'x'.repeat(256)}]){s.images=[{id:'p1',asset:'a1',r:2,c:3,x:5,y:6,w:120,h:80,...patch}];assert.throws(()=>C.validate(w),/名前/,JSON.stringify(patch));}
+  for(const patch of [{r:30},{c:15},{w:-1},{h:10001},{x:-1},{c:0,x:-1},{id:''}]){s.images=[{id:'p1',asset:'a1',r:2,c:3,x:5,y:6,w:120,h:80,...patch}];assert.throws(()=>C.validate(w),/画像/,JSON.stringify(patch));}});
 // SVGの画像は、SVGのファイルの文字のまま持つ。ブラウザーは <img> で描くのでスクリプトは動かないが、状態テキストやxlsxに入って
 // ほかで開かれることがあるので、スクリプト・外への参照・アニメーションを含むもの、XMLとして読めないものは受け付けない。
 const SVG_NS='xmlns="http://www.w3.org/2000/svg"';
@@ -150,11 +152,11 @@ test('validate refuses fields the book does not have, at every level, and says w
 test('validate accepts a book that uses every listed field',()=>{const w=pictureBook(),s=w.sheets[0];
   Object.assign(w,{defaultStyle:{size:10},view:{zoom:110,active:[1,1],selection:{r1:1,c1:1,r2:2,c2:2},scrollTop:0,scrollLeft:0}});
   Object.assign(s,{gridlines:false,defaultStyle:{fill:'#fff2cc'},cells:{A1:{t:'s',v:'x',s:{bold:true},link:'https://example.com/'},A2:{t:'n',v:1},A3:{t:'b',v:true},B1:{t:'f',f:'=A2'}}});
-  w.assets.a='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text>{{v}}</text></svg>';Object.assign(s.images[0],{bind:{v:'A2'},rot:10,flipH:true,flipV:false});
-  s.shapes=[{id:'sh',shape:'roundRect',r:1,c:1,x:2,y:3,w:120,h:60,rot:15,flipH:true,flipV:false,adj:{adj:20000},textbox:false,text:'{{v}} 件',textLink:'A2',bind:{v:'A2'},
+  w.assets.a='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text>{{v}}</text></svg>';Object.assign(s.images[0],{name:'ロゴ',bind:{v:'A2'},rot:10,flipH:true,flipV:false});
+  s.shapes=[{id:'sh',name:'受付の箱',shape:'roundRect',r:1,c:1,x:2,y:3,w:120,h:60,rot:15,flipH:true,flipV:false,adj:{adj:20000},textbox:false,text:'{{v}} 件',textLink:'A2',bind:{v:'A2'},
     s:{fill:'none',line:'#c00000',lineWidth:2,lineDash:'dash',headEnd:'none',tailEnd:'triangle',font:'Meiryo',size:12,bold:true,italic:false,underline:false,strike:false,color:'#000000',align:'center',valign:'middle',
       shadow:'outerBottomRight',glow:{color:'#4472c4',size:5,transparency:0.6},softEdge:2.5,reflection:{transparency:0.5,size:55,distance:0,blur:0.5}}},
-    {id:'g',group:[{id:'g1',shape:'rect',x:0,y:0,w:40,h:20},{id:'g2',shape:'ellipse',x:60,y:0,w:40,h:20}],r:5,c:1,x:0,y:0,rot:20,flipH:false,flipV:true},
+    {id:'g',name:'凡例',group:[{id:'g1',shape:'rect',x:0,y:0,w:40,h:20},{id:'g2',shape:'ellipse',x:60,y:0,w:40,h:20}],r:5,c:1,x:0,y:0,rot:20,flipH:false,flipV:true},
     {id:'k',shape:'bentConnector3',r:3,c:1,x:0,y:0,w:50,h:30,from:{id:'sh',site:3},to:{id:'g2',site:0}}];
   const used={book:w,sheet:s,cell:{...s.cells.A1,...s.cells.B1},view:w.view,freeze:s.freeze,range:s.merges[0],image:s.images[0],shape:{...s.shapes[0],...s.shapes[2]},shapeStyle:s.shapes[0].s,
     group:s.shapes[1],connection:s.shapes[2].from};

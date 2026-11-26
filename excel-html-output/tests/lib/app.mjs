@@ -9,6 +9,8 @@ import {pathToFileURL} from 'node:url';
 import {launch} from './browser.mjs';
 import {buildBook, Core, removeDir, tempDir} from './workbook.mjs';
 
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+
 const INIT_SCRIPT = `(() => {
   const store = {items: [], writes: 0, legacy: [], denyRead: false, denyWrite: false};
   const fake = {
@@ -240,6 +242,67 @@ export class ExcelPage {
     }, id, value);
   }
 
+  /** Waits until the page has drawn twice (what an input or change handler started is then on screen). */
+  frames() { return this.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))); }
+
+  /** Clicks the item of the open menu whose text is label (or whose name, for a swatch or a gallery picture, is label). */
+  async clickMenuItem(label) {
+    const point = await this.evaluate(label => {
+      const b = [...document.querySelectorAll('#popup-menu button')].find(b => b.getClientRects().length && (b.querySelector('.label')?.textContent === label || b.getAttribute('aria-label') === label));
+      if (!b) return null;
+      const r = b.getBoundingClientRect();
+      return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+    }, label);
+    if (!point) throw new Error(`開いたメニューに「${label}」がありません`);
+    await this.page.mouse.move(point.x, point.y);
+    await this.page.click(point);
+  }
+
+  /** Opens a palette with its ▾ button and clicks a colour (its name, as Excel's tooltip) or an item (塗りつぶしなし...). */
+  async palette(menuButton, name) {
+    await this.click(menuButton);
+    await this.clickMenuItem(name);
+  }
+
+  /**
+   * その他の色: opens the browser's own colour picker from a palette (menuButton), moves its colour with ↓ and then →, keys
+   * presses in all (Chrome sends input as the colour changes, as for a drag in it), and closes it the way people do: by clicking a cell
+   * (an address), another element (a selector), or with Enter. Chrome sends change only after that click. Returns the
+   * colour the picker ended on.
+   */
+  async pickOtherColor(menuButton, {keys = 8, close = 'Enter'} = {}) {
+    await this.click(menuButton);
+    await this.clickMenuItem('その他の色...');
+    await pause(400);
+    const start = await this.value('color-more');
+    // ↓ for the first half (white, where a fill with none starts, does not move with →), then →. One press moves the
+    // picker's ring by a pixel, which near white may not change the #rrggbb, so several are pressed.
+    for (let i = 0; i < keys; i++) { await this.page.press(i < keys / 2 ? 'ArrowDown' : 'ArrowRight'); await pause(80); }
+    await this.frames();
+    const value = await this.value('color-more');
+    if (value === start) throw new Error(`色の小窓の色が ${start} から動きませんでした`);
+    if (close === 'Enter') await this.page.press('Enter');
+    else if (/^[A-Z]+[1-9]\d*$/.test(close)) await this.clickCell(close);
+    else await this.click(close, {hitCheck: false});
+    await pause(100);
+    await this.frames();
+    return value;
+  }
+
+  /**
+   * Types into a box of the ribbon or the pane as people do (click it, select what is there, type) and leaves it with
+   * Enter or Tab, or by clicking a cell (an address) or another element (a selector); Chrome sends change on leaving.
+   */
+  async typeInto(selector, text, {leave = 'Enter'} = {}) {
+    await this.click(selector);
+    await this.press('Control+A');
+    await this.type(String(text));
+    if (leave === 'Enter' || leave === 'Tab') await this.press(leave);
+    else if (/^[A-Z]+[1-9]\d*$/.test(leave)) await this.clickCell(leave);
+    else await this.click(leave, {hitCheck: false});
+    await this.frames();
+  }
+
   /** The open dialog as {id, title, body, input}, or null. */
   dialog() {
     return this.evaluate(() => {
@@ -297,12 +360,15 @@ export class ExcelPage {
    * reads it (assets/core.js readStateText): {raw, state, book, sheet(id)}.
    */
   async state() {
-    const raw = await this.evaluate(() => {
+    // The dialog's close event comes after close() (a task later), and the page then gives the focus back to the sheet;
+    // waiting for it keeps that from taking the focus from what the test does next (typing into the name box).
+    const raw = await this.evaluate(() => new Promise(resolve => {
+      const dialog = document.getElementById('handoff-dialog');
       document.getElementById('handoff').click();
       const text = document.getElementById('handoff-text').value;
-      document.getElementById('handoff-dialog').close();
-      return text;
-    });
+      dialog.addEventListener('close', () => setTimeout(() => resolve(text), 0), {once: true});
+      dialog.close();
+    }));
     const state = Core.readStateText(raw);
     const book = state.workbook;
     return {raw, state, book, sheet: (id = book.activeSheet) => book.sheets.find(s => s.id === id)};

@@ -164,12 +164,21 @@ def check_sheet(workbook, sheet, info, source_notes=None, drawings=None):
                 '左右反転': got['flipH'] != 0, '上下反転': got['flipV'] != 0}
         if want_obj.get('text') is not None:
             want['文字'], have['文字'] = want_obj['text'], (got.get('text') or '').replace('\r\n', '\n').replace('\r', '\n')
+        if want_obj.get('name') is not None and 'name' in got:
+            want['名前'], have['名前'] = want_obj['name'], got['name']
+        if 'fill' in want_obj and 'fill' in got:
+            # Excel gives a colour as one number, blue first (BGR).
+            colour = lambda v: v if v in ('none', None) else '#%02x%02x%02x' % (v & 255, (v >> 8) & 255, (v >> 16) & 255)
+            want['塗り'], have['塗り'] = want_obj['fill'], colour(got['fill'])
+            want['枠線'], have['枠線'] = want_obj['line'], colour(got['line'])
+            if want_obj['line'] != 'none':
+                want['枠線の太さ'], have['枠線の太さ'] = want_obj['lineWidth'], got.get('lineWeight')
         for end in ('from', 'to'):
             label = '始点のつながり' if end == 'from' else '終点のつながり'
             link, made = want_obj.get(end), got.get(end)
             want[label] = [link['index'] + 1, link['site']] if link else None
             have[label] = [names[made['name']] + 1 if made['name'] in names else made['name'], made['site']] if made else None
-        tolerance = {'左': POSITION_TOLERANCE, '上': POSITION_TOLERANCE, '幅': SIZE_TOLERANCE, '高さ': SIZE_TOLERANCE, '回転': 0.5}
+        tolerance = {'左': POSITION_TOLERANCE, '上': POSITION_TOLERANCE, '幅': SIZE_TOLERANCE, '高さ': SIZE_TOLERANCE, '回転': 0.5, '枠線の太さ': 0.05}
         bad = [k for k in want if (min(abs(want[k] - have[k]), 360 - abs(want[k] - have[k])) > tolerance[k] if k == '回転' else
                                    abs(want[k] - have[k]) > tolerance[k] if k in tolerance else want[k] != have[k])]
         # A connector connected to shapes in columns or rows the page sizes otherwise (told above) is routed again between

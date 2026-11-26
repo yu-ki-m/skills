@@ -17,7 +17,9 @@ const turned = blankBook({sheet: {shapes: [{id: 'a', shape: 'rect', r: 6, c: 3, 
 const shapes = x => x.evaluate(() => [...document.querySelectorAll('#pictures .shape')].map(el => {
   const r = el.getBoundingClientRect();
   return {id: el.dataset.shape, picked: el.classList.contains('picked'), text: el.querySelector('.shape-text')?.textContent ?? '', rotate: el.style.rotate,
-    left: r.left, top: r.top, width: r.width, height: r.height, handles: el.querySelectorAll('.shape-handle').length};
+    left: r.left, top: r.top, width: r.width, height: r.height,
+    // The handles of a chosen shape are in a frame of their own above every object (Excel draws them on top).
+    handles: document.querySelectorAll(`.handle-frame[data-shape="${CSS.escape(el.dataset.shape)}"] .shape-handle`).length};
 }));
 /** The shapes of the book, as handed to the AI. */
 const saved = async x => (await x.state()).sheet('main').shapes ?? [];
@@ -188,25 +190,25 @@ test('回転ハンドルで回し（Shift で 15° ずつ）、黄色い丸で�
   await x.page.drag(knob2, {x: centre.x + 100, y: centre.y - 80}, {modifiers: 8});
   assert.equal((await saved(x))[0].rot, 45, 'Shift では 15° ずつ');
   await x.click('[data-tab="shape"]');
-  await x.click('[data-action="shape-rot-left"]');
-  await x.click('[data-action="shape-rot-left"]');
+  await x.palette('#shape-rotate', '左へ 90 度回転');
+  await x.palette('#shape-rotate', '左へ 90 度回転');
   assert.equal((await saved(x))[0].rot, 225);
-  await x.click('[data-action="shape-rot-right"]');
+  await x.palette('#shape-rotate', '右へ 90 度回転');
   assert.equal((await saved(x))[0].rot, 315);
-  await x.click('[data-action="shape-flip-h"]');
+  await x.palette('#shape-rotate', '左右反転');
   const flipped = (await saved(x))[0];
   assert.deepEqual([flipped.rot, flipped.flipH], [45, true], '左右反転は見えている形を裏返すので、回転は逆向きになる（Excel と同じ）');
-  await x.click('[data-action="shape-flip-h"]');
-  await x.click('[data-action="shape-rot-left"]');
+  await x.palette('#shape-rotate', '左右反転');
+  await x.palette('#shape-rotate', '左へ 90 度回転');
   assert.equal((await saved(x))[0].rot, 225);
-  for (let i = 0; i < 3; i++) await x.click('[data-action="shape-rot-left"]');
+  for (let i = 0; i < 3; i++) await x.palette('#shape-rotate', '左へ 90 度回転');
   assert.equal((await saved(x))[0].rot, 315);
-  await x.click('[data-action="shape-rot-right"]');
-  await x.click('[data-action="shape-rot-right"]');
-  await x.click('[data-action="shape-rot-left"]');
-  await x.click('[data-action="shape-rot-left"]');
-  await x.click('[data-action="shape-flip-h"]');
-  await x.click('[data-action="shape-flip-h"]');
+  await x.palette('#shape-rotate', '右へ 90 度回転');
+  await x.palette('#shape-rotate', '右へ 90 度回転');
+  await x.palette('#shape-rotate', '左へ 90 度回転');
+  await x.palette('#shape-rotate', '左へ 90 度回転');
+  await x.palette('#shape-rotate', '左右反転');
+  await x.palette('#shape-rotate', '左右反転');
   assert.equal((await saved(x))[0].flipH, undefined);
 });
 
@@ -256,6 +258,40 @@ test('数式バーに =B2 と入れると、図形の文字がセル B2 の表�
   assert.equal((await shapes(x))[0].text, '受付', '図形の元の文字に戻る');
 });
 
+test('Excel の手順で図形の文字をセルに結ぶ: 数式バーに = を打ってからセルをクリックすると番地が入り、図形を選んだまま Enter で結ぶ', async t => {
+  const x = await env.open(t, book);
+  await choose(x, 'a');
+  await x.click('#formula');
+  await x.type('=');
+  await x.clickCell('B3');
+  assert.equal(await x.value('formula'), '=$B$3', 'クリックしたセルの番地（絶対参照）が入る');
+  assert.equal((await chosen(x)).id, 'a', '図形は選んだまま');
+  assert.equal(await x.activeElement(), 'formula', '数式バーで打ち続けられる');
+  await x.clickCell('B2');
+  assert.equal(await x.value('formula'), '=$B$2', 'もう一度クリックすると番地を入れ替える');
+  await x.press('Enter');
+  assert.equal((await saved(x))[0].textLink, 'B2');
+  assert.equal((await shapes(x))[0].text, '1,234.50');
+});
+
+test('図形の数式バーに =B3 と打って、Enter ではなく別のセルや図形をクリックして離れても、その図形に結ぶ', async t => {
+  const x = await env.open(t, book);
+  await choose(x, 'a');
+  await x.click('#formula');
+  await x.type('=B3 ');
+  await x.clickCell('F12');
+  assert.equal((await saved(x))[0].textLink, 'B3', '離れたクリックで確定する（打った内容が消えない）');
+  assert.equal(await x.activeCell(), 'F12');
+  assert.equal(await x.status(), '準備完了', '図形の選択が外れたことがステータスバーにも出る');
+  await choose(x, 'a');
+  await x.click('#formula');
+  await x.evaluate(() => { document.getElementById('formula').value = ''; });
+  await x.type('=B2');
+  await choose(x, 'l');
+  assert.equal((await saved(x))[0].textLink, 'B2', '別の図形をクリックしても、打っていた図形に結ぶ');
+  assert.equal((await saved(x))[1].textLink, undefined);
+});
+
 test('行を挿入すると図形と結び付けたセルが動き、結び付けたセルの行を削除すると #REF! になる', async t => {
   const x = await env.open(t, blankBook({sheet: {cells: {B5: {t: 's', v: '値'}}, shapes: [{id: 'a', shape: 'rect', r: 6, c: 2, x: 0, y: 0, w: 120, h: 40, textLink: 'B5'}]}}));
   await x.select('A2');
@@ -274,11 +310,11 @@ test('ホームのフォント・太字・文字色・配置・塗りつぶし�
   const x = await env.open(t, book);
   await choose(x, 'a');
   await x.click('[data-style="bold"]');
-  await x.setControl('font-size', '16');
-  await x.setControl('font-color', '#ff0000');
+  await x.typeInto('#font-size', '16');
+  await x.palette('#font-color-menu', '赤');
   await x.setControl('align', 'center');
   await x.setControl('valign', 'middle');
-  await x.setControl('fill-color', '#ffff00');
+  await x.palette('#fill-color-menu', '黄');
   assert.deepEqual((await saved(x))[0].s, {bold: true, size: 16, color: '#ff0000', align: 'center', valign: 'middle', fill: '#ffff00'});
   const look = await x.evaluate(() => { const t = document.querySelector('[data-shape="a"] .shape-text'), p = document.querySelector('[data-shape="a"] .shape-art path');
     return {weight: t.style.fontWeight, size: t.style.fontSize, align: t.style.textAlign, justify: t.style.justifyContent, fill: p.getAttribute('fill')}; });
@@ -292,19 +328,19 @@ test('「図形の書式」タブで、塗りと枠線、線の太さと種類�
   const x = await env.open(t, book);
   await choose(x, 'a');
   await x.click('[data-tab="shape"]');
-  await x.click('#shape-fill-none');
-  await x.setControl('shape-line', '#00b050');
+  await x.palette('#shape-fill-menu', '塗りつぶしなし');
+  await x.palette('#shape-line-menu', '緑');
   await x.setControl('shape-line-width', '3');
   await x.setControl('shape-line-dash', 'dash');
   assert.deepEqual((await saved(x))[0].s, {fill: 'none', line: '#00b050', lineWidth: 3, lineDash: 'dash'});
   assert.equal(await x.evaluate(() => document.getElementById('shape-head').disabled), true, '矢印は線だけ');
   await x.click('[data-action="shape-forward"]');
   assert.deepEqual((await saved(x)).map(p => p.id), ['l', 'a'], '前面へ');
-  await x.click('[data-action="shape-back"]');
+  await x.palette('#shape-back-menu', '最背面へ移動');
   assert.deepEqual((await saved(x)).map(p => p.id), ['a', 'l'], '最背面へ');
-  await x.click('[data-action="shape-flip-v"]');
+  await x.palette('#shape-rotate', '上下反転');
   assert.equal((await saved(x))[0].flipV, true);
-  await x.setControl('shape-width', '5.08');
+  await x.typeInto('#shape-width', '5.08');
   assert.equal((await saved(x))[0].w, 192, '5.08cm は 192px');
   await x.click('#shape-change');
   await x.click('#shape-gallery [title="矢印: 右"]');

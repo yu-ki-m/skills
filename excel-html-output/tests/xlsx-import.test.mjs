@@ -44,7 +44,7 @@ test('Excelの列幅・行の高さ・枠の固定・枠線・倍率・選択・
   assert.equal(w.sheets[1].gridlines, false);
   assert.equal(w.activeSheet, 's1');
   assert.deepEqual(w.view, {zoom: 120, active: [4, 1], selection: {r1: 4, c1: 1, r2: 4, c2: 1}});
-  assert.deepEqual(s.images, [{id: 'pic-1', asset: 'img-1', r: 13, c: 1, x: 8, y: 4, w: 120, h: 60}]);
+  assert.deepEqual(s.images, [{id: 'pic-1', name: '図 2', asset: 'img-1', r: 13, c: 1, x: 8, y: 4, w: 120, h: 60}], 'Excelの名前（図 2）のまま');
   assert.match(w.assets['img-1'], /^data:image\/png;base64,iVBOR/);
   assert.ok(s.rows >= 16 && s.cols >= 8, '値のある範囲より少し広く取る');
 });
@@ -189,7 +189,7 @@ test('このスキルで書き出したxlsxを読み込むと、元の表に戻�
 test('Excelに挿入して保存したSVGの画像は、ExcelのSVGの文字のまま、置いたセルからのずれと大きさで移す', () => {
   const {workbook: w, warnings} = fromXlsx(readFileSync(join(SKILL_ROOT, 'tests', 'fixtures', 'excel-svg.xlsx')), {name: 'excel-svg.xlsx'});
   const [picture] = w.sheets[0].images, svg = w.assets[picture.asset];
-  assert.deepEqual(picture, {id: 'pic-1', asset: 'img-1', r: 1, c: 1, x: 10, y: 4, w: 480, h: 160}, 'B2 から右へ10px、下へ4px。SVGの大きさ（360×120pt）');
+  assert.deepEqual(picture, {id: 'pic-1', name: 'グラフィックス 2', asset: 'img-1', r: 1, c: 1, x: 10, y: 4, w: 480, h: 160}, 'B2 から右へ10px、下へ4px。SVGの大きさ（360×120pt）。名前は Excel のもの');
   assert.match(svg, /^<svg /, '代わりのPNGでなく、SVGの文字を移す');
   assert.deepEqual(Core.svgInfo(svg).viewBox, [0, 0, 480, 160]);
   assert.ok(['受付', '検査', '出荷'].every(label => svg.includes(label)), 'SVGの中の文字');

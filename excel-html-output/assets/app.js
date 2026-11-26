@@ -23,10 +23,16 @@
  const error=e=>{say(e.message||String(e));void message('操作を完了できません',e.message||String(e));};
  function checkpoint(){return {book:C.clone(book),selected:{...selected},active:[...active],anchor:[...anchor],extent:[...extent]};}
  function syncView(){book.view={...book.view,zoom:book.view?.zoom??100,selection:{...selected},active:[...active],scrollTop:viewport.scrollTop,scrollLeft:viewport.scrollLeft};}
- function transaction(fn){commit();const before=checkpoint();try{fn();const s=sheet();C.rerouteConnectors(s,before.book.sheets.find(x=>x.id===s.id));active=[Math.min(s.rows-1,active[0]),Math.min(s.cols-1,active[1])];selected=C.rect([Math.min(s.rows-1,selected.r1),Math.min(s.cols-1,selected.c1)],[Math.min(s.rows-1,selected.r2),Math.min(s.cols-1,selected.c2)]);syncView();C.validate(book,{assetsDetached:true});if(JSON.stringify(before.book)!==JSON.stringify(book)){history.push(before);if(history.length>100)history.shift();future=[];}render();return true;}catch(e){book=before.book;selected=before.selected;active=before.active;anchor=before.anchor;extent=before.extent;render();error(e);return false;}}
+ function transaction(fn){commit();const before=checkpoint(),names=C.drawingNames(sheet()),at=book.activeSheet;try{fn();if(book.activeSheet===at)keepNames(sheet(),names);const s=sheet();C.rerouteConnectors(s,before.book.sheets.find(x=>x.id===s.id));active=[Math.min(s.rows-1,active[0]),Math.min(s.cols-1,active[1])];selected=C.rect([Math.min(s.rows-1,selected.r1),Math.min(s.cols-1,selected.c1)],[Math.min(s.rows-1,selected.r2),Math.min(s.cols-1,selected.c2)]);syncView();C.validate(book,{assetsDetached:true});if(JSON.stringify(before.book)!==JSON.stringify(book)){history.push(before);if(history.length>100)history.shift();future=[];}render();return true;}catch(e){book=before.book;selected=before.selected;active=before.active;anchor=before.anchor;extent=before.extent;render();error(e);return false;}}
  // Undo and redo can change the sheet in view (a sheet added or deleted); the sheet then shown opens with its active cell
  // in view, not where the other sheet was scrolled to.
- function undo(redo=false){commit();const from=redo?future:history,to=redo?history:future;if(!from.length)return;to.push(checkpoint());const state=from.pop(),other=state.book.activeSheet!==book.activeSheet;chosen=[];book=state.book;selected=state.selected;active=state.active;anchor=state.anchor;extent=state.extent;render();if(other){viewport.scrollTo(0,0);reveal(...active);}focusGrid();say(redo?'やり直しました':'元に戻しました');}
+ function undo(redo=false){commit();const from=redo?future:history,to=redo?history:future;if(!from.length)return;to.push(checkpoint());const state=from.pop(),other=state.book.activeSheet!==book.activeSheet,was=[...chosen],had=new Set();C.eachDrawing(sheet(),p=>had.add(p.id));
+   chosen=[];book=state.book;selected=state.selected;active=state.active;anchor=state.anchor;extent=state.extent;
+   if(!other){const back=C.drawings(sheet()).map(p=>p.id).filter(id=>!had.has(id));chosen=back.length?back:was.filter(id=>C.findDrawing(sheet(),id));}render();if(other){viewport.scrollTo(0,0);reveal(...active);}focusGrid();say(redo?'やり直しました':'元に戻しました');}
+ // The height of a cell's content: the row's height less its bottom border as the browser draws it. A border of bw css
+ // px is drawn floor(bw x zoom x screen scale) screen pixels wide, and at least one, so under 100% (zoom or screen scale)
+ // a 1px line is drawn wider than 1px; taking that from the content keeps the row at its height, under the drawings.
+ function cellInner(h,bw){const k=zoomFactor()*(window.devicePixelRatio||1),drawn=bw>0?(bw*k>=1?Math.floor(bw*k+1e-6):1)/k:0;return Math.max(0,h-Math.max(bw,drawn));}
  function used(s=sheet()){let r2=0,c2=0;for(const a of Object.keys(s.cells)){const [r,c]=C.coord(a);r2=Math.max(r2,r);c2=Math.max(c2,c);}for(const m of s.merges){r2=Math.max(r2,m.r2);c2=Math.max(c2,m.c2);}return {r1:0,c1:0,r2,c2};}
  // Excel's in-cell layout: text that does not fit spills into empty neighbours (gridlines under it vanish);
  // General numbers drop decimals, then go exponential; other numbers that do not fit show ####.
@@ -76,16 +82,16 @@
      for(let c=0;c<s.cols;c++){const a=C.addr(r,c),m=mergeMap.get(a),cw=C.width(s,c);if(m&&(m.r1!==r||m.c1!==c)){rowInfo[c]={merged:true};left+=cw;continue;}
        const cell=C.get(s,r,c),st=stAt(r,c),value=valueAt(r,c),label=C.display(value,st.numFmt),td=document.createElement('td');td.dataset.r=r;td.dataset.c=c;td.id='cell-'+a;td.setAttribute('role','gridcell');td.setAttribute('aria-label',a+(label?' '+label:''));td.title=cell.t==='f'?cell.f:label;
        td.style.cssText=C.css(st,value);const q=m||{r1:r,c1:c,r2:r,c2:c};C.each(q,(rr,cc)=>edges.set(C.addr(rr,cc),td));joinBorders(td,st,q,edges,own);let hh=C.height(s,r);if(m){td.rowSpan=m.r2-r+1;td.colSpan=m.c2-c+1;hh=0;for(let rr=r;rr<=m.r2;rr++)hh+=C.height(s,rr);}
-       const div=document.createElement('div');div.style.height=(hh-1)+'px';td._height=hh;div.style.justifyContent=st.valign==='top'?'flex-start':st.valign==='middle'?'center':'flex-end';const text=document.createElement('span');text.className='cell-text';text.textContent=shownText(label,st);if(st.wrap){text.style.whiteSpace='pre-wrap';text.style.overflowWrap='anywhere';}else text.style.whiteSpace='pre';div.append(text);td.append(div);rowInfo[c]={td,span:text,label:text.textContent,value,st,merged:!!m,frozen:c<(s.freeze?.cols||0),empty:cell.t!=='f'&&(cell.v===''||cell.v==null)};
+       const div=document.createElement('div');div.style.height=cellInner(hh,1)+'px';td._height=hh;div.style.justifyContent=st.valign==='top'?'flex-start':st.valign==='middle'?'center':'flex-end';const text=document.createElement('span');text.className='cell-text';text.textContent=shownText(label,st);if(st.wrap){text.style.whiteSpace='pre-wrap';text.style.overflowWrap='anywhere';}else text.style.whiteSpace='pre';div.append(text);td.append(div);rowInfo[c]={td,span:text,label:text.textContent,value,st,merged:!!m,frozen:c<(s.freeze?.cols||0),empty:cell.t!=='f'&&(cell.v===''||cell.v==null)};
        const fr=r<(s.freeze?.rows||0),fc=c<(s.freeze?.cols||0);if(fr||fc){td.style.position='sticky';td.style.zIndex=fr&&fc?'6':'4';if(st.fill==='none')td.style.backgroundColor='#fff';if(fr)td.style.top=top+'px';if(fc)td.style.left=left+'px';}if(cell.link)td.dataset.link=cell.link;tr.append(td);left+=cw;
      }layoutRow(s,rowInfo);body.append(tr);top+=C.height(s,r);
    }
    // A row is as tall as its height, as in Excel, also where a cell has a bottom border wider than the 1px gridline (its
    // own, or one handed to it by the cell below): the cell's content is that much lower.
-   for(const td of body.querySelectorAll('td')){const bw=parseFloat(td.style.borderBottomWidth);if(bw>1&&td._height)td.firstChild.style.height=Math.max(0,td._height-bw)+'px';}
+   for(const td of body.querySelectorAll('td')){const bw=parseFloat(td.style.borderBottomWidth);if(Number.isFinite(bw)&&bw!==1&&td._height)td.firstChild.style.height=cellInner(td._height,bw)+'px';}
    frag.append(body);grid.replaceChildren(frag);grid.style.width=(42+s.colWidths.reduce((_,v)=>_,0)+Array.from({length:s.cols},(_,c)=>C.width(s,c)).reduce((a,b)=>a+b,0))+'px';grid.classList.toggle('no-grid',s.gridlines===false);renderPictures();
    $('sheet-tabs').replaceChildren();for(const sh of book.sheets){const b=document.createElement('button');b.textContent=sh.name;b.dataset.sheet=sh.id;b.setAttribute('role','tab');b.setAttribute('aria-selected',String(sh.id===s.id));b.classList.toggle('active',sh.id===s.id);$('sheet-tabs').append(b);}
-   $('sheet-surface').style.zoom=(book.view?.zoom??100)/100;$('zoom').value=book.view?.zoom??100;$('zoom-label').textContent=(book.view?.zoom??100)+'%';
+   $('sheet-surface').style.zoom=(book.view?.zoom??100)/100;$('sheet-surface').style.setProperty('--hz',String(100/(book.view?.zoom??100)));$('zoom').value=book.view?.zoom??100;$('zoom-label').textContent=(book.view?.zoom??100)+'%';
    const clamp=p=>[Math.max(0,Math.min(s.rows-1,p[0])),Math.max(0,Math.min(s.cols-1,p[1]))];active=clamp(active);anchor=clamp(anchor);selected=C.selectionArea(s,C.rect(clamp([selected.r1,selected.c1]),clamp([selected.r2,selected.c2])));paintSelection();
    document.querySelectorAll('[data-action="undo"]').forEach(b=>b.disabled=!history.length);document.querySelectorAll('[data-action="redo"]').forEach(b=>b.disabled=!future.length);
    $('dirty-state').textContent=dirty()?'編集あり · AIへ書き出し':'書き出し済み / 元の状態';
@@ -101,7 +107,7 @@
    $('name-box').value=C.same(selected,C.rect(active))?C.addr(...active):C.addr(selected.r1,selected.c1)+':'+C.addr(selected.r2,selected.c2);$('formula').value=C.raw(C.get(sheet(),...active));
    // A cell aligned 標準 with an indent is drawn, copied and saved aligned left, and Excel makes such a cell 左揃え; the
    // ribbon shows it so too, which makes choosing 標準 there a change that takes the indent away.
-   const st=stAt(...active);$('font').value=st.font;$('font-size').value=st.size;$('font-color').value=st.color;$('fill-color').value=st.fill==='none'?'#ffffff':st.fill;$('align').value=st.align==='general'&&st.indent>0?'left':st.align;$('valign').value=st.valign;$('number-format').value=st.numFmt;$('column-width').value=C.width(sheet(),active[1]);$('row-height').value=C.height(sheet(),active[0]);
+   for(const el of document.querySelectorAll(CELL_ONLY+','+TEXT_FORMATS))el.disabled=false;const st=stAt(...active);show('font',st.font);show('font-size',st.size);show('align',st.align==='general'&&st.indent>0?'left':st.align);show('valign',st.valign);show('number-format',st.numFmt);show('column-width',C.width(sheet(),active[1]));show('row-height',C.height(sheet(),active[0]));
    document.querySelectorAll('[data-style]').forEach(b=>b.setAttribute('aria-pressed',String(!!st[b.dataset.style])));
    const nums=[];let count=0;C.each(selected,(r,c)=>{const v=valueAt(r,c);if(v!=='')count++;if(typeof v==='number')nums.push(v);});$('stats').textContent=nums.length?'平均: '+C.display(nums.reduce((a,b)=>a+b,0)/nums.length)+'　データの個数: '+count+'　合計: '+C.display(nums.reduce((a,b)=>a+b,0)):count?'データの個数: '+count:'';
    $('selection-size').textContent=(selected.r2-selected.r1+1)+'行 × '+(selected.c2-selected.c1+1)+'列';positionRect($('selection'),selected);if(!editing){editor.hidden=false;editor.value='';editor.style.opacity='0';editor.style.pointerEvents='none';positionRect(editor,C.expanded(sheet(),C.rect(active)));}
@@ -126,7 +132,28 @@
  function fitEditor(){positionRect(editor,C.expanded(sheet(),C.rect(active)));if(!editor.value.includes('\n'))return;const h=parseFloat(editor.style.height)||0,k=h/(editor.offsetHeight||h||1),need=(editor.scrollHeight+editor.offsetHeight-editor.clientHeight+2)*k;if(need>h)editor.style.height=Math.ceil(need)+'px';}
  function commit(cancel=false){if(shapeTyping)finishTyping();if(formulaEditing==='shape'){formulaEditing=false;if(cancel)paintSelection();else linkShape($('formula').value);return;}if(!editing&&!formulaEditing)return;const input=formulaEditing?$('formula').value:editor.value,broke=lineBreakTyped;lineBreakTyped=false;editing=false;formulaEditing=false;editor.style.opacity='0';editor.style.pointerEvents='none';if(!cancel&&input!==C.raw(C.get(sheet(),...active)).replace(/\r\n?/g,'\n')){const before=checkpoint(),s=sheet(),[r,c]=active,grow=broke&&input.includes('\n');s.cells[C.addr(r,c)]=C.infer(input,{...C.get(s,r,c),s:grow?{...stAt(r,c),wrap:true}:stAt(r,c)});history.push(before);future=[];render();if(grow&&!C.mergeAt(s,r,c)&&growRow(r,c)){C.rerouteConnectors(s,before.book.sheets.find(x=>x.id===s.id));render();}}else paintSelection();say(cancel?'編集を取り消しました':'準備完了');}
  function growRow(r,c){const span=cellElement(r,c)?.querySelector('.cell-text'),box=span?.parentElement;if(!span||!box.clientHeight)return false;const s=sheet(),h=C.height(s,r),need=Math.min(C.SIZE_LIMITS.rowHeight[1],Math.ceil(span.scrollHeight*(h-1)/box.clientHeight)+3);if(need<=h)return false;s.rowHeights[r]=need;return true;}
- function format(patch){if(chosen.length){shapeFormat(patch);return;}transaction(()=>C.each(selected,(r,c)=>{const cell=C.clone(C.get(sheet(),r,c));cell.s={...cell.s,...patch};sheet().cells[C.addr(r,c)]=cell;}));focusGrid();}
+ // A box or list of the ribbon or the pane acts on what was chosen when the person went to it: Chrome sends a number
+ // box's change when it loses focus, after the click that took the person elsewhere has chosen another cell or shape.
+ // While the person types in a box, painting the ribbon for a new choice leaves what was typed.
+ // The commands of the ribbon for cells only, and the formats of text (with the colours of ホーム).
+ const CELL_ONLY='[data-action="clear"],[data-action="merge"],[data-action="sum"],[data-action="copy-markdown"],[data-style="wrap"],#number-format,#border,#border-line,#border-color,[data-action="insert-row"],[data-action="delete-row"],[data-action="insert-col"],[data-action="delete-col"],#column-width,#row-height,[data-action="autofit-col"],[data-action="autofit-row"],[data-action="link"]';
+ const TEXT_FORMATS='#font,#font-size,#align,#valign,[data-style]:not([data-style="wrap"]),#font-color,#font-color-menu,#fill-color,#fill-color-menu';
+ let held=null,forceShow=false;
+ function targetNow(){return {sheet:book.activeSheet,chosen:[...chosen],selected:{...selected},active:[...active]};}
+ function targetOf(el){return held&&held.el===el&&held.target.sheet===book.activeSheet?held.target:targetNow();}
+ function show(id,v){const el=$(id);if(forceShow||el!==document.activeElement)el.value=v;}
+ document.addEventListener('focusin',e=>{if(e.target.matches?.('.ribbon input,.ribbon select,#shape-pane input,#shape-pane select'))held={el:e.target,target:targetNow(),value:e.target.value};},true);
+ // Enter in a box of the ribbon gives the keys back to the sheet once its change is in; Esc puts back what was in the
+ // box and does the same, so that what was typed is not applied (Excel). A box left shows the value as it now is.
+ const BOXES='.ribbon input,#shape-pane input';
+ window.addEventListener('focusin',e=>{if(e.target.matches?.(BOXES))e.target._applied=e.target.value;},true);
+ window.addEventListener('keydown',e=>{const el=e.target;if(!el.matches?.(BOXES))return;
+   if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();if(el._applied!==undefined)el.value=el._applied;focusGrid();}else if(e.key==='Enter'&&el.closest('.ribbon'))requestAnimationFrame(()=>{if(document.activeElement===el)focusGrid();});},true);
+ document.addEventListener('focusout',e=>{if(e.target.matches?.('.ribbon input,#shape-pane input'))requestAnimationFrame(()=>paintSelection());});
+ // What Esc goes back to is the value last applied (a step of ↑ ↓ or an Enter), not the one the box had when entered.
+ window.addEventListener('change',e=>{if(e.target.matches?.(BOXES))e.target._applied=e.target.value;});
+ function format(patch,t=targetNow(),{focus=true}={}){if(t.sheet!==book.activeSheet)return;if(t.chosen.length){shapeFormat(patch,t.chosen,{focus});return;}
+   transaction(()=>C.each(t.selected,(r,c)=>{const cell=C.clone(C.get(sheet(),r,c)),st={...cell.s,...patch};for(const [k,v] of Object.entries(patch))if(v===null)delete st[k];if(Object.keys(st).length)cell.s=st;else delete cell.s;sheet().cells[C.addr(r,c)]=cell;}));if(focus)focusGrid();}
  // Like Excel, the values of a selection that holds only part of a merged cell are not cleared (nor cut).
  const MERGE_PART='この操作は結合したセルには行えません。';
  function clear(){if(C.splitsMerge(sheet(),selected)){error(Error(MERGE_PART));return false;}transaction(()=>C.each(selected,(r,c)=>{const cell=C.get(sheet(),r,c);sheet().cells[C.addr(r,c)]={t:'s',v:'',...(cell.s?{s:C.clone(cell.s)}:{})};}));focusGrid();return true;}
@@ -209,10 +236,16 @@
  document.addEventListener('copy',e=>{if(e.defaultPrevented||editing||formulaEditing||modalOpen()||!['cell-editor','viewport'].includes(document.activeElement?.id))return;const p=payload();e.clipboardData.setData('text/html',p.html);e.clipboardData.setData('text/plain',p.text);e.preventDefault();clipboardLocal=p;$('selection').classList.add('copying');say('選択範囲をコピーしました。Excelで左上のセルを選んでCtrl+V。');});
  document.addEventListener('cut',e=>{if(editing||formulaEditing||modalOpen()||!['cell-editor','viewport'].includes(document.activeElement?.id))return;if(C.splitsMerge(sheet(),selected)){e.preventDefault();error(Error(MERGE_PART));return;}const p=payload();e.clipboardData.setData('text/html',p.html);e.clipboardData.setData('text/plain',p.text);e.preventDefault();clear();say('切り取りました。参照元の数式は自動追従しません。');});
  document.addEventListener('paste',e=>{if(editing||formulaEditing||modalOpen()||!['cell-editor','viewport'].includes(document.activeElement?.id))return;e.preventDefault();const html=e.clipboardData.getData('text/html'),text=e.clipboardData.getData('text/plain'),image=[...e.clipboardData.files].find(f=>PICTURE_TYPE.test(f.type));if(image&&isPictureOnly(html,text)){pasteImage(image);return;}pastePayload(html,text);});
+ // A shape's text link typed in the formula bar (Excel's way: = and then a click on the cell): a click on a cell right
+ // after the = puts the cell's address there ($H$10) and keeps the shape chosen; any other click first ends the typing,
+ // for the shape still chosen.
+ function pointLink(e){const td=e.target.closest('td');if(formulaEditing!=='shape'||e.button!==0||!td)return false;const f=$('formula'),at=f.selectionStart,head=f.value.slice(0,at),m=/=\s*(\$?[A-Za-z]{1,3}\$?\d+)?$/.exec(head);
+   if(!m)return false;const r=+td.dataset.r,c=+td.dataset.c,ref='$'+C.colName(c)+'$'+(r+1),start=at-(m[1]?.length||0);f.setRangeText(ref,start,at,'end');e.preventDefault();return true;}
  grid.addEventListener('pointerdown',e=>{
    if(drawingItem){if(e.button===0&&e.target.closest('td')){startDraw(e);return;}endDrawing();}
-   if(chosen.length){if(shapeTyping)finishTyping();chosen=[];renderPictures();}
-   if(objectSelect&&e.button===0&&e.target.closest('td')){e.preventDefault();commit();shapeDrag={kind:'marquee',start:sheetPoint(e),now:sheetPoint(e),moved:false};return;}
+   if(pointLink(e))return;if(formulaEditing==='shape')commit();
+   if(chosen.length){if(shapeTyping)finishTyping();chosen=[];renderPictures();say('準備完了');}
+   if(objectSelect&&e.button===0&&e.target.closest('td')){e.preventDefault();commit();const pp=panePoint(e);shapeDrag={kind:'marquee',start:pp,now:pp,pane:pp.pane,moved:false};return;}
    if(e.button!==0)return;const rs=e.target.closest('[data-resize-row],[data-resize-col]');if(rs){commit();e.preventDefault();const axis=rs.dataset.resizeCol!==undefined?'col':'row',index=+(rs.dataset.resizeCol??rs.dataset.resizeRow),[first,last]=boundarySpan(axis,index);resize={axis,index,first,last,start:axis==='col'?e.clientX:e.clientY,value:axis==='col'?C.width(sheet(),index):C.height(sheet(),index),before:checkpoint()};return;}
    const cell=e.target.closest('td'),rh=e.target.closest('[data-row]'),ch=e.target.closest('[data-col]');e.preventDefault();
    if(cell){const p=[+cell.dataset.r,+cell.dataset.c];if(e.ctrlKey&&cell.dataset.link){window.open(cell.dataset.link,'_blank','noopener,noreferrer');return;}select(e.shiftKey?anchor:p,p);drag={anchor:[...anchor],kind:'cells'};}
@@ -362,23 +395,25 @@
    const up=()=>{removeEventListener('pointermove',move);removeEventListener('pointerup',up);};addEventListener('pointermove',move);addEventListener('pointerup',up);});
  function sum(){const s=sheet(),[r,c]=active;let start=r-1;while(start>=0&&typeof valueAt(start,c)==='number')start--;if(start===r-1){say('上に連続した数値がありません');return;}transaction(()=>{s.cells[C.addr(r,c)]={t:'f',f:'=SUM('+C.addr(start+1,c)+':'+C.addr(r-1,c)+')',s:C.get(s,r,c).s||{}};});focusGrid();}
  const actions={undo:()=>undo(),redo:()=>undo(true),copy,'copy-markdown':copyMarkdown,paste:pasteButton,clear,merge,sum,find:()=>find(false),replace:()=>find(true),'insert-row':()=>structural('row',false),'delete-row':()=>structural('row',true),'insert-col':()=>structural('col',false),'delete-col':()=>structural('col',true),'autofit-col':()=>autofit('col'),'autofit-row':()=>autofit('row'),freeze:()=>transaction(()=>{sheet().freeze={rows:active[0],cols:active[1]};}),unfreeze:()=>transaction(()=>{sheet().freeze={rows:0,cols:0};}),gridlines:()=>transaction(()=>{sheet().gridlines=sheet().gridlines===false;}),link:async()=>{const v=await message('リンク','https:// または http:// のURLを入力してください。空欄で解除します。',{input:C.get(sheet(),...active).link||''});if(v===null)return;transaction(()=>{const a=C.addr(...active),cell=C.clone(C.get(sheet(),...active));if(v)cell.link=v;else delete cell.link;sheet().cells[a]=cell;});}};
- document.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>{$('context-menu').hidden=true;Promise.resolve(actions[b.dataset.action]()).catch(error);}));
+ document.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>{$('context-menu').hidden=true;if(chosen.length&&b.matches(CELL_ONLY)){say('図形や画像を選んでいる間は、セルの操作はできません');return;}Promise.resolve(actions[b.dataset.action]()).catch(error);}));
  document.querySelectorAll('[data-style]').forEach(b=>b.addEventListener('click',()=>{const k=b.dataset.style,p=chosen.length?chosenShapes()[0]:null;format({[k]:!(p?S.look(p):stAt(...active))[k]});}));
- $('fill-none').addEventListener('click',()=>format({fill:'none'}));
  // Like Excel, the alignment 標準 or 中央揃え takes the indent away; 左揃え and 右揃え keep it.
  const patchOf=(k,v)=>k==='align'&&(v==='general'||v==='center')?{align:v,indent:0}:{[k]:v};
- for(const [id,k,convert] of [['font','font',String],['font-size','size',Number],['font-color','color',String],['fill-color','fill',String],['align','align',String],['valign','valign',String],['number-format','numFmt',String]])$(id).addEventListener('change',e=>format(patchOf(k,convert(e.target.value))));
- $('border').addEventListener('change',e=>{const mode=e.target.value;if(!mode)return;if(chosen.length){e.target.value='';say('罫線は図形には使えません');focusGrid();return;}const border=$('border-line').value+' '+$('border-color').value;transaction(()=>C.each(selected,(r,c)=>{const cell=C.clone(C.get(sheet(),r,c));cell.s={...cell.s};for(const side of ['Top','Right','Bottom','Left'])if(mode==='all'||mode==='none'||mode==='bottom'&&side==='Bottom'&&r===selected.r2||mode==='outer'&&({Top:r===selected.r1,Bottom:r===selected.r2,Left:c===selected.c1,Right:c===selected.c2}[side]))cell.s['border'+side]=mode==='none'?'none':border;sheet().cells[C.addr(r,c)]=cell;}));e.target.value='';focusGrid();});
- $('column-width').addEventListener('change',e=>{const v=+e.target.value;transaction(()=>{for(let c=selected.c1;c<=selected.c2;c++)sheet().colWidths[c]=v;});});$('row-height').addEventListener('change',e=>{const v=+e.target.value;transaction(()=>{for(let r=selected.r1;r<=selected.r2;r++)sheet().rowHeights[r]=v;});});
+ for(const [id,k,convert] of [['font','font',String],['font-size','size',Number],['align','align',String],['valign','valign',String],['number-format','numFmt',String]])$(id).addEventListener('change',e=>format(patchOf(k,convert(e.target.value)),targetOf(e.target),{focus:id!=='font-size'}));
+ $('border').addEventListener('change',e=>{const mode=e.target.value;if(!mode)return;if(chosen.length){e.target.value='';say('罫線は図形には使えません');focusGrid();return;}const border=$('border-line').value+' '+($('border-color').dataset.color||'#808080');transaction(()=>C.each(selected,(r,c)=>{const cell=C.clone(C.get(sheet(),r,c));cell.s={...cell.s};for(const side of ['Top','Right','Bottom','Left'])if(mode==='all'||mode==='none'||mode==='bottom'&&side==='Bottom'&&r===selected.r2||mode==='outer'&&({Top:r===selected.r1,Bottom:r===selected.r2,Left:c===selected.c1,Right:c===selected.c2}[side]))cell.s['border'+side]=mode==='none'?'none':border;sheet().cells[C.addr(r,c)]=cell;}));e.target.value='';focusGrid();});
+ $('column-width').addEventListener('change',e=>{const v=+e.target.value,t=targetOf(e.target);if(t.sheet!==book.activeSheet)return;transaction(()=>{for(let c=t.selected.c1;c<=t.selected.c2;c++)sheet().colWidths[c]=v;});});$('row-height').addEventListener('change',e=>{const v=+e.target.value,t=targetOf(e.target);if(t.sheet!==book.activeSheet)return;transaction(()=>{for(let r=t.selected.r1;r<=t.selected.r2;r++)sheet().rowHeights[r]=v;});});
  // As in Excel, a range chosen in the name box shows its active cell (the top left), and the whole range when it fits:
  // its bottom right is brought into view, then its first cell in the scrolled part (frozen rows and columns are always
  // in view), then the active cell.
- $('name-box').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();try{const q=C.range(e.target.value),s=sheet();if(q.r2>=s.rows||q.c2>=s.cols)throw Error('シート範囲外です');select([q.r1,q.c1],[q.r2,q.c2],{scroll:true});reveal(Math.min(q.r2,Math.max(q.r1,s.freeze?.rows||0)),Math.min(q.c2,Math.max(q.c1,s.freeze?.cols||0)));reveal(...active);}catch(err){error(err);}}});
+ $('name-box').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();const v=e.target.value.trim(),s0=sheet();
+   if(v){const hit=[...C.drawingNames(s0)].find(([,nm])=>nm.toLowerCase()===v.toLowerCase());if(hit){choose([hit[0]]);return;}
+     let ref=null;try{ref=C.range(v);}catch(_){}if(!ref&&chosen.length===1){const id=chosen[0];if(v.length>255){error(Error('名前は255文字までです'));return;}transaction(()=>{C.findDrawing(sheet(),id).item.name=v;});focusGrid();say('名前を「'+v+'」にしました');return;}}
+   try{const q=C.range(e.target.value),s=sheet();if(q.r2>=s.rows||q.c2>=s.cols)throw Error('シート範囲外です');select([q.r1,q.c1],[q.r2,q.c2],{scroll:true});reveal(Math.min(q.r2,Math.max(q.r1,s.freeze?.rows||0)),Math.min(q.c2,Math.max(q.c1,s.freeze?.cols||0)));reveal(...active);}catch(err){error(err);}}});
  $('formula').addEventListener('focus',()=>{if(editing||shapeTyping)commit();formulaEditing=chosen.length?'shape':true;});$('formula').addEventListener('keydown',e=>{if(e.isComposing)return;if(e.key==='Enter'&&e.altKey){e.preventDefault();e.target.setRangeText('\n',e.target.selectionStart,e.target.selectionEnd,'end');lineBreakTyped=true;return;}if(e.key==='Enter'){e.preventDefault();const shape=formulaEditing==='shape';commit();if(!shape)move(1,0);}if(e.key==='Escape'){e.preventDefault();commit(true);focusGrid();}});
  $('cancel-edit').addEventListener('pointerdown',e=>e.preventDefault());$('commit-edit').addEventListener('pointerdown',e=>e.preventDefault());$('cancel-edit').onclick=()=>{commit(true);focusGrid();};$('commit-edit').onclick=()=>{commit();focusGrid();};
  $('book-title').addEventListener('change',e=>transaction(()=>{book.title=e.target.value||'Book';}));
  function showTab(name){document.querySelectorAll('[data-tab]').forEach(x=>x.classList.toggle('selected',x.dataset.tab===name));for(const id of ['home','insert','cells','help','shape'])$('ribbon-'+id).hidden=id!==name;}
- document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{commit();showTab(b.dataset.tab);});
+ document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{commit();showTab(b.dataset.tab);focusGrid();});
  $('sheet-tabs').addEventListener('click',e=>{const id=e.target.dataset.sheet;if(!id||id===book.activeSheet)return;commit();chosen=[];book.activeSheet=id;active=[0,0];anchor=[0,0];selected=C.rect(active);viewport.scrollTo(0,0);render();focusGrid();});
  $('sheet-tabs').addEventListener('dblclick',async e=>{const id=e.target.dataset.sheet;if(!id)return;const s=book.sheets.find(s=>s.id===id),name=await message('シート名の変更','31文字以内の名前を入力してください。',{input:s.name});if(name!==null)transaction(()=>{s.name=name;});});
  // Like Excel, a new sheet opens at its start (A1 at the top left), not where the sheet before it was scrolled to; only
@@ -418,6 +453,9 @@
  function surfacePoint(e){const sr=$('sheet-surface').getBoundingClientRect(),z=zoomFactor();return {x:(e.clientX-sr.left)/z,y:(e.clientY-sr.top)/z};}
  /** The point of the sheet under the pointer (px from the top left of A1), for objects outside frozen panes. */
  function sheetPoint(e){const p=surfacePoint(e);return {x:p.x-ORIGIN,y:p.y-HEAD};}
+ /** The point of the sheet under the pointer in the pane it is over: over frozen rows (columns) without the scroll. */
+ function panePoint(e){const p=sheetPoint(e),s=sheet(),fr=s.freeze?.rows||0,fc=s.freeze?.cols||0;if(!fr&&!fc)return {...p,pane:''};const z=zoomFactor(),vr=viewport.getBoundingClientRect(),L=lay(),
+   ty=(e.clientY-vr.top)/z-HEAD,tx=(e.clientX-vr.left)/z-ORIGIN,inRows=fr>0&&ty<L.rowY(fr),inCols=fc>0&&tx<L.colX(fc);return {x:inCols?tx:p.x,y:inRows?ty:p.y,pane:(inRows?'r':'')+(inCols?'c':'')};}
  // How far an object anchored in frozen rows or columns is moved with the scroll (stickPictures).
  function frozenShift(s,root){const fr=s.freeze?.rows||0,fc=s.freeze?.cols||0,z=zoomFactor();return {x:root.c<fc?viewport.scrollLeft/z:0,y:root.r<fr?viewport.scrollTop/z:0};}
  const turn=(x,y,deg)=>{const a=deg*Math.PI/180,c=Math.cos(a),n=Math.sin(a);return [x*c-y*n,x*n+y*c];};
@@ -425,13 +463,18 @@
  const HANDLES={nw:[0,0],n:[.5,0],ne:[1,0],e:[1,.5],se:[1,1],s:[.5,1],sw:[0,1],w:[0,.5]};
  const textCss=st=>({fontFamily:'"'+st.font+'", "Yu Gothic", Meiryo, sans-serif',fontSize:st.size+'pt',color:st.color,fontWeight:st.bold?'700':'400',fontStyle:st.italic?'italic':'normal',
    textDecoration:[st.underline&&'underline',st.strike&&'line-through'].filter(Boolean).join(' ')||'none',textAlign:st.align,lineHeight:String(S.lineSpacing(st.font))});
- const chosenFrames=(L=lay())=>chosen.map(id=>L.get(id)).filter(Boolean);
+ const chosenFrames=(L=lay(),ids=chosen)=>ids.map(id=>L.get(id)).filter(Boolean);
  /** The shape chosen alone (its text, its link, typing), or null. */
  function pickedShape(){if(chosen.length!==1)return null;const f=lay().get(chosen[0]);return f&&kindOf(f.item)==='shape'?f.item:null;}
  /** The shapes the formats act on: those chosen and those in chosen groups. */
- function chosenShapes(L=lay()){const out=[],walk=p=>{if(kindOf(p)==='shape')out.push(p);else if(kindOf(p)==='group')p.group.forEach(walk);};chosenFrames(L).forEach(f=>walk(f.item));return out;}
+ function chosenShapes(L=lay(),ids=chosen){const out=[],walk=p=>{if(kindOf(p)==='shape')out.push(p);else if(kindOf(p)==='group')p.group.forEach(walk);};chosenFrames(L,ids).forEach(f=>walk(f.item));return out;}
  // Excel's names: the kind and a number (図 for a picture, グループ化 for a group), here the object's place among all.
- function drawingName(s,id){let n=0,out='';C.eachDrawing(s,p=>{n++;if(p.id===id){const k=kindOf(p);out=(k==='group'?'グループ化':k==='picture'?'図':p.textbox?'テキスト ボックス':S.nameOf(p.shape))+' '+n;}});return out;}
+ function drawingName(s,id){return C.drawingNames(s).get(id)||'';}
+ // Excel's names stay as given (図 1, 楕円 3): a change that would give an object another default name (taking one away,
+ // the order, a group) leaves it the name it had, and a new object takes the next number.
+ function keepNames(s,before){const now=new Map(),num=nm=>{const m=/ (\d+)$/.exec(nm||'');return m?+m[1]:0;};let n=0,next=0;C.eachDrawing(s,p=>{n++;now.set(p.id,n);});
+   for(const nm of before.values())next=Math.max(next,num(nm));C.eachDrawing(s,p=>{if(p.name)next=Math.max(next,num(p.name));});
+   C.eachDrawing(s,p=>{if(p.name)return;const was=before.get(p.id);if(was!==undefined){if(was!==C.defaultDrawingName(p,now.get(p.id)))p.name=was;}else if(now.get(p.id)<=next)p.name=C.defaultDrawingName(p,++next);});}
  const seenOf=f=>({...f.item,flipH:f.flipH,flipV:f.flipV});
  function placeElement(el,s,f){const fr=s.freeze?.rows||0,fc=s.freeze?.cols||0,root=f.root;el.dataset.freeze=(root.r<fr?'r':'')+(root.c<fc?'c':'');
    Object.assign(el.style,{left:f.cx-f.w/2+ORIGIN+'px',top:f.cy-f.h/2+HEAD+'px',width:f.w+'px',height:f.h+'px',rotate:Math.round(f.rot*100)/100+'deg',zIndex:root.r<fr&&root.c<fc?'7':root.r<fr||root.c<fc?'5':'3'});}
@@ -440,7 +483,7 @@
  function handlesHtml(w,h,{line=null,adjusts=[],picture=false}={}){let html='';const dot=(cls,data,x,y,title)=>{html+='<span class="'+cls+'" '+data+' style="left:'+x+'px;top:'+y+'px" title="'+title+'"></span>';};
    if(line){dot('shape-handle end'+(line.from?' connected':''),'data-handle="start"',line.start[0],line.start[1],'ドラッグで始点を移動（図形の接続点に重ねるとつながる）');dot('shape-handle end'+(line.to?' connected':''),'data-handle="end"',line.end[0],line.end[1],'ドラッグで終点を移動（図形の接続点に重ねるとつながる）');}
    else{html+='<div class="shape-frame"></div>';for(const [k,[fx,fy]] of Object.entries(HANDLES))dot('shape-handle '+k+(picture&&k==='se'?' picture-handle':''),'data-handle="'+k+'"',fx*w,fy*h,picture&&fx!==.5&&fy!==.5?'ドラッグで大きさを変更（縦横比を保つ）':'ドラッグで大きさを変更（Shiftで縦横比を保つ、Ctrlで中心から）');
-     dot('shape-rotate','data-handle="rot"',w/2,-22,'ドラッグで回転（Shiftで15°ずつ）');}
+     dot('shape-rotate','data-handle="rot"',w/2,-22/zoomFactor(),'ドラッグで回転（Shiftで15°ずつ）');}
    adjusts.forEach((q,i)=>dot('shape-adjust','data-adj="'+i+'"',q.x,q.y,'ドラッグで形を調整'));return html;}
  // The element of a shape: its form (shapes.js) with its effects, under it the same paths with a wide line that cannot
  // be seen, so that a thin line or the edge of a shape without a fill can be clicked, its text, and while it is chosen
@@ -456,21 +499,26 @@
      (key==='drawing'?'':'<g class="shape-hit"'+flipAttr(seen)+'>'+hit+'</g>')+'</svg>';
    if(text&&!(shapeTyping&&on)){const r=S.textRect(seen,w,h),div=document.createElement('div'),span=document.createElement('span');div.className='shape-text';
      Object.assign(div.style,{left:r.l+'px',top:r.t+'px',width:r.r-r.l+'px',height:r.b-r.t+'px',padding:S.MARGIN.y+'px '+S.MARGIN.x+'px',justifyContent:{top:'flex-start',middle:'center',bottom:'flex-end'}[st.valign]},textCss(st));
-     span.textContent=text;div.append(span);el.append(div);}
+     if(hollow&&st.line==='none'){const ts=textEffects(st);if(ts)div.style.textShadow=ts;}span.textContent=text;div.append(span);el.append(div);}
    if(on&&key!=='drawing'){const line=S.isLine(p.shape)?{start:[seen.flipH?w:0,seen.flipV?h:0],end:[seen.flipH?0:w,seen.flipV?0:h],from:!!p.from,to:!!p.to}:null;
-     el.insertAdjacentHTML('beforeend',handlesHtml(w,h,{line,adjusts:g.handles.map(q=>({x:seen.flipH?w-q.x:q.x,y:seen.flipV?h-q.y:q.y}))}));}
+     el._handles=handlesHtml(w,h,{line,adjusts:g.handles.map(q=>({x:seen.flipH?w-q.x:q.x,y:seen.flipV?h-q.y:q.y}))});}
    return el;
  }
+ function textEffects(st){const px=v=>v*4/3,rgba=(h,a)=>'rgba('+[1,3,5].map(i=>parseInt(h.slice(i,i+2),16)).join(',')+','+Math.max(0,Math.min(1,a)).toFixed(2)+')',out=[],sh=st.shadow?S.shadowOf(st.shadow):null;
+   if(sh&&!/^inner/.test(shadowName(st.shadow))){const a=sh.angle*Math.PI/180,d=px(sh.distance);out.push((d*Math.cos(a)).toFixed(1)+'px '+(d*Math.sin(a)).toFixed(1)+'px '+px(sh.blur).toFixed(1)+'px '+rgba(sh.color,1-sh.transparency));}
+   if(st.glow)out.push('0 0 '+px(st.glow.size).toFixed(1)+'px '+rgba(st.glow.color,1-(st.glow.transparency??0.6)));return out.join(',');}
  function pictureElement(s,f){const p=f.item,el=document.createElement('div'),img=document.createElement('img'),on=chosen.includes(p.id);
    el.className='picture'+(on?' picked':'');el.dataset.picture=p.id;placeElement(el,s,f);
    img.src=pictureUrl(p);img.alt='';img.draggable=false;if(f.flipH||f.flipV)img.style.transform='scale('+(f.flipH?-1:1)+','+(f.flipV?-1:1)+')';el.append(img);
-   if(on)el.insertAdjacentHTML('beforeend',handlesHtml(f.w,f.h,{picture:true}));return el;}
+   if(on)el._handles=handlesHtml(f.w,f.h,{picture:true});return el;}
  // A chosen group is its frame with handles; the group whose objects are chosen shows its frame dashed.
  function groupFrame(s,f,on){const el=document.createElement('div');el.className='group-frame'+(on?' picked':' outer');el.dataset.group=f.item.id;placeElement(el,s,f);if(on)el.innerHTML=handlesHtml(f.w,f.h);return el;}
  function renderPictures(){const s=sheet(),layer=$('pictures'),L=C.drawingLayout(s);layer.replaceChildren();chosen=chosen.filter(id=>L.has(id));
    let k=0;C.eachDrawing(s,p=>{const f=L.get(p.id),kind=kindOf(p);if(kind==='picture'){if(assets.has(p.asset))layer.append(pictureElement(s,f));}else if(kind==='shape')layer.append(shapeElement(s,f,'k'+(k++)));});
    const parent=chosen.length?L.get(chosen[0]).parent:null;if(parent)layer.append(groupFrame(s,L.get(parent.id),false));
    for(const id of chosen){const f=L.get(id);if(kindOf(f.item)==='group')layer.append(groupFrame(s,f,true));}
+   for(const el of [...layer.children])if(el._handles){const fr=document.createElement('div');fr.className='handle-frame';if(el.dataset.shape)fr.dataset.shape=el.dataset.shape;else fr.dataset.picture=el.dataset.picture;
+     fr.dataset.freeze=el.dataset.freeze;Object.assign(fr.style,{left:el.style.left,top:el.style.top,width:el.style.width,height:el.style.height,rotate:el.style.rotate,zIndex:'9'});fr.innerHTML=el._handles;layer.append(fr);}
    $('selection').style.visibility=chosen.length?'hidden':'';stickPictures();updateShapeTab();if(chosen.length)paintPicked();}
  function stickPictures(){const z=(book.view?.zoom??100)/100;for(const el of $('pictures').children){const f=el.dataset.freeze;el.style.translate=f?(f.includes('c')?viewport.scrollLeft/z:0)+'px '+(f.includes('r')?viewport.scrollTop/z:0)+'px':'';}placeShapeEditor();}
  // The src of a picture's <img>. An SVG (kept as its text) is made a data URL once, not each time the pictures are drawn;
@@ -514,6 +562,7 @@
    if(p){shapeEditor.value=p.text??'';shapeEditor.setSelectionRange(shapeEditor.value.length,shapeEditor.value.length);}placeShapeEditor();
    if(chosen.length===1){const k=kindOf(lay().get(chosen[0]).item);say(drawingName(s,chosen[0])+' を選択しました。'+(k==='picture'?'ドラッグで移動、白い丸で大きさ・回転、Deleteで削除、Ctrl+Cでコピー':k==='group'?'ドラッグで移動、ハンドルで大きさ・回転、もう一度クリックで中の図形を選択':'ドラッグで移動、ハンドルで大きさ・回転・形の調整、文字を打つと図形に入力、Deleteで削除'));}
    else if(chosen.length)say(chosen.length+' 個の図形を選択しました。Shift か Ctrl を押しながらのクリックで、選択に加える・外す');
+   else{paintSelection();say('準備完了');}
    if(focus)focusGrid();}
  function pick(id,options){choose([id],options);}
  function unpick(){if(!chosen.length)return;if(shapeTyping)finishTyping();chosen=[];renderPictures();paintSelection();focusGrid();say('準備完了');}
@@ -530,19 +579,22 @@
  // to what is gone (they stay where they are), as in Excel.
  function removeChosen(note){const ids=[...chosen];if(!ids.length)return;const pics=chosenFrames().every(f=>kindOf(f.item)==='picture');shapeTyping=false;shapeEditor.classList.remove('typing');chosen=[];
    transaction(()=>{C.removeDrawings(sheet(),ids);});focusGrid();say(note||(pics?'画像を削除しました':'図形を削除しました'));}
- function shapeFormat(patch){const shapes=chosenShapes(),out={};for(const [k,v] of Object.entries(patch)){if(k==='align')out.align=v==='general'?'left':v;else if(C.FIELDS.shapeStyle.includes(k))out[k]=v;}
-   if(!Object.keys(out).length||!shapes.length){say(shapes.length?'この書式は図形には使えません':'この書式は画像には使えません');focusGrid();return;}if(shapeTyping)finishTyping();
-   transaction(()=>{for(const p of shapes){const st={...(p.s||{}),...out};for(const [k,v] of Object.entries(out))if(v===null||v===undefined)delete st[k];if(Object.keys(st).length)p.s=st;else delete p.s;}});focusGrid();}
+ function shapeFormat(patch,ids=chosen,{focus=true}={}){const shapes=chosenShapes(lay(),ids),out={};for(const [k,v] of Object.entries(patch)){if(k==='align')out.align=v==='general'?'left':v;else if(C.FIELDS.shapeStyle.includes(k))out[k]=v;}
+   if(!Object.keys(out).length||!shapes.length){say(shapes.length?'この書式は図形には使えません':'この書式は画像には使えません');if(focus)focusGrid();return;}if(shapeTyping)finishTyping();
+   transaction(()=>{for(const p of shapes){const st={...(p.s||{}),...out};for(const [k,v] of Object.entries(out))if(v===null||v===undefined||k==='fill'&&S.isLine(p.shape))delete st[k];if(Object.keys(st).length)p.s=st;else delete p.s;}});if(focus)focusGrid();}
  // Excel's 図形の書式: the order of the objects (前面へ・背面へ), turning and flipping (each about its own centre). A flip
  // mirrors the object where it is seen, so a turned one turns the other way (Excel: turned 30° and flipped is 330°).
  function reorder(kind){if(!chosen.length)return;const s=sheet(),before=JSON.stringify(C.drawings(s));let moved=false;transaction(()=>{moved=C.reorderDrawings(s,chosen,kind);});
    if(!moved&&JSON.stringify(C.drawings(s))===before)say(kind==='front'||kind==='forward'?'いちばん前面にあります':'いちばん背面にあります');focusGrid();}
- function eachChosen(fn){const s=sheet(),L=C.drawingLayout(s),entries=chosenFrames(L).map(f=>fn(f,{id:f.item.id,left:f.left,top:f.top})).filter(Boolean);if(entries.length)transaction(()=>{C.placeDrawings(s,L,entries);});}
- function rotateBy(deg){eachChosen((f,e)=>({...e,rot:((f.item.rot||0)+deg+360)%360}));focusGrid();}
+ function eachChosen(fn,ids=chosen){const s=sheet(),L=C.drawingLayout(s),entries=chosenFrames(L,ids).map(f=>fn(f,{id:f.item.id,left:f.left,top:f.top})).filter(Boolean);
+   if(entries.length)transaction(()=>{C.placeDrawings(s,L,entries);for(const e of entries){const p=C.findDrawing(s,e.id)?.item;if(p&&(p.from||p.to)){delete p.from;delete p.to;}}});}
+ function rotateBy(deg){const L=lay();eachChosen((f,e)=>{const pf=f.parent?L.get(f.parent.id):null,once=!!pf&&pf.flipH!==pf.flipV;return {...e,rot:((f.item.rot||0)+(once?-deg:deg)+360)%360};});focusGrid();}
  function flip(axis){eachChosen((f,e)=>({...e,[axis==='h'?'flipH':'flipV']:!f.item[axis==='h'?'flipH':'flipV'],rot:(360-(f.item.rot||0))%360}));focusGrid();}
  const CM=96/2.54;
- function sizeTo(k,cm){const v=Math.round(+cm*CM);if(!Number.isFinite(v))return;eachChosen((f,e)=>{const w=k==='w'?Math.max(0,Math.min(10000,v)):f.w,h=k==='h'?Math.max(0,Math.min(10000,v)):f.h;
-   return kindOf(f.item)==='group'&&(!w||!h)?null:{...e,left:f.left+f.w/2-w/2,top:f.top+f.h/2-h/2,w,h};});focusGrid();}
+ function sizeTo(k,cm,ids=chosen,{focus=true}={}){const v=Math.round(+cm*CM*100)/100;if(!Number.isFinite(v))return;const fit=x=>Math.max(0,Math.min(10000,Math.round(x*100)/100));
+   eachChosen((f,e)=>{let w=k==='w'?fit(v):f.w,h=k==='h'?fit(v):f.h;if(kindOf(f.item)==='picture'&&f.w>0&&f.h>0){if(k==='w')h=fit(f.h*w/f.w);else w=fit(f.w*h/f.h);}
+     if(kindOf(f.item)==='group'&&(!w||!h))return null;const turned=Math.abs(((f.rot||0)%360+360)%360)>0.01;
+     return {...e,left:turned?f.left+f.w/2-w/2:f.left,top:turned?f.top+f.h/2-h/2:f.top,w,h};},ids);if(focus)focusGrid();}
  function nudge(dx,dy){const s=sheet(),L=C.drawingLayout(s),entries=chosenFrames(L).map(f=>{const [vx,vy]=S.mat.vector(S.mat.inv(parentMatrix(L,f)),dx,dy);return {id:f.item.id,left:f.left+vx,top:f.top+vy};});
    transaction(()=>{C.placeDrawings(s,L,entries);detachMoving(s,chosen);});focusGrid();}
  // Tab goes to the next object among those beside the chosen one (in its group, or at the top), Shift+Tab to the one
@@ -560,7 +612,7 @@
  // A text link set from the formula bar (=A1, =$A$1): Excel links the shape's text to one cell, here of the same sheet,
  // and gives the text the cell's font (measured: the run of the linked text takes the cell's font, size and colour).
  // An empty formula bar takes the link away.
- function linkShape(input){const p=pickedShape(),s=sheet();if(!p)return;const v=input.trim();
+ function linkShape(input){const p=pickedShape(),s=sheet();if(!p){if(chosen.length&&input.trim()){paintSelection();error(Error('セルに結び付けられるのは、図形1つの文字だけです（画像やグループ、いくつも選んだ図形は結び付けられません）'));}return;}const v=input.trim();
    if(!v){if(p.textLink!==undefined)transaction(()=>{delete p.textLink;});else paintSelection();focusGrid();return;}
    const m=/^=\s*(?:('(?:[^']|'')+'|[^!'\s]+)!)?\$?([A-Za-z]{1,3})\$?([1-9]\d*)\s*$/.exec(v);
    const other=m&&m[1]&&C.sheetName(m[1]).toLowerCase()!==s.name.toLowerCase();
@@ -570,15 +622,15 @@
    const cst=stAt(...rc);transaction(()=>{p.textLink=C.addr(...rc);p.s={...(p.s||{}),font:cst.font,size:cst.size,bold:cst.bold,italic:cst.italic,underline:cst.underline,strike:cst.strike,color:cst.color};});
    focusGrid();say('図形の文字をセル '+p.textLink+' に結び付けました');}
  // The name box, the formula bar and the ribbon show what is chosen: its name, its text link (=$A$1) and its look.
- function paintPicked(){if(!chosen.length)return;const s=sheet(),L=lay(),fs=chosenFrames(L),shapes=chosenShapes(L),p=shapes[0]||null,st=p?S.look(p):S.look({shape:'rect'}),hex=v=>v==='none'?'#ffffff':v,one=pickedShape();
+ function paintPicked(){if(!chosen.length)return;const s=sheet(),L=lay(),fs=chosenFrames(L),shapes=chosenShapes(L),p=shapes[0]||null,st=p?S.look(p):S.look({shape:'rect'}),one=pickedShape(),boxes=shapes.some(q=>!S.isLine(q.shape));
    $('name-box').value=fs.length===1?drawingName(s,fs[0].item.id):'';
    if(formulaEditing!=='shape')$('formula').value=!one||one.textLink===undefined?'':one.textLink==='#REF!'?'=#REF!':one.textLink.replace(/^([A-Z]+)(\d+)$/,'=$$$1$$$2');
-   $('font').value=st.font;$('font-size').value=st.size;$('font-color').value=st.color;$('fill-color').value=hex(st.fill);$('align').value=st.align;$('valign').value=st.valign;
+   show('font',st.font);show('font-size',st.size);show('align',st.align);show('valign',st.valign);for(const el of document.querySelectorAll(CELL_ONLY))el.disabled=true;for(const el of document.querySelectorAll(TEXT_FORMATS))el.disabled=!boxes;
    document.querySelectorAll('[data-style]').forEach(b=>b.setAttribute('aria-pressed',String(!!st[b.dataset.style])));
-   $('shape-fill').value=hex(st.fill);$('shape-line').value=st.line==='none'?'#000000':st.line;$('shape-line-width').value=String(st.lineWidth);$('shape-line-dash').value=st.lineDash;
-   const ends=shapes.length>0&&shapes.every(q=>S.isLine(q.shape)||q.shape==='arc');$('shape-head').value=st.headEnd;$('shape-tail').value=st.tailEnd;$('shape-head').disabled=!ends;$('shape-tail').disabled=!ends;
-   for(const id of ['shape-fill','shape-fill-none','shape-line','shape-line-none','shape-line-width','shape-line-dash','shape-change','shape-effects'])$(id).disabled=!shapes.length;
-   const f=fs[0];$('shape-width').value=(f.w/CM).toFixed(2);$('shape-height').value=(f.h/CM).toFixed(2);$('selection-size').textContent='';$('stats').textContent='';
+   show('shape-line-width',String(st.lineWidth));show('shape-line-dash',st.lineDash);
+   const ends=shapes.length>0&&shapes.every(q=>S.isLine(q.shape)||q.shape==='arc');show('shape-head',st.headEnd);show('shape-tail',st.tailEnd);$('shape-head').disabled=!ends;$('shape-tail').disabled=!ends;
+   for(const id of ['shape-line','shape-line-menu','shape-line-width','shape-line-dash','shape-effects'])$(id).disabled=!shapes.length;for(const id of ['shape-fill','shape-fill-menu','shape-change'])$(id).disabled=!boxes;
+   const f=fs[0];show('shape-width',(f.w/CM).toFixed(2));show('shape-height',(f.h/CM).toFixed(2));$('selection-size').textContent='';$('stats').textContent='';
    document.querySelector('[data-tab="shape"]').textContent=shapes.length?'図形の書式':'図の形式';paintPane();}
  function updateShapeTab(){const on=chosen.length>0;document.querySelector('[data-tab="shape"]').hidden=!on;if(!on&&!$('ribbon-shape').hidden)showTab('home');if(!on)$('shape-pane').hidden=true;}
  // The gallery of 挿入 → 図形: Excel's groups, each shape drawn as an outline. 図形の変更 shows it too, to change the
@@ -593,7 +645,9 @@
  function closeGallery(){$('shape-gallery').hidden=true;}
  function beginDrawing(item){commit();closePopup();drawingItem=item;viewport.classList.add('drawing');say('シートの上をドラッグして図形を描きます（Shiftで縦横比を保つ・線は45°ずつ）。'+(S.isLine(item.shape)?'図形の接続点（灰色の点）から引くとつながります。':'クリックだけでも置けます。')+'Escで取り消し');focusGrid();}
  function endDrawing(){drawingItem=null;viewport.classList.remove('drawing');showSites(null);}
- function changeShape(item){const shapes=chosenShapes().filter(p=>!S.isLine(p.shape));if(!shapes.length||S.isLine(item.shape))return;transaction(()=>{for(const p of shapes){p.shape=item.shape;delete p.adj;if(item.textbox)p.textbox=true;else delete p.textbox;}C.unlinkMissing(sheet());});focusGrid();}
+ function changeShape(item){const shapes=chosenShapes().filter(p=>!S.isLine(p.shape));if(!shapes.length||S.isLine(item.shape))return;
+   transaction(()=>{for(const p of shapes){const before=S.look(p);p.shape=item.shape;delete p.adj;if(item.textbox)p.textbox=true;const after=S.look(p),st={...(p.s||{})};
+     for(const k of C.FIELDS.shapeStyle)if(st[k]===undefined&&before[k]!=null&&JSON.stringify(before[k])!==JSON.stringify(after[k]))st[k]=before[k];if(Object.keys(st).length)p.s=st;}C.unlinkMissing(sheet());});choose(chosen);}
  // Connection sites: while a connector is drawn, or its end dragged, the sites of the shape under the pointer are shown
  // as grey dots, and an end dropped near one (10 screen px) connects to it.
  function siteUnder(e,exclude){const L=lay(),z=zoomFactor();for(const el of document.elementsFromPoint(e.clientX,e.clientY)){const host=el.closest?.('[data-shape],[data-picture]');if(!host)continue;const id=host.dataset.shape??host.dataset.picture;if(id===exclude)continue;
@@ -603,16 +657,19 @@
    el.innerHTML=hit.list.map(q=>'<span class="site'+(hit.best&&hit.best.site===q.site?' near':'')+'" style="left:'+(q.x+ORIGIN)+'px;top:'+(q.y+HEAD)+'px"></span>').join('');}
  // The box a drag from the start point draws: with Shift a square (a circle), or a line at a multiple of 45°. A line
  // keeps its direction in its flips; other shapes are drawn the same whichever way the drag goes.
- function drawnBox(d,pt,shiftKey){const line=S.isLine(d.item.shape);let dx=pt.x-d.start.x,dy=pt.y-d.start.y;
+ function gridLines(s){const L=lay();return {xs:Array.from({length:s.cols+1},(_,c)=>L.colX(c)),ys:Array.from({length:s.rows+1},(_,r)=>L.rowY(r))};}
+ function drawnBox(d,pt,shiftKey,e){const line=S.isLine(d.item.shape),snap=!line&&!!e&&snapGrid!==e.altKey,g=snap?gridLines(sheet()):null,st=snap?{x:nearest(d.start.x,g.xs),y:nearest(d.start.y,g.ys)}:d.start;
+   if(snap)pt={x:nearest(pt.x,g.xs),y:nearest(pt.y,g.ys)};let dx=pt.x-st.x,dy=pt.y-st.y;const centre=!!e?.ctrlKey;
    if(shiftKey){if(line){const len=Math.hypot(dx,dy),a=Math.round(Math.atan2(dy,dx)/(Math.PI/4))*Math.PI/4;dx=len*Math.cos(a);dy=len*Math.sin(a);}else{const m=Math.max(Math.abs(dx),Math.abs(dy));dx=(dx<0?-1:1)*m;dy=(dy<0?-1:1)*m;}}
-   return {left:Math.min(d.start.x,d.start.x+dx),top:Math.min(d.start.y,d.start.y+dy),w:Math.round(Math.abs(dx)),h:Math.round(Math.abs(dy)),flipH:line&&dx<0,flipV:line&&dy<0};}
+   let left=centre?st.x-Math.abs(dx):Math.min(st.x,st.x+dx),top=centre?st.y-Math.abs(dy):Math.min(st.y,st.y+dy),w=Math.round(Math.abs(dx)*(centre?2:1)),h=Math.round(Math.abs(dy)*(centre?2:1));if(left<0){w=Math.max(0,w+Math.round(left));left=0;}if(top<0){h=Math.max(0,h+Math.round(top));top=0;}
+   return {left,top,w,h,flipH:line&&dx<0,flipV:line&&dy<0};}
  function drawnShape(d,box){const s=sheet(),p={id:uid('shape-'),...S.fromGallery(d.item),r:0,c:0,x:0,y:0,w:Math.min(10000,box.w),h:Math.min(10000,box.h)};if(box.flipH)p.flipH=true;if(box.flipV)p.flipV=true;C.anchorAt(s,p,box.left,box.top);return p;}
  function startDraw(e){e.preventDefault();e.stopPropagation();commit();if(chosen.length){if(shapeTyping)finishTyping();chosen=[];renderPictures();}
-   const line=S.isLine(drawingItem.shape),hit=line?siteUnder(e,null):null,start=hit?.best?{x:hit.best.x,y:hit.best.y}:sheetPoint(e);
+   const line=S.isLine(drawingItem.shape),hit=line?siteUnder(e,null):null,start=hit?.best?{x:hit.best.x,y:hit.best.y}:panePoint(e);
    shapeDrag={kind:'draw',item:drawingItem,start,from:hit?.best?{id:hit.best.id,site:hit.best.site}:null,moved:false};}
  // Excel's size for a shape placed with a click: 2.54cm square (a line 2.54cm across, a text box wide enough for a few words).
- function finishDraw(d,e){$('pictures').querySelector('.drawing-preview')?.remove();const item=d.item,line=S.isLine(item.shape),hit=line&&d.moved?siteUnder(e,null):null,pt=hit?.best?{x:hit.best.x,y:hit.best.y}:sheetPoint(e);endDrawing();
-   const box=d.moved?drawnBox(d,pt,e.shiftKey&&!hit?.best):{left:d.start.x,top:d.start.y,w:item.textbox?160:96,h:line?0:item.textbox?40:96,flipH:false,flipV:false};
+ function finishDraw(d,e){$('pictures').querySelector('.drawing-preview')?.remove();const item=d.item,line=S.isLine(item.shape),hit=line&&d.moved?siteUnder(e,null):null,pt=hit?.best?{x:hit.best.x,y:hit.best.y}:panePoint(e);endDrawing();
+   const box=d.moved?drawnBox(d,pt,e.shiftKey&&!hit?.best,e):{left:d.start.x,top:d.start.y,w:item.textbox?160:96,h:line?0:item.textbox?40:96,flipH:false,flipV:false};
    const p=drawnShape(d,box);if(d.from)p.from=d.from;if(hit?.best&&!(d.from&&d.from.id===hit.best.id&&d.from.site===hit.best.site))p.to={id:hit.best.id,site:hit.best.site};
    if(addShape(p,p.from||p.to?'コネクタでつなぎました。つないだ図形を動かすと、コネクタもついていきます':'図形を挿入しました。文字を打つと図形に入ります。')&&item.textbox&&startTyping())caretEnd();}
  // What a click on an object chooses (Excel): the object at the top; in a chosen group, a second click chooses the object
@@ -632,7 +689,8 @@
    const host=e.target.closest('[data-shape],[data-picture],[data-group]');if(!host)return;
    e.preventDefault();e.stopPropagation();commit();closePopup();const s=sheet(),L=C.drawingLayout(s),hostId=host.dataset.shape??host.dataset.picture??host.dataset.group,handle=e.target.dataset.handle,adj=e.target.dataset.adj;
    if((handle||adj!==undefined)&&chosen.includes(hostId)&&e.button===0){const f=L.get(hostId),kind=adj!==undefined?'adj':handle==='rot'?'rot':handle==='start'||handle==='end'?'end':'size';
-     shapeDrag={kind,handle,adj:+adj,id:hostId,ids:kind==='size'||kind==='rot'?[...chosen]:[hostId],start:sheetPoint(e),shift:frozenShift(s,f.root),before:checkpoint(),moved:false,...dragState(s)};focusGrid();return;}
+     const hr=e.target.getBoundingClientRect(),start=sheetPoint(e),hc=sheetPoint({clientX:hr.left+hr.width/2,clientY:hr.top+hr.height/2});
+     shapeDrag={kind,handle,adj:+adj,id:hostId,ids:kind==='size'||kind==='rot'?[...chosen]:[hostId],start,grab:{x:hc.x-start.x,y:hc.y-start.y},shift:frozenShift(s,f.root),before:checkpoint(),moved:false,...dragState(s)};focusGrid();return;}
    if(host.dataset.group)return;
    const {target,drill}=clickTarget(L,hostId),now=Date.now(),again=e.button===0&&chosen.length===1&&chosen[0]===target&&kindOf(L.get(target).item)==='shape'&&now-lastPress.t<500&&Math.hypot(e.clientX-lastPress.x,e.clientY-lastPress.y)<6;lastPress={t:now,x:e.clientX,y:e.clientY};
    const sameLevel=chosen.length&&L.get(target).parent===L.get(chosen[0])?.parent;let toggleOff=null,alone=null;
@@ -667,9 +725,12 @@
  const inParent=(L,f,pt)=>{const [x,y]=S.mat.apply(S.mat.inv(parentMatrix(L,f)),pt.x,pt.y);return {x,y};};
  // One step of a drag: the objects are put back as they were when it started and then moved, sized, turned or adjusted
  // as far as the pointer is now; connectors whose shapes moved are routed again.
- function dragTo(d,e){const s=sheet(),pt=sheetPoint(e);restore(s,d);const L=C.drawingLayout(s),f=L.get(d.id);if(!f)return;const at={x:pt.x-(d.shift?.x||0),y:pt.y-(d.shift?.y||0)};
+ function dragTo(d,e){const s=sheet(),pt=sheetPoint(e);restore(s,d);const L=C.drawingLayout(s),f=L.get(d.id);if(!f)return;const at={x:pt.x+(d.grab?.x||0)-(d.shift?.x||0),y:pt.y+(d.grab?.y||0)-(d.shift?.y||0)};
    if(d.kind==='move'){let dx=pt.x-d.start.x,dy=pt.y-d.start.y;if(e.shiftKey){if(Math.abs(dx)>Math.abs(dy))dy=0;else dx=0;}[dx,dy]=snapMove(s,L,d.ids,dx,dy,e);
-     C.placeDrawings(s,L,d.ids.map(id=>{const g=L.get(id),[vx,vy]=S.mat.vector(S.mat.inv(parentMatrix(L,g)),dx,dy);return {id,left:g.left+vx,top:g.top+vy};}));detachMoving(s,d.ids);}
+     for(const id of d.ids){const g=L.get(id);if(!g)continue;const b=C.seenBox(g);dx=Math.max(dx,-b.l);dy=Math.max(dy,-b.t);}
+     const fr=s.freeze?.rows||0,fc=s.freeze?.cols||0,z=zoomFactor(),sy=viewport.scrollTop/z,sx=viewport.scrollLeft/z,fy=L.rowY(fr),fx=L.colX(fc);
+     C.placeDrawings(s,L,d.ids.map(id=>{const g=L.get(id),[vx,vy]=S.mat.vector(S.mat.inv(parentMatrix(L,g)),dx,dy);let left=g.left+vx,top=g.top+vy;
+       if(!g.parent){if(fr&&sy){const v=top+(g.item.r<fr?sy:0);top=v<sy+fy?v-sy:v;}if(fc&&sx){const v=left+(g.item.c<fc?sx:0);left=v<sx+fx?v-sx:v;}}return {id,left,top};}));detachMoving(s,d.ids);}
    else if(d.kind==='rot'){let a=Math.atan2(at.y-f.cy,at.x-f.cx)*180/Math.PI+90;a=e.shiftKey?Math.round(a/15)*15:Math.round(a);const delta=a-f.rot,once=f.parent?L.get(f.parent.id).flipH!==L.get(f.parent.id).flipV:false;
      C.placeDrawings(s,L,d.ids.map(id=>{const g=L.get(id);return {id,left:g.left,top:g.top,rot:((g.item.rot||0)+(once?-delta:delta)+3600)%360};}));}
    else if(d.kind==='adj'){const p=f.item,[x,y]=S.mat.apply(S.mat.inv(f.m),at.x,at.y),all=S.adjustTo(p.shape,f.w,f.h,p.adj||{},d.adj,x,y),base=S.adjustValues(p.shape,{}),adj={};
@@ -681,33 +742,46 @@
      const start=d.handle==='start'?[mx,my]:fixed,end=d.handle==='start'?fixed:[mx,my],x1=Math.min(start[0],end[0]),x2=Math.max(start[0],end[0]),y1=Math.min(start[1],end[1]),y2=Math.max(start[1],end[1]),[ox,oy]=turn((x1+x2)/2-F.w/2,(y1+y2)/2-F.h/2,F.rot);
      const w=Math.min(10000,x2-x1),h=Math.min(10000,y2-y1);C.placeDrawings(s,L,[{id:p.id,left:cx+ox-w/2,top:cy+oy-h/2,w,h,flipH:start[0]>end[0],flipV:start[1]>end[1]}]);
      const k=d.handle==='start'?'from':'to';if(d.link)p[k]=d.link;else delete p[k];}
-   else{const picture=kindOf(f.item)==='picture',[hx,hy]=HANDLES[d.handle],corner=hx!==.5&&hy!==.5,b=sizeBox(boxOf(f),d.handle,inParent(L,f,at),e,e.shiftKey||picture&&corner);
+   else{const picture=kindOf(f.item)==='picture',pf=f.parent?L.get(f.parent.id):null,[sx0,sy0]=HANDLES[d.handle],hx=pf?.flipH?1-sx0:sx0,hy=pf?.flipV?1-sy0:sy0,handle=Object.keys(HANDLES).find(k=>HANDLES[k][0]===hx&&HANDLES[k][1]===hy),corner=hx!==.5&&hy!==.5,b=sizeBox(boxOf(f),handle,inParent(L,f,at),e,e.shiftKey||picture&&corner);
+     if(!f.parent&&!((f.item.rot||0)%360)){if(b.left<0){b.w=Math.max(0,b.w+b.left);b.left=0;}if(b.top<0){b.h=Math.max(0,b.h+b.top);b.top=0;}
+       if(snapGrid!==e.altKey&&!e.ctrlKey){const {xs,ys}=gridLines(s),q=inParent(L,f,at);if(hx!==.5){const r=b.left+b.w;if(Math.abs(b.left-q.x)<Math.abs(r-q.x)){const to=nearest(b.left,xs);b.w=Math.max(0,r-to);b.left=to;}else b.w=Math.max(0,nearest(r,xs)-b.left);}
+         if(hy!==.5){const bt=b.top+b.h;if(Math.abs(b.top-q.y)<Math.abs(bt-q.y)){const to=nearest(b.top,ys);b.h=Math.max(0,bt-to);b.top=to;}else b.h=Math.max(0,nearest(bt,ys)-b.top);}}
+       const F0=boxOf(f);if(F0.w)b.sx=(b.sx<0?-1:1)*b.w/F0.w;if(F0.h)b.sy=(b.sy<0?-1:1)*b.h/F0.h;}
      C.placeDrawings(s,L,d.ids.map(id=>{if(id===d.id)return {id,left:b.left,top:b.top,w:b.w,h:b.h,flipH:b.flipH,flipV:b.flipV};
        const g=L.get(id),G=boxOf(g),centre=e.ctrlKey,fx=centre?G.w/2:hx===0?G.w:0,fy=centre?G.h/2:hy===0?G.h:0,hxv=hx*G.w,hyv=hy*G.h,o=spanBox(G,hx,hy,fx,fy,hx===.5?null:(hxv-fx)*b.sx,hy===.5?null:(hyv-fy)*b.sy,centre);
        return {id,left:o.left,top:o.top,w:o.w,h:o.h,flipH:o.flipH,flipV:o.flipV};}));}
    C.rerouteConnectors(s,d.sheet0);}
- document.addEventListener('pointermove',e=>{const d=shapeDrag;
-   if(!d){if(drawingItem&&S.isLine(drawingItem.shape)&&e.target.closest?.('#viewport'))showSites(siteUnder(e,null));return;}
-   const s=sheet(),pt=sheetPoint(e);if(!d.moved&&Math.hypot(pt.x-d.start.x,pt.y-d.start.y)*zoomFactor()<3)return;d.moved=true;
+ function moveShapeDrag(e){const d=shapeDrag;if(!d)return;
+   const s=sheet(),pt=d.kind==='draw'||d.kind==='marquee'?panePoint(e):sheetPoint(e);if(!d.moved&&Math.hypot(pt.x-d.start.x,pt.y-d.start.y)*zoomFactor()<3)return;d.moved=true;
    if(d.kind==='draw'){const line=S.isLine(d.item.shape),hit=line?siteUnder(e,null):null;if(line)showSites(hit);const at=hit?.best?{x:hit.best.x,y:hit.best.y}:pt;
-     const box=drawnBox(d,at,e.shiftKey&&!hit?.best),p=drawnShape(d,box),L=C.drawingLayout({...s,images:undefined,shapes:[p]}),el=shapeElement(s,L.get(p.id),'drawing');el.classList.add('drawing-preview');
-     const old=$('pictures').querySelector('.drawing-preview');if(old)old.replaceWith(el);else $('pictures').append(el);return;}
-   if(d.kind==='marquee'){d.now=pt;const r=marqueeRect(d);let el=$('marquee');if(!el){el=document.createElement('div');el.id='marquee';$('pictures').append(el);}Object.assign(el.style,{left:r.l+ORIGIN+'px',top:r.t+HEAD+'px',width:r.r-r.l+'px',height:r.b-r.t+'px'});return;}
-   dragTo(d,e);renderPictures();});
+     const box=drawnBox(d,at,e.shiftKey&&!hit?.best,e),p=drawnShape(d,box),L=C.drawingLayout({...s,images:undefined,shapes:[p]}),el=shapeElement(s,L.get(p.id),'drawing');el.classList.add('drawing-preview');
+     const old=$('pictures').querySelector('.drawing-preview');if(old)old.replaceWith(el);else $('pictures').append(el);stickPictures();return;}
+   if(d.kind==='marquee'){d.now=pt;const r=marqueeRect(d);let el=$('marquee');if(!el){el=document.createElement('div');el.id='marquee';el.dataset.freeze=d.pane||'';$('pictures').append(el);}Object.assign(el.style,{left:r.l+ORIGIN+'px',top:r.t+HEAD+'px',width:r.r-r.l+'px',height:r.b-r.t+'px'});stickPictures();return;}
+   dragTo(d,e);renderPictures();}
+ let edgeTimer=0,edgeEvent=null;
+ function edgeScroll(e){const vp=viewport.getBoundingClientRect(),corner=grid.tHead.rows[0].cells[0].getBoundingClientRect(),dy=e.clientY>vp.bottom-20?25:e.clientY<corner.bottom?-25:0,dx=e.clientX>vp.right-20?25:e.clientX<corner.right?-25:0;
+   edgeEvent=e;if(!dx&&!dy){clearInterval(edgeTimer);edgeTimer=0;return;}if(!edgeTimer)edgeTimer=setInterval(()=>{const q=edgeEvent,v=viewport.getBoundingClientRect(),k=grid.tHead.rows[0].cells[0].getBoundingClientRect();
+     if(!shapeDrag||!q){clearInterval(edgeTimer);edgeTimer=0;return;}viewport.scrollTop+=q.clientY>v.bottom-20?25:q.clientY<k.bottom?-25:0;viewport.scrollLeft+=q.clientX>v.right-20?25:q.clientX<k.right?-25:0;moveShapeDrag(q);},60);}
+ document.addEventListener('pointermove',e=>{if(!shapeDrag){if(drawingItem&&S.isLine(drawingItem.shape)&&e.target.closest?.('#viewport'))showSites(siteUnder(e,null));return;}edgeScroll(e);moveShapeDrag(e);});
+ // Esc during a drag puts back what was dragged, and draws nothing (Excel).
+ document.addEventListener('keydown',e=>{if(e.key!=='Escape'||!shapeDrag)return;e.preventDefault();e.stopImmediatePropagation();const d=shapeDrag;shapeDrag=null;clearInterval(edgeTimer);edgeTimer=0;showSites(null);
+   $('pictures').querySelector('.drawing-preview')?.remove();$('marquee')?.remove();if(d.kind==='draw'){endDrawing();say('図形の挿入を取り消しました');focusGrid();return;}if(d.draw0){restore(sheet(),d);renderPictures();}say('操作を取り消しました');focusGrid();},true);
  const marqueeRect=d=>({l:Math.min(d.start.x,d.now.x),t:Math.min(d.start.y,d.now.y),r:Math.max(d.start.x,d.now.x),b:Math.max(d.start.y,d.now.y)});
- document.addEventListener('pointerup',e=>{const d=shapeDrag;if(!d)return;shapeDrag=null;showSites(null);
+ document.addEventListener('pointerup',e=>{const d=shapeDrag;if(!d)return;shapeDrag=null;clearInterval(edgeTimer);edgeTimer=0;showSites(null);
    if(d.kind==='draw'){finishDraw(d,e);return;}
    if(d.kind==='marquee'){$('marquee')?.remove();if(!d.moved){objectSelect=false;$('object-select')?.setAttribute('aria-pressed','false');return;}const r=marqueeRect(d),L=lay();
      choose([...L.values()].filter(f=>!f.parent).filter(f=>{const b=C.seenBox(f);return b.l>=r.l&&b.r<=r.r&&b.t>=r.t&&b.b<=r.b;}).map(f=>f.item.id));return;}
    if(!d.moved){if(d.toggleOff){choose(chosen.filter(id=>id!==d.toggleOff));return;}if(d.drill){choose([d.drill]);return;}if(d.alone){choose([d.alone]);return;}if(d.again&&startTyping())caretEnd();focusGrid();return;}
    const s=sheet();
    // Ctrl+drag leaves the objects where they were and puts copies where they were dragged, as in Excel.
-   if(d.kind==='move'&&d.copy&&e.ctrlKey){const moved=C.clone({images:s.images,shapes:s.shapes});restore(s,d);const L0=C.drawingLayout(s),f0=L0.get(d.ids[0]),L1=C.drawingLayout({...s,images:moved.images,shapes:moved.shapes}),f1=L1.get(d.ids[0]);
+   if(d.kind==='move'&&e.ctrlKey){const moved=C.clone({images:s.images,shapes:s.shapes});restore(s,d);const L0=C.drawingLayout(s),f0=L0.get(d.ids[0]),L1=C.drawingLayout({...s,images:moved.images,shapes:moved.shapes}),f1=L1.get(d.ids[0]);
      chosen=[...d.ids];duplicateChosen(f1.cx-f0.cx,f1.cy-f0.cy);return;}
    if(JSON.stringify(d.before.book)!==JSON.stringify(book)){history.push(d.before);if(history.length>100)history.shift();future=[];}render();focusGrid();});
  // Keys while objects are chosen (#shape-editor has the focus).
  function shapeKeydown(e){if(e.isComposing||shapeComposing)return;const cmd=e.ctrlKey||e.metaKey;if(!chosen.length)return;
-   if(shapeTyping){if(e.key==='Escape'){e.preventDefault();finishTyping();focusGrid();}else if(e.key==='Tab'){e.preventDefault();shapeEditor.setRangeText('\t',shapeEditor.selectionStart,shapeEditor.selectionEnd,'end');placeShapeEditor();}return;}
+   if(shapeTyping){const style=cmd&&!e.altKey?{b:'bold',i:'italic',u:'underline'}[e.key.toLowerCase()]:null;
+     if(style){e.preventDefault();const a=shapeEditor.selectionStart,z=shapeEditor.selectionEnd;finishTyping();const p=pickedShape();if(p)shapeFormat({[style]:!S.look(p)[style]},chosen,{focus:false});if(startTyping()){shapeEditor.focus({preventScroll:true});shapeEditor.setSelectionRange(a,z);}return;}
+     if(e.key==='Escape'){e.preventDefault();finishTyping();focusGrid();}else if(e.key==='Tab'){e.preventDefault();shapeEditor.setRangeText('\t',shapeEditor.selectionStart,shapeEditor.selectionEnd,'end');placeShapeEditor();}return;}
    if(drawingItem&&e.key==='Escape'){e.preventDefault();endDrawing();say('図形の挿入を取り消しました');return;}
    if(e.key==='Delete'||e.key==='Backspace'){e.preventDefault();removeChosen();return;}
    if(e.key==='Escape'){e.preventDefault();closePopup();unpick();return;}
@@ -740,22 +814,25 @@
    const l=Math.min(...parts.map(q=>q.cx-q.w/2)),t=Math.min(...parts.map(q=>q.cy-q.h/2)),W=Math.ceil(Math.max(...parts.map(q=>q.cx+q.w/2))-l),H=Math.ceil(Math.max(...parts.map(q=>q.cy+q.h/2))-t);
    return {w:W,h:H,svg:'<svg xmlns="http://www.w3.org/2000/svg" width="'+W+'" height="'+H+'" viewBox="0 0 '+W+' '+H+'">'+parts.map(q=>'<svg x="'+(q.cx-q.w/2-l)+'" y="'+(q.cy-q.h/2-t)+'"'+q.svg.slice(4)).join('')+'</svg>'};}
  async function copyDrawings(cut=false){const s=sheet(),L=C.drawingLayout(s),fs=chosenFrames(L);if(!fs.length)return;const pictureOnly=fs.length===1&&kindOf(fs[0].item)==='picture'&&!fs[0].rot&&!fs[0].flipH&&!fs[0].flipV;
-   shapeClip={items:fs.map(f=>{const c=C.clone(f.item);delete c.r;delete c.c;return {item:c,left:f.cx-f.w/2,top:f.cy-f.h/2,rot:f.rot,flipH:f.flipH,flipV:f.flipV};}),w:0,h:0,local:false};
-   let blob;if(pictureOnly){const p=fs[0].item,data=assets.get(p.asset);blob=C.isSvg(data)?pngBlob(pictureUrl(p),p.w,p.h):pngBlob(data);shapeClip=null;}
+   shapeClip={items:fs.map(f=>{const c=C.clone(f.item);delete c.r;delete c.c;return {item:c,left:f.cx-f.w/2,top:f.cy-f.h/2,rot:f.rot,flipH:f.flipH,flipV:f.flipV};}),w:0,h:0,local:false,sheet:s.id};
+   let blob;if(pictureOnly){const p=fs[0].item,data=assets.get(p.asset);blob=C.isSvg(data)?pngBlob(pictureUrl(p),p.w,p.h):pngBlob(data);const clip=shapeClip;clip.ready=Promise.resolve(blob).then(imageSize).then(z=>{if(z){clip.w=z.w;clip.h=z.h;}});}
    else{const pic=fs.length===1&&kindOf(fs[0].item)==='shape'?shapePng({...fs[0].item,rot:fs[0].rot,flipH:fs[0].flipH,flipV:fs[0].flipV}):drawingsPng(L,fs);shapeClip.w=pic.w;shapeClip.h=pic.h;blob=pngBlob(C.pictureSrc(pic.svg),pic.w,pic.h);}
-   try{await navigator.clipboard.write([new ClipboardItem({'image/png':blob})]);}catch(e){if(pictureOnly){error(Error('画像をコピーできませんでした: '+(e.message||e)));focusGrid();return;}shapeClip.local=true;}
+   try{await navigator.clipboard.write([new ClipboardItem({'image/png':blob})]);}catch(e){shapeClip.local=true;if(pictureOnly){say('画像をこのページの中だけにコピーしました（クリップボードには書けませんでした）');focusGrid();return;}}
    if(cut)removeChosen(pictureOnly?'画像を切り取りました':'図形を切り取りました');else say(pictureOnly?'画像をコピーしました':'図形をコピーしました。このシートやほかのシートで貼り付けられます（Excelには図として貼り付けられます）');focusGrid();}
  // Pasted objects go at the top of the sheet, in front, as they were seen: 10px right and down of the chosen object, else
  // at the active cell. Links to cells outside this sheet become #REF!, connections to what was not copied are dropped.
- function pasteDrawings(){const s=sheet(),L=C.drawingLayout(s),copies=freshCopies(shapeClip.items.map(e=>e.item)),at=chosenFrames(L)[0],l0=Math.min(...shapeClip.items.map(e=>e.left)),t0=Math.min(...shapeClip.items.map(e=>e.top));
+ function pasteDrawings(){const s=sheet(),L=C.drawingLayout(s),copies=freshCopies(shapeClip.items.map(e=>e.item)),at=chosenFrames(L)[0],boxes=shapeClip.items.map(e=>{const z=C.drawingSize(e.item);return C.boundBox({rot:e.rot},e.left,e.top,z.w,z.h);}),l0=Math.min(...boxes.map(b=>b.l)),t0=Math.min(...boxes.map(b=>b.t));
+   const src=shapeClip.sheet&&shapeClip.sheet!==s.id?book.sheets.find(x=>x.id===shapeClip.sheet):null;let baked=false;
+   if(src)C.eachDrawing({shapes:copies},p=>{if(kindOf(p)==='shape'&&(p.textLink!==undefined||p.bind)){const t=C.shapeText(book,src,p,renderCache);delete p.textLink;delete p.bind;if(t)p.text=t;else delete p.text;baked=true;}
+     else if(kindOf(p)==='picture'&&p.bind){const data=assets.get(p.asset);if(C.isSvg(data)){const id=uid('asset-');assets.set(id,C.boundSvg(book,src,p,data,renderCache));p.asset=id;}delete p.bind;baked=true;}});
    const dx=at?at.cx-at.w/2+10-shapeClip.items[0].left:L.colX(active[1])-l0,dy=at?at.cy-at.h/2+10-shapeClip.items[0].top:L.rowY(active[0])-t0;
    C.eachDrawing({shapes:copies},p=>{if(p.textLink!==undefined&&C.cellRefProblem(s,p.textLink))delete p.textLink;for(const [n,ref] of Object.entries(p.bind||{}))if(C.cellRefProblem(s,ref))p.bind[n]='#REF!';});
    let n=0;C.eachDrawing(s,()=>n++);C.eachDrawing({shapes:copies},()=>n++);if(n>1000){error(Error('1シートに置ける図形は1000個までです'));return;}
    if(!transaction(()=>{const list=C.drawings(s);copies.forEach((p,i)=>{const e=shapeClip.items[i];for(const k of ['rot','flipH','flipV'])delete p[k];if(e.rot)p.rot=Math.round(e.rot*100)/100%360;if(e.flipH)p.flipH=true;if(e.flipV)p.flipV=true;C.anchorAt(s,p,e.left+dx,e.top+dy);list.push(p);});
-     C.setDrawings(s,list);C.unlinkMissing(s);}))return;choose(copies.map(p=>p.id));showTab('shape');say('図形を貼り付けました');}
+     C.setDrawings(s,list);C.unlinkMissing(s);}))return;choose(copies.map(p=>p.id));showTab('shape');say(baked?'図形を貼り付けました。別のシートに貼ったので、セルと結んだ文字は、今の文字のまま結び付きを外しました':'図形を貼り付けました');}
  function imageSize(blob){return new Promise(ok=>{const url=URL.createObjectURL(blob),i=new Image();i.onload=()=>{URL.revokeObjectURL(url);ok({w:i.naturalWidth,h:i.naturalHeight});};i.onerror=()=>{URL.revokeObjectURL(url);ok(null);};i.src=url;});}
  // A picture on the clipboard is the copied objects when it has the size of their picture.
- async function pasteImage(image){if(shapeClip){const size=await imageSize(image);if(size&&size.w===shapeClip.w&&size.h===shapeClip.h){pasteDrawings();return;}}insertPicture(image).catch(error);}
+ async function pasteImage(image){if(shapeClip){await shapeClip.ready;const size=await imageSize(image);if(size&&size.w===shapeClip.w&&size.h===shapeClip.h){pasteDrawings();return;}}insertPicture(image).catch(error);}
  document.addEventListener('copy',e=>{if(document.activeElement!==shapeEditor||shapeTyping||!chosen.length)return;e.preventDefault();copyDrawings(false);});
  document.addEventListener('cut',e=>{if(document.activeElement!==shapeEditor||shapeTyping||!chosen.length)return;e.preventDefault();copyDrawings(true);});
  document.addEventListener('paste',e=>{if(document.activeElement!==shapeEditor||shapeTyping||modalOpen())return;e.preventDefault();
@@ -764,9 +841,9 @@
  // グループ化 (Excel's 配置 → グループ化): a group of the chosen objects, taking them apart again, and 再グループ化 of what
  // was taken apart.
  function groupChosen(){if(chosen.length<2){say('グループ化するには、図形を2つ以上選んでください');return;}const gid=uid('group-');if(transaction(()=>{C.groupDrawings(sheet(),chosen,gid);chosen=[gid];}))choose([gid]);}
- function ungroupChosen(){const L=lay(),groups=chosenFrames(L).filter(f=>kindOf(f.item)==='group');if(!groups.length){say('グループが選ばれていません');return;}let ids=[];
+ function ungroupChosen(){const L=lay(),own=chosenFrames(L).filter(f=>kindOf(f.item)==='group'),groups=own.length?own:[...new Map(chosenFrames(L).filter(f=>f.parent).map(f=>[f.parent.id,L.get(f.parent.id)])).values()];if(!groups.length){say('グループが選ばれていません');return;}let ids=[];
    if(transaction(()=>{for(const f of groups){const kids=C.ungroupDrawing(sheet(),f.item.id);for(const k of kids)regroups.set(k,{id:f.item.id,ids:kids});ids.push(...kids);}chosen=[...ids];}))choose(ids);}
- function regroupChosen(){const L=lay(),info=chosen.map(id=>regroups.get(id)).find(Boolean);if(!info||!info.ids.every(id=>L.has(id))||new Set(info.ids.map(id=>L.get(id).parent)).size!==1){say('再グループ化できる図形がありません');return;}
+ function regroupChosen(){const info=chosen.map(id=>regroups.get(id)).find(Boolean);if(!regroupable()){say('再グループ化できる図形がありません');return;}
    if(transaction(()=>{C.groupDrawings(sheet(),info.ids,info.id);chosen=[info.id];}))choose([info.id]);}
  function alignChosen(kind){const need=kind==='horizontal'||kind==='vertical'?3:2;if(chosen.length<need){say((need===3?'整列':'配置')+'するには、図形を'+need+'つ以上選んでください');return;}
    const s=sheet();transaction(()=>{C.alignDrawings(s,chosen,kind);});focusGrid();}
@@ -777,22 +854,24 @@
  // Menus that open from the ribbon (図形の効果, 配置, グループ化) and the right-click menu of objects: a list of items; an
  // item with a list opens it beside itself (also with →), a gallery shows its pictures. ↑ ↓ move, Esc closes.
  function closePopup(){const m=$('popup-menu');if(m.hidden)return;m.hidden=true;m.replaceChildren();}
+ function refocus(){if(!moreSession&&(!document.activeElement||document.activeElement===document.body))focusGrid();}
  function openPopup(x,y,items){const m=$('popup-menu');m.replaceChildren(menuList(items));m.hidden=false;
    m.style.left=Math.max(4,Math.min(x,innerWidth-m.offsetWidth-4))+'px';m.style.top=Math.max(4,Math.min(y,innerHeight-m.offsetHeight-4))+'px';m.querySelector('button:not([disabled])')?.focus({preventScroll:true});}
  function popupBelow(button,items){const r=button.getBoundingClientRect();openPopup(r.left,r.bottom+2,items);}
  function menuList(items){const list=document.createElement('div');list.className='menu-list';list.setAttribute('role','menu');
    const subs=()=>list.querySelectorAll(':scope>.menu-sub>.menu-list');
    for(const it of items){if(it==='-'){list.append(document.createElement('hr'));continue;}
-     if(it.gallery){const g=document.createElement('div');g.className='menu-gallery';if(it.title){const h=document.createElement('h4');h.textContent=it.title;g.append(h);}
-       for(const c of it.gallery){const b=document.createElement('button');b.type='button';b.title=c.label;b.setAttribute('aria-label',c.label);b.innerHTML=c.icon;b.classList.toggle('checked',!!c.checked);b.onclick=()=>{closePopup();Promise.resolve(c.run()).catch(error);};g.append(b);}
+     if(it.gallery){const g=document.createElement('div');g.className='menu-gallery'+(it.className?' '+it.className:'');if(it.title){const h=document.createElement('h4');h.textContent=it.title;g.append(h);}
+       for(const c of it.gallery){const b=document.createElement('button');b.type='button';b.title=c.label;b.setAttribute('aria-label',c.label);b.innerHTML=c.icon;b.classList.toggle('checked',!!c.checked);b.onclick=()=>{closePopup();Promise.resolve(c.run()).then(refocus,error);};g.append(b);}
        list.append(g);continue;}
      const b=document.createElement('button');b.type='button';b.setAttribute('role',it.checked===undefined?'menuitem':'menuitemcheckbox');if(it.checked!==undefined)b.setAttribute('aria-checked',String(!!it.checked));
      b.innerHTML='<span class="tick">'+(it.checked?'✓':'')+'</span><span class="label">'+C.esc(it.label)+'</span>'+(it.key?'<kbd>'+C.esc(it.key)+'</kbd>':'')+(it.items?'<span class="more">›</span>':'');b.disabled=!!it.disabled;
      if(it.items){const sub=menuList(it.items),wrap=document.createElement('div');sub.hidden=true;wrap.className='menu-sub';wrap.append(b,sub);
-       const open=()=>{for(const o of subs())o.hidden=o!==sub;sub.hidden=false;};wrap.addEventListener('pointerenter',()=>{if(!b.disabled)open();});
-       b.onclick=()=>{open();sub.querySelector('button:not([disabled])')?.focus({preventScroll:true});};b.addEventListener('keydown',e=>{if(e.key==='ArrowRight'){e.preventDefault();e.stopPropagation();b.onclick();}});
+       const open=()=>{for(const o of subs())o.hidden=o!==sub;sub.hidden=false;const br=b.getBoundingClientRect(),w=sub.offsetWidth,h=sub.offsetHeight;let left=br.right,top=br.top-5;
+         if(left+w>innerWidth-4)left=Math.max(4,br.left-w);if(top+h>innerHeight-4)top=Math.max(4,innerHeight-4-h);sub.style.left=left+'px';sub.style.top=top+'px';};wrap.addEventListener('pointerenter',()=>{if(!b.disabled)open();});
+       b.onclick=it.run?()=>{closePopup();Promise.resolve(it.run()).then(refocus,error);}:()=>{open();sub.querySelector('button:not([disabled])')?.focus({preventScroll:true});};b.addEventListener('keydown',e=>{if(e.key==='ArrowRight'){e.preventDefault();e.stopPropagation();open();sub.querySelector('button:not([disabled])')?.focus({preventScroll:true});}});
        sub.addEventListener('keydown',e=>{if(e.key==='ArrowLeft'){e.preventDefault();e.stopPropagation();sub.hidden=true;b.focus({preventScroll:true});}});list.append(wrap);continue;}
-     b.addEventListener('pointerenter',()=>{for(const o of subs())o.hidden=true;});b.onclick=()=>{closePopup();Promise.resolve(it.run()).catch(error);};list.append(b);}
+     b.addEventListener('pointerenter',()=>{for(const o of subs())o.hidden=true;});b.onclick=()=>{closePopup();Promise.resolve(it.run()).then(refocus,error);};list.append(b);}
    list.addEventListener('keydown',e=>{const bs=[...list.querySelectorAll(':scope>button:not([disabled]),:scope>.menu-sub>button:not([disabled]),:scope>.menu-gallery>button')],i=bs.indexOf(document.activeElement);
      if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();e.stopPropagation();bs[((i<0?0:i+(e.key==='ArrowDown'?1:-1))%bs.length+bs.length)%bs.length]?.focus({preventScroll:true});}
      else if(e.key==='Escape'){e.preventDefault();e.stopPropagation();closePopup();focusGrid();}});
@@ -810,43 +889,129 @@
      {label:'反射',items:[{label:'反射なし',checked:!st.reflection,run:set({reflection:null})},{title:'反射の種類',gallery:S.REFLECTIONS.map(({label,...r})=>({label,icon:effectIcon({reflection:r}),checked:same(st.reflection,r),run:set({reflection:r})}))},'-',{label:'反射のオプション...',run:()=>openPane('reflection')}]},
      {label:'光彩',items:[{label:'光彩なし',checked:!st.glow,run:set({glow:null})},{title:'光彩の種類',gallery:S.GLOW_SIZES.flatMap(size=>S.GLOW_COLORS.map(([color,name])=>{const g={color,size,transparency:0.6};return {label:'光彩: '+size+' pt; '+name,icon:effectIcon({glow:g}),checked:same(st.glow,g),run:set({glow:g})};}))},'-',{label:'光彩のオプション...',run:()=>openPane('glow')}]},
      {label:'ぼかし',items:[{label:'ぼかしなし',checked:!st.softEdge,run:set({softEdge:null})},{title:'ぼかしのバリエーション',gallery:S.SOFT_EDGES.map(v=>({label:v+' pt',icon:effectIcon({softEdge:v}),checked:st.softEdge===v,run:set({softEdge:v})}))},'-',{label:'ぼかしのオプション...',run:()=>openPane('softEdge')}]}];}
+ // Excel's colour palettes (ホーム → フォントの色 / 塗りつぶしの色, 図形の書式 → 図形の塗りつぶし / 図形の枠線, the
+ // right-click menu and the format pane): テーマの色 (the Office theme, and the five lighter and darker steps Excel gives
+ // each), 標準の色, なし and その他の色 (the browser's picker). The values are Excel's (Microsoft 365, measured): a cell
+ // takes the cell value of a theme step, a shape its DrawingML one (lumMod / lumOff), a unit or two apart.
+ const THEME_COLORS=[['白、背景 1','dark5',['FFFFFF','F2F2F2','D9D9D9','BFBFBF','A6A6A6','808080'],['FFFFFF','F2F2F2','D9D9D9','BFBFBF','A6A6A6','7F7F7F']],
+   ['黒、テキスト 1','light5',['000000','808080','595959','404040','262626','0D0D0D'],['000000','7F7F7F','595959','404040','262626','0D0D0D']],
+   ['灰色、背景 2','dark10',['E7E6E6','D0CECE','AEAAAA','757171','3A3838','161616'],['E7E6E6','D0CECE','AFABAB','767171','3B3838','181717']],
+   ['ブルーグレー、テキスト 2','mid',['44546A','D6DCE4','ACB9CA','8497B0','333F4F','222B35'],['44546A','D6DCE5','ADB9CA','8497B0','333F50','222A35']],
+   ['青、アクセント 1','mid',['4472C4','D9E1F2','B4C6E7','8EA9DB','305496','203764'],['4472C4','DAE3F3','B4C7E7','8FAADC','2F5597','203864']],
+   ['オレンジ、アクセント 2','mid',['ED7D31','FCE4D6','F8CBAD','F4B084','C65911','833C0C'],['ED7D31','FBE5D6','F8CBAD','F4B183','C55A11','843C0C']],
+   ['灰色、アクセント 3','mid',['A5A5A5','EDEDED','DBDBDB','C9C9C9','7B7B7B','525252'],['A5A5A5','EDEDED','DBDBDB','C9C9C9','7C7C7C','525252']],
+   ['ゴールド、アクセント 4','mid',['FFC000','FFF2CC','FFE699','FFD966','BF8F00','806000'],['FFC000','FFF2CC','FFE699','FFD966','BF9000','7F6000']],
+   ['青、アクセント 5','mid',['5B9BD5','DDEBF7','BDD7EE','9BC2E6','2F75B5','1F4E78'],['5B9BD5','DEEBF7','BDD7EE','9DC3E6','2E75B6','1F4E79']],
+   ['緑、アクセント 6','mid',['70AD47','E2EFDA','C6E0B4','A9D08E','548235','375623'],['70AD47','E2F0D9','C5E0B4','A9D18E','548235','385723']]];
+ const THEME_STEPS={dark5:['黒 + 基本色 5%','黒 + 基本色 15%','黒 + 基本色 25%','黒 + 基本色 35%','黒 + 基本色 50%'],light5:['白 + 基本色 50%','白 + 基本色 35%','白 + 基本色 25%','白 + 基本色 15%','白 + 基本色 5%'],
+   dark10:['黒 + 基本色 10%','黒 + 基本色 25%','黒 + 基本色 50%','黒 + 基本色 75%','黒 + 基本色 90%'],mid:['白 + 基本色 80%','白 + 基本色 60%','白 + 基本色 40%','黒 + 基本色 25%','黒 + 基本色 50%']};
+ const STANDARD_COLORS=[['C00000','濃い赤'],['FF0000','赤'],['FFC000','オレンジ'],['FFFF00','黄'],['92D050','薄い緑'],['00B050','緑'],['00B0F0','薄い青'],['0070C0','青'],['002060','濃い青'],['7030A0','紫']];
+ // The colour each split button applies by itself: the last one chosen from its palette (as in Excel; なし is not one).
+ const lastColor={font:'#ff0000',fill:'#ffff00',shapeFill:'#4472c4',shapeLine:'#4472c4'};
+ function paintBars(){for(const [id,k] of [['font-color','font'],['fill-color','fill'],['shape-fill','shapeFill'],['shape-line','shapeLine']])$(id).querySelector('.bar').style.background=lastColor[k];}
+ function remember(key,v){if(v&&v!=='none'){lastColor[key]=v;paintBars();}}
+ function paintSwatch(id,color){const el=$(id);el.dataset.color=color||'';el.querySelector('.swatch').style.background=color&&color!=='none'?color:'transparent';}
+ // A palette's items. kind 'cell' or 'shape' picks which value of a theme step is applied; apply(colour, options) gets
+ // '#rrggbb', 'none' (なし) or null (自動); anchor is where the browser's picker opens for その他の色.
+ function paletteItems({kind,apply,none,auto,current,anchor,blank='#000000'}){const col=kind==='shape'?3:2,sw=(hex,label)=>({label,icon:'<span class="swatch" style="background:#'+hex+'"></span>',run:()=>apply('#'+hex.toLowerCase())});
+   return [...(auto?[{label:auto,run:()=>apply(null)}]:[]),{title:'テーマの色',className:'swatches',gallery:THEME_COLORS.map(t=>sw(t[col][0],t[0]))},
+     {className:'swatches steps',gallery:[1,2,3,4,5].flatMap(i=>THEME_COLORS.map(t=>sw(t[col][i],t[0]+'、'+THEME_STEPS[t[1]][i-1])))},
+     {title:'標準の色',className:'swatches',gallery:STANDARD_COLORS.map(([hex,label])=>sw(hex,label))},'-',
+     ...(none?[{label:none,run:()=>apply('none')}]:[]),{label:'その他の色...',run:()=>moreColors(/^#[0-9a-f]{6}$/i.test(current||'')?current:blank,apply,anchor)}];}
+ // その他の色: the browser's picker. Chrome sends input as the colour is moved in it, and change when it closes, after
+ // the click that closed it (which may already have chosen another cell or shape). So each input applies the colour at
+ // once, to what the palette was opened for, and all of them are one step to undo.
+ let moreSession=null,moreFrame=0;
+ function moreColors(current,apply,anchor){const el=$('color-more');el.style.left=Math.round(anchor?.left??innerWidth/2)+'px';el.style.top=Math.round(anchor?.bottom??innerHeight/3)+'px';
+   el.value=/^#[0-9a-f]{6}$/i.test(current||'')?current:'#000000';moreSession={apply,started:false,value:el.value};try{el.showPicker();}catch(_){el.click();}}
+ function moreApply(final){cancelAnimationFrame(moreFrame);moreFrame=0;const m=moreSession;if(!m)return;const v=$('color-more').value;
+   if(v!==m.value){m.value=v;const top=history.at(-1);m.apply(v,{focus:false});const pushed=history.at(-1)!==top;if(m.started){if(pushed)history.pop();}else if(pushed)m.started=true;}
+   if(final){if(m.started&&history.length&&JSON.stringify(history.at(-1).book)===JSON.stringify(book))history.pop();moreSession=null;focusGrid();}}
+ $('color-more').addEventListener('input',()=>{if(moreSession&&!moreFrame)moreFrame=requestAnimationFrame(()=>moreApply(false));});
+ $('color-more').addEventListener('change',()=>moreApply(true));
+ const droppedFiles=e=>[...(e.dataTransfer?.items||[])].some(i=>i.kind==='file');
+ window.addEventListener('dragover',e=>{if(!droppedFiles(e))return;e.preventDefault();e.dataTransfer.dropEffect=e.target.closest?.('#viewport')?'copy':'none';});
+ window.addEventListener('drop',e=>{if(!droppedFiles(e))return;e.preventDefault();const file=[...e.dataTransfer.files].find(f=>/^image\//.test(f.type));if(!file||!e.target.closest?.('#viewport'))return;
+   const td=document.elementsFromPoint(e.clientX,e.clientY).find(el=>el.matches?.('#grid td'));if(td){unpick();select([+td.dataset.r,+td.dataset.c],[+td.dataset.r,+td.dataset.c]);}insertPicture(file).catch(error);});
+ // A palette below a button, for what is chosen now (a click elsewhere closes it without a change).
+ function openPalette(button,options){const r=button.getBoundingClientRect();popupBelow(button,[...paletteItems({...options,anchor:{left:r.left,bottom:r.bottom}}),...(options.extra||[])]);}
+ const firstLook=ids=>S.look(chosenShapes(lay(),ids).find(q=>!S.isLine(q.shape))||chosenShapes(lay(),ids)[0]||{shape:'rect'});
+ // 図形の枠線 also sets the weight and the dash (Excel's 太さ and 実線/点線).
+ function lineItems(ids){const st=firstLook(ids);
+   return ['-',{label:'太さ',items:[...$('shape-line-width').options].map(o=>({label:o.textContent,checked:st.lineWidth===+o.value,run:()=>shapeEach(ids,lined({lineWidth:+o.value}))}))},
+     {label:'実線/点線',items:[...$('shape-line-dash').options].map(o=>({label:o.textContent,checked:st.lineDash===o.value,run:()=>shapeEach(ids,lined({lineDash:o.value}))}))}];}
+ function fillPalette(ids,anchor){return paletteItems({kind:'shape',none:'塗りつぶしなし',blank:'#ffffff',anchor,current:firstLook(ids).fill,apply:(v,opts)=>{remember('shapeFill',v);shapeFormat({fill:v},ids,opts);}});}
+ function linePalette(ids,anchor){return [...paletteItems({kind:'shape',none:'枠線なし',anchor,current:firstLook(ids).line,apply:(v,opts)=>{remember('shapeLine',v);shapeFormat({line:v},ids,opts);}}),...lineItems(ids)];}
  // 配置 (Excel's): aligning by the boxes the objects are seen in, spacing three or more evenly, and the snapping of a drag.
  function alignMenu(){const n=chosen.length,a=(label,kind,min)=>({label,run:()=>alignChosen(kind),disabled:n<min});
    return [a('左揃え','left',2),a('左右中央揃え','center',2),a('右揃え','right',2),a('上揃え','top',2),a('上下中央揃え','middle',2),a('下揃え','bottom',2),'-',a('左右に整列','horizontal',3),a('上下に整列','vertical',3),'-',
      {label:'枠線に合わせる',checked:snapGrid,run:()=>{snapGrid=!snapGrid;if(snapGrid)snapShapes=false;say(snapGrid?'図形を動かすと、セルの枠線に合わせます（Alt を押しながらで合わせない）':'枠線に合わせるのをやめました');focusGrid();}},
      {label:'図形に合わせる',checked:snapShapes,run:()=>{snapShapes=!snapShapes;if(snapShapes)snapGrid=false;say(snapShapes?'図形を動かすと、近くの図形の端と中央に合わせます':'図形に合わせるのをやめました');focusGrid();}}];}
- function groupMenu(){const fs=chosenFrames();return [{label:'グループ化',run:groupChosen,disabled:fs.length<2},{label:'グループ解除',run:ungroupChosen,disabled:!fs.some(f=>kindOf(f.item)==='group')},{label:'再グループ化',run:regroupChosen,disabled:!chosen.some(id=>regroups.has(id))}];}
+ function groupMenu(){const fs=chosenFrames();return [{label:'グループ化',run:groupChosen,disabled:fs.length<2},{label:'グループ解除',run:ungroupChosen,disabled:!fs.some(f=>kindOf(f.item)==='group'||f.parent)},{label:'再グループ化',run:regroupChosen,disabled:!regroupable()}];}
+ function regroupable(){const L=lay(),info=chosen.map(id=>regroups.get(id)).find(Boolean);return !!info&&!L.has(info.id)&&info.ids.every(id=>L.has(id))&&new Set(info.ids.map(id=>L.get(id).parent)).size===1;}
  // The right-click menu of objects (Excel's, without what the page does not have).
- function openShapeMenu(x,y){const L=lay(),one=pickedShape(),connected=chosenShapes(L).some(p=>p.from||p.to),shapes=chosenShapes(L).length>0;
-   openPopup(x,y,[{label:'切り取り',key:'Ctrl+X',run:()=>copyDrawings(true)},{label:'コピー',key:'Ctrl+C',run:()=>copyDrawings(false)},{label:'貼り付け',key:'Ctrl+V',run:pasteButton},'-',
-     {label:'テキストの編集',disabled:!one||S.isLine(one.shape)||one.textLink!==undefined,run:()=>{if(startTyping())caretEnd();}},...(connected?[{label:'コネクタの再接続',run:rerouteChosen}]:[]),
-     {label:'グループ化',items:groupMenu()},{label:'最前面へ移動',items:[{label:'最前面へ移動',run:()=>reorder('front')},{label:'前面へ移動',run:()=>reorder('forward')}]},
-     {label:'最背面へ移動',items:[{label:'最背面へ移動',run:()=>reorder('back')},{label:'背面へ移動',run:()=>reorder('backward')}]},{label:'配置',items:alignMenu()},'-',
-     {label:shapes?'図形の書式設定...':'図の書式設定...',run:()=>openPane(shapes?'shadow':'size')}]);}
+ function openShapeMenu(x,y){const L=lay(),one=pickedShape(),connected=chosenShapes(L).some(p=>p.from||p.to),shapes=chosenShapes(L).length>0,ids=[...chosen],anchor={left:x,bottom:y},boxes=chosenShapes(L).some(p=>!S.isLine(p.shape));
+   openPopup(x,y,[...(shapes?[{label:'塗りつぶし',disabled:!boxes,items:fillPalette(ids,anchor)},{label:'枠線',items:linePalette(ids,anchor)},'-']:[]),{label:'切り取り',key:'Ctrl+X',run:()=>copyDrawings(true)},{label:'コピー',key:'Ctrl+C',run:()=>copyDrawings(false)},{label:'貼り付け',key:'Ctrl+V',run:pasteButton},'-',
+     {label:'テキストの編集',disabled:!one||S.isLine(one.shape)||one.textLink!==undefined,run:()=>{if(startTyping()){shapeEditor.focus({preventScroll:true});caretEnd();}}},...(connected?[{label:'コネクタの再接続',run:rerouteChosen}]:[]),
+     {label:'グループ化',items:groupMenu()},{label:'最前面へ移動',run:()=>reorder('front'),items:[{label:'最前面へ移動',run:()=>reorder('front')},{label:'前面へ移動',run:()=>reorder('forward')}]},
+     {label:'最背面へ移動',run:()=>reorder('back'),items:[{label:'最背面へ移動',run:()=>reorder('back')},{label:'背面へ移動',run:()=>reorder('backward')}]},{label:'配置',items:alignMenu()},'-',
+     {label:shapes?'図形の書式設定...':'図の書式設定...',run:()=>openPane(shapes?'fill':'size')}]);}
  // 図形の書式設定 (Excel's pane): the options of the effects and the size of what is chosen, changed as they are typed.
- function openPane(section){const pane=$('shape-pane');pane.hidden=false;paintPane();const el=pane.querySelector('[data-section="'+section+'"]');el?.scrollIntoView({block:'nearest'});el?.querySelector('select,input')?.focus({preventScroll:true});}
- function paintPane(){const pane=$('shape-pane');if(pane.hidden||!chosen.length)return;const L=lay(),f=chosenFrames(L)[0],p=chosenShapes(L)[0],st=S.look(p||{shape:'rect'}),sh=S.shadowOf(st.shadow),r=st.reflection,g=st.glow,pct=v=>Math.round(v*100);
-   for(const sec of pane.querySelectorAll('[data-section]'))sec.querySelectorAll('input,select').forEach(i=>{i.disabled=sec.dataset.section!=='size'&&!p;});
-   $('pane-shadow').value=shadowName(st.shadow)||'';$('pane-shadow-color').value=sh?.color||'#000000';$('pane-shadow-transparency').value=sh?pct(sh.transparency):'';$('pane-shadow-size').value=sh?sh.size:'';
-   $('pane-shadow-blur').value=sh?sh.blur:'';$('pane-shadow-angle').value=sh?sh.angle:'';$('pane-shadow-distance').value=sh?sh.distance:'';
-   $('pane-reflection').value=r?String(S.REFLECTIONS.findIndex(q=>q.size===r.size&&q.distance===(r.distance??0)&&q.transparency===(r.transparency??0.5))):'';$('pane-reflection-transparency').value=r?pct(r.transparency??0.5):'';
-   $('pane-reflection-size').value=r?r.size:'';$('pane-reflection-distance').value=r?r.distance??0:'';$('pane-reflection-blur').value=r?r.blur??0:'';
-   $('pane-glow-color').value=g?.color||'#4472c4';$('pane-glow-size').value=g?g.size:'';$('pane-glow-transparency').value=g?pct(g.transparency??0.6):'';$('pane-soft').value=st.softEdge||'';
-   $('pane-height').value=(f.h/CM).toFixed(2);$('pane-width').value=(f.w/CM).toFixed(2);$('pane-rot').value=Math.round((f.item.rot||0)*100)/100;}
+ function openPane(section){const pane=$('shape-pane'),shapes=chosenShapes().length>0;pane.querySelector('h2').textContent=shapes?'図形の書式設定':'図の書式設定';pane.setAttribute('aria-label',shapes?'図形の書式設定':'図の書式設定');if(!shapes)section='size';pane.hidden=false;paintPane();const el=pane.querySelector('[data-section="'+section+'"]');el?.scrollIntoView({block:'nearest'});el?.querySelector('select,input')?.focus({preventScroll:true});}
+ function paintPane(){const pane=$('shape-pane');if(pane.hidden||!chosen.length)return;const L=lay(),f=chosenFrames(L)[0],shapes=chosenShapes(L),p=shapes[0],st=S.look(p||{shape:'rect'}),sh=S.shadowOf(st.shadow),r=st.reflection,g=st.glow,pct=v=>Math.round(v*100),
+     boxes=shapes.some(q=>!S.isLine(q.shape)),fst=boxes?S.look(shapes.find(q=>!S.isLine(q.shape))):st,ends=shapes.length>0&&shapes.every(q=>S.isLine(q.shape)||q.shape==='arc');
+   for(const sec of pane.querySelectorAll('[data-section]'))sec.querySelectorAll('input,select,button').forEach(i=>{i.disabled=sec.dataset.section!=='size'&&!p||sec.dataset.section==='fill'&&!boxes;});
+   $('pane-head').disabled=$('pane-tail').disabled=!ends;
+   show('pane-fill-kind',fst.fill==='none'?'none':'solid');paintSwatch('pane-fill-color',fst.fill==='none'?null:fst.fill);
+   show('pane-line-kind',st.line==='none'?'none':'solid');paintSwatch('pane-line-color',st.line==='none'?null:st.line);show('pane-line-width',st.lineWidth);show('pane-line-dash',st.lineDash);show('pane-head',st.headEnd);show('pane-tail',st.tailEnd);
+   show('pane-shadow',shadowName(st.shadow)||'');paintSwatch('pane-shadow-color',sh?.color||'#000000');show('pane-shadow-transparency',sh?pct(sh.transparency):'');show('pane-shadow-size',sh?sh.size:'');
+   show('pane-shadow-blur',sh?sh.blur:'');show('pane-shadow-angle',sh?sh.angle:'');show('pane-shadow-distance',sh?sh.distance:'');
+   show('pane-reflection',r?String(S.REFLECTIONS.findIndex(q=>q.size===r.size&&q.distance===(r.distance??0)&&q.transparency===(r.transparency??0.5))):'');show('pane-reflection-transparency',r?pct(r.transparency??0.5):'');
+   show('pane-reflection-size',r?r.size:'');show('pane-reflection-distance',r?r.distance??0:'');show('pane-reflection-blur',r?r.blur??0:'');
+   paintSwatch('pane-glow-color',g?.color||'#4472c4');show('pane-glow-size',g?g.size:'');show('pane-glow-transparency',g?pct(g.transparency??0.6):'');show('pane-soft',st.softEdge||'');
+   show('pane-height',(f.h/CM).toFixed(2));show('pane-width',(f.w/CM).toFixed(2));show('pane-rot',Math.round((f.item.rot||0)*100)/100);}
  const num=(id,fallback)=>{const v=parseFloat($(id).value);return Number.isFinite(v)?v:fallback;};
- // A shadow keeps the name of its preset; only what differs from the preset is written with it.
- function paneShadow(changed){const st=S.look(chosenShapes()[0]||{shape:'rect'}),name=changed==='pane-shadow'?$('pane-shadow').value:shadowName(st.shadow)||'outerBottomRight';if(!name)return {shadow:null};
-   if(changed==='pane-shadow')return {shadow:name};const base=S.shadowOf(name),v={color:$('pane-shadow-color').value,transparency:num('pane-shadow-transparency',base.transparency*100)/100,size:num('pane-shadow-size',base.size),
-     blur:num('pane-shadow-blur',base.blur),angle:(num('pane-shadow-angle',base.angle)%360+360)%360,distance:num('pane-shadow-distance',base.distance)},out={preset:name};
-   for(const [k,x] of Object.entries(v))if(x!==base[k])out[k]=k==='transparency'?Math.min(1,Math.max(0,x)):x;return {shadow:Object.keys(out).length>1?out:name};}
- function paneChange(e){const id=e.target.id;if(!chosen.length)return;
-   if(id==='pane-height'||id==='pane-width'){sizeTo(id==='pane-height'?'h':'w',e.target.value);return;}
-   if(id==='pane-rot'){const v=num('pane-rot',0);eachChosen((f,x)=>({...x,rot:((v%360)+360)%360}));return;}
-   if(id.startsWith('pane-shadow')){shapeFormat(paneShadow(id));return;}
-   if(id==='pane-reflection'){const r=S.REFLECTIONS[+e.target.value];shapeFormat({reflection:r?{transparency:r.transparency,size:r.size,distance:r.distance,blur:r.blur}:null});return;}
-   if(id.startsWith('pane-reflection')){const r=S.look(chosenShapes()[0]||{shape:'rect'}).reflection||S.REFLECTIONS[1];shapeFormat({reflection:{transparency:Math.min(1,Math.max(0,num('pane-reflection-transparency',50)/100)),size:Math.min(100,Math.max(1,num('pane-reflection-size',r.size))),distance:Math.max(0,num('pane-reflection-distance',0)),blur:Math.max(0,num('pane-reflection-blur',0))}});return;}
-   if(id.startsWith('pane-glow')){const size=num('pane-glow-size',0);shapeFormat({glow:size>0?{color:$('pane-glow-color').value,size:Math.min(150,Math.max(0.5,size)),transparency:Math.min(1,Math.max(0,num('pane-glow-transparency',60)/100))}:null});return;}
-   if(id==='pane-soft'){const v=num('pane-soft',0);shapeFormat({softEdge:v>0?Math.min(100,Math.max(0.5,v)):null});}}
+ // Each box of the pane's effects, the effect and its value it sets, kept to what Excel takes (a value past a limit
+ // goes to the limit, as in Excel's boxes).
+ const clampTo=(v,lo,hi)=>Math.min(hi,Math.max(lo,v));
+ const PANE_FIELDS={'pane-shadow-transparency':['shadow','transparency',v=>clampTo(v,0,100)/100],'pane-shadow-size':['shadow','size',v=>clampTo(v,1,200)],'pane-shadow-blur':['shadow','blur',v=>clampTo(v,0,100)],
+   'pane-shadow-angle':['shadow','angle',v=>clampTo(Math.round(((v%360)+360)%360*10)/10,0,359.9)],'pane-shadow-distance':['shadow','distance',v=>clampTo(v,0,200)],
+   'pane-reflection-transparency':['reflection','transparency',v=>clampTo(v,0,100)/100],'pane-reflection-size':['reflection','size',v=>clampTo(v,1,100)],
+   'pane-reflection-distance':['reflection','distance',v=>clampTo(v,0,100)],'pane-reflection-blur':['reflection','blur',v=>clampTo(v,0,100)],
+   'pane-glow-size':['glow','size',v=>v>0?clampTo(v,0.5,150):0],'pane-glow-transparency':['glow','transparency',v=>clampTo(v,0,100)/100]};
+ // A shape's effect with one value changed (Excel changes only that value of each chosen shape). A shape without the
+ // effect gets the one the pane shows, with that value. A shadow keeps the name of its preset and what differs from it.
+ function effectWith(p,kind,field,value){const st=S.look(p);
+   if(kind==='shadow'){const cur=st.shadow,name=shadowName(cur)||$('pane-shadow').value||'outerBottomRight',base=S.shadowOf(name),o={...(cur&&typeof cur==='object'?cur:{}),preset:name,[field]:value},out={preset:name};
+     for(const k of S.SHADOW_FIELDS)if(k!=='preset'&&o[k]!==undefined&&o[k]!==base[k])out[k]=o[k];return {shadow:Object.keys(out).length>1?out:name};}
+   if(kind==='reflection'){const r=st.reflection||S.REFLECTIONS[+$('pane-reflection').value||1];return {reflection:{transparency:r.transparency??0.5,size:r.size,distance:r.distance??0,blur:r.blur??0,[field]:value}};}
+   if(field==='size'&&!(value>0))return {glow:null};const g=st.glow||{color:$('pane-glow-color').dataset.color||'#4472c4',size:5,transparency:0.6};
+   return {glow:{color:g.color,size:g.size,transparency:g.transparency??0.6,[field]:value}};}
+ // A format that differs by shape (patchOf gives each its own), as one step to undo.
+ function shapeEach(ids,patchOf,{focus=true}={}){const shapes=chosenShapes(lay(),ids);if(!shapes.length)return;if(shapeTyping)finishTyping();
+   transaction(()=>{for(const p of shapes){const patch=patchOf(p);if(!patch)continue;const st={...(p.s||{}),...patch};for(const [k,v] of Object.entries(patch))if(v===null||v===undefined)delete st[k];if(Object.keys(st).length)p.s=st;else delete p.s;}});if(focus)focusGrid();}
+ // A weight or a dash chosen for a shape without a line gives it a line (Office does), in the colour last chosen.
+ const lined=patch=>p=>({...patch,...(S.look(p).line==='none'?{line:lastColor.shapeLine}:{})});
+ function paneChange(e){const id=e.target.id,ids=targetOf(e.target).chosen,o={focus:false};if(!ids.length)return;const set=patch=>shapeFormat(patch,ids,o);
+   if(id==='pane-height'||id==='pane-width'){sizeTo(id==='pane-height'?'h':'w',e.target.value,ids,o);return;}
+   if(id==='pane-rot'){const v=num('pane-rot',0);eachChosen((f,x)=>({...x,rot:((v%360)+360)%360}),ids);return;}
+   if(id==='pane-fill-kind'){set({fill:e.target.value==='none'?'none':lastColor.shapeFill});return;}
+   if(id==='pane-line-kind'){set({line:e.target.value==='none'?'none':lastColor.shapeLine});return;}
+   if(id==='pane-line-width'){const v=num(id,NaN);if(Number.isFinite(v))shapeEach(ids,lined({lineWidth:clampTo(v,0,1584)}),o);return;}
+   if(id==='pane-line-dash'){shapeEach(ids,lined({lineDash:e.target.value}),o);return;}
+   if(id==='pane-head'||id==='pane-tail'){set({[id==='pane-head'?'headEnd':'tailEnd']:e.target.value});return;}
+   if(id==='pane-shadow'){set({shadow:e.target.value||null});return;}
+   if(id==='pane-reflection'){const r=e.target.value===''?null:S.REFLECTIONS[+e.target.value];set({reflection:r?{transparency:r.transparency,size:r.size,distance:r.distance,blur:r.blur}:null});return;}
+   if(id==='pane-soft'){const v=num('pane-soft',0);set({softEdge:v>0?clampTo(v,0.5,100):null});return;}
+   const fld=PANE_FIELDS[id],raw=num(id,NaN);if(fld&&Number.isFinite(raw))shapeEach(ids,p=>effectWith(p,fld[0],fld[1],fld[2](raw)),o);}
+ $('shape-pane').addEventListener('change',()=>requestAnimationFrame(()=>{forceShow=true;try{paintPane();}finally{forceShow=false;}}));
+ // The colour buttons of the pane open a palette for the chosen shapes; a shadow or glow colour changes only that
+ // colour of each (a glow that is not on yet is put on at its smallest size).
+ for(const [id,run] of [['pane-fill-color',(ids,a)=>fillPalette(ids,a)],['pane-line-color',(ids,a)=>linePalette(ids,a).filter(it=>it!=='-'&&!it.items)],
+     ['pane-shadow-color',(ids,a)=>paletteItems({kind:'shape',anchor:a,current:$('pane-shadow-color').dataset.color,apply:(v,opts)=>{paintSwatch('pane-shadow-color',v);shapeEach(ids,p=>effectWith(p,'shadow','color',v),{focus:false,...opts});}})],
+     ['pane-glow-color',(ids,a)=>paletteItems({kind:'shape',anchor:a,current:$('pane-glow-color').dataset.color,apply:(v,opts)=>{paintSwatch('pane-glow-color',v);shapeEach(ids,p=>effectWith(p,'glow','color',v),{focus:false,...opts});}})]])
+   $(id).addEventListener('click',e=>{const b=e.currentTarget,r=b.getBoundingClientRect();popupBelow(b,run([...chosen],{left:r.left,bottom:r.bottom}));});
+ for(const [pane,ribbon] of [['pane-line-dash','shape-line-dash'],['pane-head','shape-head'],['pane-tail','shape-tail']])$(pane).innerHTML=$(ribbon).innerHTML;
  {const sel=$('pane-shadow');sel.innerHTML='<option value="">なし</option>'+Object.entries(S.SHADOWS).map(([k,v])=>'<option value="'+k+'">'+C.esc(v.label)+'</option>').join('');
   $('pane-reflection').innerHTML='<option value="">なし</option>'+S.REFLECTIONS.map((r,i)=>'<option value="'+i+'">'+C.esc(r.label)+'</option>').join('');}
  $('shape-pane').addEventListener('change',paneChange);$('shape-pane-close').addEventListener('click',()=>{$('shape-pane').hidden=true;focusGrid();});
@@ -856,24 +1021,36 @@
  $('shape-effects').addEventListener('click',e=>popupBelow(e.currentTarget,effectsMenu()));
  $('shape-align').addEventListener('click',e=>popupBelow(e.currentTarget,alignMenu()));
  $('shape-group').addEventListener('click',e=>popupBelow(e.currentTarget,groupMenu()));
- $('shape-pane-open').addEventListener('click',()=>openPane('shadow'));
+ $('shape-pane-open').addEventListener('click',()=>openPane(chosenShapes().length?'fill':'size'));
  $('shape-gallery').addEventListener('click',e=>{const b=e.target.closest('[data-gallery]');if(!b||b.disabled)return;const [gi,i]=b.dataset.gallery.split(':').map(Number),item=S.GALLERY[gi][1][i];closeGallery();
    if(galleryMode==='change')changeShape(item);else beginDrawing(item);});
  $('shape-gallery').addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();closeGallery();focusGrid();}});
  document.addEventListener('pointerdown',e=>{if(!$('shape-gallery').hidden&&!e.target.closest('#shape-gallery,#insert-shape,#shape-insert,#shape-change'))closeGallery();},true);
- $('shape-fill').addEventListener('change',e=>shapeFormat({fill:e.target.value}));$('shape-fill-none').addEventListener('click',()=>shapeFormat({fill:'none'}));
- $('shape-line').addEventListener('change',e=>shapeFormat({line:e.target.value}));$('shape-line-none').addEventListener('click',()=>shapeFormat({line:'none'}));
- $('shape-line-width').addEventListener('change',e=>shapeFormat({lineWidth:+e.target.value}));$('shape-line-dash').addEventListener('change',e=>shapeFormat({lineDash:e.target.value}));
- $('shape-head').addEventListener('change',e=>shapeFormat({headEnd:e.target.value}));$('shape-tail').addEventListener('change',e=>shapeFormat({tailEnd:e.target.value}));
- $('shape-width').addEventListener('change',e=>sizeTo('w',e.target.value));$('shape-height').addEventListener('change',e=>sizeTo('h',e.target.value));
+ const homeKind=t=>t.chosen.length?'shape':'cell',homeLook=t=>t.chosen.length?firstLook(t.chosen):stAt(...t.active);
+ $('border-color').addEventListener('click',e=>openPalette(e.currentTarget,{kind:'cell',auto:'自動',current:$('border-color').dataset.color,apply:(v,opts)=>{paintSwatch('border-color',v||'#000000');if(opts?.focus!==false)focusGrid();}}));
+ $('font-color').addEventListener('click',()=>format({color:lastColor.font}));$('fill-color').addEventListener('click',()=>format({fill:lastColor.fill}));
+ $('font-color-menu').addEventListener('click',e=>{const t=targetNow();openPalette(e.currentTarget,{kind:homeKind(t),auto:'自動',current:homeLook(t).color,apply:(v,opts)=>{remember('font',v);format({color:v},t,opts);}});});
+ $('fill-color-menu').addEventListener('click',e=>{const t=targetNow();openPalette(e.currentTarget,{kind:homeKind(t),none:'塗りつぶしなし',blank:'#ffffff',current:homeLook(t).fill,apply:(v,opts)=>{remember('fill',v);format({fill:v},t,opts);}});});
+ $('shape-fill').addEventListener('click',()=>shapeFormat({fill:lastColor.shapeFill}));$('shape-line').addEventListener('click',()=>shapeFormat({line:lastColor.shapeLine}));
+ $('shape-fill-menu').addEventListener('click',e=>{const b=e.currentTarget,r=b.getBoundingClientRect();popupBelow(b,fillPalette([...chosen],{left:r.left,bottom:r.bottom}));});
+ $('shape-line-menu').addEventListener('click',e=>{const b=e.currentTarget,r=b.getBoundingClientRect();popupBelow(b,linePalette([...chosen],{left:r.left,bottom:r.bottom}));});
+ paintBars();
+ const toTarget=(id,patchOf)=>$(id).addEventListener('change',e=>shapeFormat(patchOf(e.target.value),targetOf(e.target).chosen));
+ for(const [id,k] of [['shape-line-width','lineWidth'],['shape-line-dash','lineDash']])$(id).addEventListener('change',e=>shapeEach(targetOf(e.target).chosen,lined({[k]:k==='lineWidth'?+e.target.value:e.target.value})));toTarget('shape-head',v=>({headEnd:v}));toTarget('shape-tail',v=>({tailEnd:v}));
+ $('shape-width').addEventListener('change',e=>sizeTo('w',e.target.value,targetOf(e.target).chosen,{focus:false}));$('shape-height').addEventListener('change',e=>sizeTo('h',e.target.value,targetOf(e.target).chosen,{focus:false}));
+ // 配置 of Excel: 前面へ移動 ▾ and 背面へ移動 ▾ (the button moves one step), 回転 ▾.
+ $('shape-front-menu').addEventListener('click',e=>popupBelow(e.currentTarget,[{label:'前面へ移動',run:()=>reorder('forward')},{label:'最前面へ移動',run:()=>reorder('front')}]));
+ $('shape-back-menu').addEventListener('click',e=>popupBelow(e.currentTarget,[{label:'背面へ移動',run:()=>reorder('backward')},{label:'最背面へ移動',run:()=>reorder('back')}]));
+ $('shape-rotate').addEventListener('click',e=>popupBelow(e.currentTarget,[{label:'右へ 90 度回転',run:()=>rotateBy(90)},{label:'左へ 90 度回転',run:()=>rotateBy(-90)},{label:'上下反転',run:()=>flip('v')},{label:'左右反転',run:()=>flip('h')},'-',{label:'その他の回転オプション...',run:()=>openPane('size')}]));
  // オブジェクトの選択 (Excel's ホーム → 検索と選択): while it is on, a drag over the sheet chooses the objects inside it.
+ document.addEventListener('keydown',e=>{if(e.key==='Escape'&&objectSelect&&!shapeDrag&&!modalOpen()){objectSelect=false;$('object-select').setAttribute('aria-pressed','false');say('準備完了');}});
  $('object-select').addEventListener('click',()=>{objectSelect=!objectSelect;$('object-select').setAttribute('aria-pressed',String(objectSelect));say(objectSelect?'シートの上をドラッグして囲んだ図形を選びます。もう一度押すか、図形のない所をクリックすると終わります':'準備完了');focusGrid();});
  Object.assign(actions,{textbox:()=>beginDrawing(S.GALLERY.flatMap(([,items])=>items).find(i=>i.textbox)),'shape-front':()=>reorder('front'),'shape-back':()=>reorder('back'),
    'shape-forward':()=>reorder('forward'),'shape-backward':()=>reorder('backward'),'shape-rot-right':()=>rotateBy(90),'shape-rot-left':()=>rotateBy(-90),'shape-flip-v':()=>flip('v'),'shape-flip-h':()=>flip('h')});
  {const cellCopy=actions.copy;actions.copy=()=>chosen.length?copyDrawings():cellCopy();}
  // The state handed to the AI: the whole book with the view and the pictures in use. It is taken once each time the
  // dialog opens, so that switching between TOON and JSON shows the same state.
- function handoffState(){commit();const state=C.clone(book);state.view={...state.view,zoom:book.view?.zoom??100,selection:{...selected},active:[...active],scrollTop:viewport.scrollTop,scrollLeft:viewport.scrollLeft};const used={};for(const s of state.sheets)for(const p of s.images||[])if(assets.has(p.asset))used[p.asset]=assets.get(p.asset);if(Object.keys(used).length)state.assets=used;return {schema:'excel-html-state/v1',workbookId:baseline.id,baseRevision:baseline.revision,exportedAt:new Date().toISOString(),workbook:state};}
+ function handoffState(){commit();const state=C.clone(book);state.view={...state.view,zoom:book.view?.zoom??100,selection:{...selected},active:[...active],scrollTop:viewport.scrollTop,scrollLeft:viewport.scrollLeft};const used={};for(const s of state.sheets)C.eachDrawing(s,p=>{if(p.asset&&assets.has(p.asset))used[p.asset]=assets.get(p.asset);});if(Object.keys(used).length)state.assets=used;return {schema:'excel-html-state/v1',workbookId:baseline.id,baseRevision:baseline.revision,exportedAt:new Date().toISOString(),workbook:state};}
  let handoff=null;
  // The text in the chosen format (TOON unless JSON is chosen). If it cannot be written, the reason is shown instead.
  function showHandoff(){const format=document.querySelector('input[name="handoff-format"]:checked')?.value??'toon';let text;try{text=C.stateText(handoff,format);}catch(e){$('handoff-text').value='';$('handoff-result').textContent=e.message;return;}$('handoff-text').value=text;$('handoff-result').textContent=text.length>500000?'テキストが大きい（約'+(text.length/1048576).toFixed(1)+'MB）ため、チャットに貼ると途中で切れることがあります。Claude Codeをこのパソコンで動かしているときは、「テキストをコピー」を押してから伝えれば、貼り付けずに渡せます。そうでなければ、「テキストをエクスポート」で保存したファイルを渡してください。':'';}
@@ -885,5 +1062,7 @@
  $('help-open').onclick=()=>$('help-dialog').showModal();window.addEventListener('beforeunload',e=>{if(dirty()){e.preventDefault();e.returnValue='';}});
  for(const dlg of document.querySelectorAll('dialog'))dlg.addEventListener('close',focusGrid);
  document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'&&!modalOpen()){e.preventDefault();openHandoff();}});
+ // A new screen scale (another monitor, the browser's zoom) changes how wide borders are drawn: the rows are laid out again.
+ (function watchScale(){const q=matchMedia('(resolution: '+(window.devicePixelRatio||1)+'dppx)');q.addEventListener('change',()=>{render();watchScale();},{once:true});})();
  if(book.view?.active)active=book.view.active;if(book.view?.selection)selected=book.view.selection;anchor=[...active];render();viewport.scrollTop=book.view?.scrollTop??0;viewport.scrollLeft=book.view?.scrollLeft??0;focusGrid();
 })();
