@@ -84,7 +84,7 @@ def prepare(workbook, expand=False):
     by core.js (expand) and the expanded book is returned; any other book is returned as it was given.
     found holds conflicts (cell edges given two different lines, which Excel cannot keep: core.js borderConflicts, with
     the sheet name), notes (core.js expand: texts that read as numbers or dates) and what core.js cautions finds
-    (limits, unreadable, uncomputable, dependent, errors, textFormulas). findings makes sentences of it.
+    (limits, unreadable, uncomputable, dependent, errors, textFormulas, svgShapes). findings makes sentences of it.
     """
     body = ("const w=JSON.parse(s),notes=[],x=" + ("C.expand(w,n=>notes.push(n))" if expand else "w") + ";C.validate(x);"
             "const conflicts=[];for(const sh of x.sheets)for(const k of C.borderConflicts(x,sh))conflicts.push({sheet:sh.name,...k});"
@@ -124,6 +124,10 @@ def findings(found, own, xlsx=False, kept=False):
         notes.append("表示形式が「@」（文字列）の数式のセルがあります: " + listed(found["textFormulas"]) +
                      "。画面やExcelでそのセルを編集すると、数式ではなく文字として入ります。" +
                      ("数式のセルには numFmt \"@\" を付けないでください。" if own else ""))
+    if found["svgShapes"]:
+        notes.append("SVGの画像の縦横の比が、SVGの viewBox の比と違います: " + listed(found["svgShapes"]) +
+                     "。HTMLでは図の比を保って上下か左右に余白ができ、xlsxにするとExcelは図を枠に合わせて伸ばすので、見え方が変わります。" +
+                     ("w と h の比を viewBox の幅と高さの比に合わせてください。" if own else ""))
     if found["conflicts"]:
         stop.append(conflict_message(found["conflicts"], own, kept))
     return problems, notes

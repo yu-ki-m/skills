@@ -6,6 +6,7 @@ import {readFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
 import {test} from 'node:test';
+import {inflateSync} from 'node:zlib';
 import {blankBook, SKILL_ROOT} from './lib/workbook.mjs';
 import {kid, readXlsx} from './lib/xlsx.mjs';
 
@@ -305,6 +306,29 @@ test('GIFとWebPの画像も、その種類のまま書く', () => {
   const x = read(book), [a, b] = x.sheets[0].pictures;
   assert.deepEqual([x.typeOf(a.media), x.typeOf(b.media)], ['image/gif', 'image/webp']);
   assert.deepEqual([a.bytes, b.bytes], [gif, webp]);
+});
+
+test('SVGの画像は、Excelが保存するのと同じく、SVGのファイルを画像の拡張部分（svgBlip）に入れ、SVGを表示できないアプリのための代わりのPNGと一緒に書く', () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60"><rect width="120" height="60" fill="#217346"/><text x="60" y="36" text-anchor="middle" fill="#ffffff">受付→出荷</text></svg>';
+  const other = svg.replace('#217346', '#c00000');
+  const book = blankBook({assets: {flow: svg, flow2: other, pic: 'data:image/png;base64,' + png.toString('base64')}, sheet: {images: [
+    {id: 'a', asset: 'flow', r: 1, c: 1, x: 0, y: 0, w: 120, h: 60}, {id: 'b', asset: 'flow2', r: 5, c: 1, x: 0, y: 0, w: 60, h: 30},
+    {id: 'c', asset: 'flow', r: 9, c: 1, x: 4, y: 2, w: 240, h: 120}, {id: 'd', asset: 'pic', r: 14, c: 1, x: 0, y: 0, w: 20, h: 20}]}});
+  const x = read(book), [a, b, c, d] = x.sheets[0].pictures;
+  assert.deepEqual({uri: a.svg.uri, ns: a.svg.ns}, {uri: '{96DAC541-7B7A-43D3-8B79-37D633B846F1}', ns: 'http://schemas.microsoft.com/office/drawing/2016/SVG/main'});
+  assert.equal(a.svg.text, svg, 'SVGの文字をそのまま入れる');
+  assert.equal(x.typeOf(a.svg.media), 'image/svg+xml');
+  assert.equal(c.svg.media, a.svg.media, '同じSVGは1つのファイルにまとめる');
+  assert.notEqual(b.svg.media, a.svg.media);
+  assert.deepEqual(c.ext, {cx: 240 * 9525, cy: 120 * 9525}, '大きさは、ほかの画像と同じく w と h（1px = 0.75pt）');
+  // 代わりのPNGは、透明の1画素（8ビットのRGBA）。Excel 2016以降はSVGのほうを表示する（デスクトップ版Excel 16.0で確認）。
+  assert.equal(x.typeOf(a.media), 'image/png');
+  assert.equal(b.media, a.media, '代わりのPNGは、SVGの画像で1つを共有する');
+  const fallback = a.bytes, idat = fallback.indexOf('IDAT');
+  assert.deepEqual([fallback.readUInt32BE(16), fallback.readUInt32BE(20), fallback[24], fallback[25]], [1, 1, 8, 6], '1×1画素、8ビット、RGBA');
+  assert.deepEqual([...inflateSync(fallback.subarray(idat + 4, idat + 4 + fallback.readUInt32BE(idat - 4)))], [0, 0, 0, 0, 0], '透明の画素');
+  assert.equal(d.svg, null, 'PNGなどの画像は、今までどおり拡張部分なしで書く');
+  assert.deepEqual(d.bytes, png);
 });
 
 test('同じシートにリンクと画像があっても、参照先を取り違えない（結合で隠れたセルのリンクは書かない）', () => {

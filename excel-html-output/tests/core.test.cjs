@@ -48,6 +48,67 @@ test('pictures need real image data and stay inside the sheet',()=>{const w=make
   w.assets={a1:png};C.validate(w);
   for(const bad of ['data:image/svg+xml;base64,PHN2Zz4=','data:text/html;base64,PGI+','data:image/png;base64,<script>','javascript:alert(1)']){w.assets={a1:bad};assert.throws(()=>C.validate(w),/画像データ/,bad);}
   w.assets={a1:png};for(const patch of [{r:30},{c:15},{w:2},{x:-1},{id:''}]){s.images=[{id:'p1',asset:'a1',r:2,c:3,x:5,y:6,w:120,h:80,...patch}];assert.throws(()=>C.validate(w),/画像/,JSON.stringify(patch));}});
+// SVGの画像は、SVGのファイルの文字のまま持つ。ブラウザーは <img> で描くのでスクリプトは動かないが、状態テキストやxlsxに入って
+// ほかで開かれることがあるので、スクリプト・外への参照・アニメーションを含むもの、XMLとして読めないものは受け付けない。
+const SVG_NS='xmlns="http://www.w3.org/2000/svg"';
+test('an SVG picture is its text: a well-formed SVG with a viewBox is taken, with its size, and shown through a data URL',()=>{
+  const flow=`<svg ${SVG_NS} xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 480 240" width="480" height="240"><title>流れ</title><defs>`+
+    `<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" orient="auto"><path d="M0 0 10 5 0 10z" fill="#333"/></marker><linearGradient id="g"><stop offset="0" stop-color="#e2efda"/></linearGradient></defs>`+
+    `<style><![CDATA[.box{fill:url(#g);stroke:#217346}]]></style><rect class="box" x="10" y="80" width="120" height="60" rx="8" style="stroke-width:2"/>`+
+    `<text x="70" y="115" font-family="Yu Gothic, Meiryo, sans-serif" text-anchor="middle">受付 &amp; 検査 &#x2192;</text><line x2="200" stroke="#333" marker-end="url(#a)"/>`+
+    `<use xlink:href="#a"/><image href="data:image/png;base64,iVBORw0KGgo=" width="10" height="10"/></svg>`;
+  assert.deepEqual(C.svgInfo(flow),{problem:'',viewBox:[0,0,480,240],width:480,height:240});
+  const editor=`<?xml version="1.0" encoding="UTF-8"?>\n<!-- Created with Inkscape -->\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">\n`+
+    `<svg ${SVG_NS} xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" viewBox="0,0,30,20" width="10mm" inkscape:export-filename="C:\\図\\a.png"><inkscape:grid/></svg>\n`;
+  assert.deepEqual(C.svgInfo(editor),{problem:'',viewBox:[0,0,30,20],width:null,height:null},'描画ソフトが書くXML宣言・コメント・DOCTYPE・独自の名前空間は受け付ける。mm の幅は px として使わない');
+  assert.deepEqual(C.svgInfo(`<svg ${SVG_NS} width="100" height="50px"/>`),{problem:'',viewBox:[0,0,100,50],width:100,height:50},
+    'viewBox がなければ、px の width と height が図の範囲になる（ChromeもExcelも、その範囲を枠に合わせて伸縮する）');
+  const w=make();w.assets={flow};w.sheets[0].images=[{id:'p1',asset:'flow',r:0,c:0,x:0,y:0,w:240,h:120}];assert.doesNotThrow(()=>C.validate(w));
+  assert.equal(C.pictureSrc(flow),'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(flow));
+  assert.equal(C.pictureSrc('data:image/png;base64,iVBORw0KGgo='),'data:image/png;base64,iVBORw0KGgo=');
+  assert.deepEqual([C.isSvg(flow),C.isSvg('data:image/png;base64,iVBORw0KGgo='),C.isSvg('')],[true,false,false]);
+});
+test('SVG that could run a script, read from outside, move, or fail to parse is refused, saying where and why',()=>{
+  const box=`${SVG_NS} viewBox="0 0 10 10"`;
+  for(const [svg,problem] of [
+    [`<svg ${box}><script>alert(1)</script></svg>`,'<script>（スクリプト）は使えない'],
+    [`<svg ${box}><script xmlns="">x</script></svg>`,'<script>（スクリプト）は使えない'],
+    [`<svg ${box} onload="alert(1)"/>`,'<svg> のイベントの属性 onload は使えない'],
+    [`<svg ${box}><foreignObject/></svg>`,'<foreignObject>（HTMLの埋め込み）は使えない'],
+    [`<svg ${box} xmlns:h="http://www.w3.org/1999/xhtml"><h:img src="a.png"/></svg>`,'HTMLの要素 <h:img> は使えない'],
+    [`<svg ${box}><rect><animate attributeName="x" to="5"/></rect></svg>`,'<animate>（アニメーション）は使えない'],
+    [`<svg ${box}><a href="&#106;avascript:alert(1)"><text>x</text></a></svg>`,'<a> の href="javascript:alert(1)"（参照は "#id" のように SVG の中だけにする。<image> には png / jpeg / gif / webp の data URL を書ける）'],
+    [`<svg ${box}><use href="parts.svg#a"/></svg>`,'<use> の href="parts.svg#a"（参照は "#id" のように SVG の中だけにする。<image> には png / jpeg / gif / webp の data URL を書ける）'],
+    [`<svg ${box}><image href="data:image/svg+xml;base64,PHN2Zz4="/></svg>`,'<image> の href="data:image/svg+xml;base64,PHN2Zz4="（参照は "#id" のように SVG の中だけにする。<image> には png / jpeg / gif / webp の data URL を書ける）'],
+    [`<svg ${box}><rect fill="url(https://x/p.svg#a)"/></svg>`,'<rect> の fill の url(https://x/p.svg#a)（参照は url(#id) のように SVG の中だけにする）'],
+    [`<svg ${box}><rect style="fill:\\75 rl(https://x)"/></svg>`,'<rect> の style の CSS のエスケープ（\\）は使えない'],
+    [`<svg ${box}><style>@import "https://x/a.css";</style></svg>`,'<style> の CSS の @import は使えない（SVG の外の CSS は読まない）'],
+    [`<svg ${box}><?xml-stylesheet href="a.css"?></svg>`,'処理命令 <?xml-stylesheet … ?> は使えない'],
+    [`<!DOCTYPE svg [<!ENTITY a "aaaa">]><svg ${box}/>`,'DOCTYPE の中の宣言（[ … ]）は使えない'],
+    [`<svg viewBox="0 0 10 10"/>`,'<svg> に xmlns="http://www.w3.org/2000/svg" がない'],
+    [`<svg ${SVG_NS} width="10mm" height="10mm"/>`,'<svg> に viewBox がない（例 viewBox="0 0 480 240"。書かないときは width と height を px で書く）'],
+    [`<svg ${SVG_NS} viewBox="0 0 10"/>`,'<svg> の viewBox="0 0 10"（4つの数で、幅と高さは正の数。例 viewBox="0 0 480 240"）'],
+    [`<svg ${box}><g><rect/></svg>`,'<g> が閉じる前に </svg> がある'],
+    [`<svg ${box}><g>`,'<g> が閉じていない'],
+    [`<svg ${box}><text>A & B</text></svg>`,'<text> の中の文字の & は &amp; と書く'],
+    [`<svg ${box}><text>1 < 2</text></svg>`,'「<」の後に要素の名前がない（文字の < は &lt; と書く）'],
+    [`<svg ${box}><rect x=1/></svg>`,'<rect> の属性 x の値を引用符で囲む'],
+    [`<svg ${box}><rect x="1" x="2"/></svg>`,'<rect> に同じ属性 x が2つある'],
+    [`<svg ${box}><use xlink:href="#a"/></svg>`,'<use> の属性 xlink:href の接頭辞 xlink: に名前空間の宣言がない'],
+    [` <?xml version="1.0"?><svg ${box}/>`,'XML宣言 <?xml … ?> は文字の先頭に置く（前に空白も置かない）'],
+    [`<svg ${box}/><svg ${box}/>`,'<svg> の外に2つ目の要素 <svg> がある'],
+    [`<html><body/></html>`,'いちばん外側の要素が <svg> ではない（<html>）'],
+    ['data:image/svg+xml;base64,PHN2Zz4=','SVG は data URL にせず、<svg …> で始まる文字のまま書く'],
+  ])assert.equal(C.svgInfo(svg).problem,problem,svg);
+  const w=make();w.assets={a1:`<svg ${box}><script>alert(1)</script></svg>`};
+  assert.throws(()=>C.validate(w),{message:'ブック形式エラー: 画像データ a1（SVG: <script>（スクリプト）は使えない）'},'ブックの検査では、どの画像データの、何が使えないかを示す');
+});
+test('cautions name SVG pictures whose box has another shape than their viewBox (the page leaves margins, Excel stretches)',()=>{
+  const w=make(),svg=`<svg ${SVG_NS} viewBox="0 0 400 200"/>`;w.assets={flow:svg,dot:'data:image/png;base64,iVBORw0KGgo='};
+  w.sheets[0].images=[{id:'same',asset:'flow',r:0,c:0,x:0,y:0,w:200,h:100},{id:'near',asset:'flow',r:0,c:0,x:0,y:0,w:201,h:100},
+    {id:'tall',asset:'flow',r:0,c:0,x:0,y:0,w:200,h:200},{id:'raster',asset:'dot',r:0,c:0,x:0,y:0,w:200,h:20}];
+  assert.deepEqual(C.cautions(w).svgShapes,['Sheet1!tall（w×h が 200×200、viewBox の幅×高さが 400×200）'],'比の違いが2%以内なら知らせない。PNGなどの画像は対象外');
+});
 test('column widths and row heights stay within what Excel can set: 24-2044px wide, 16-546px high',()=>{const w=make(),s=w.sheets[0];s.colWidths=[24,2044];s.rowHeights=[16,546];assert.doesNotThrow(()=>C.validate(w),'the narrowest and widest column, the lowest and highest row');
   for(const [field,size] of [['colWidths',23],['colWidths',2045],['rowHeights',15],['rowHeights',547]]){const v=make();v.sheets[0][field]=[size];assert.throws(()=>C.validate(v),new RegExp(field),field+' '+size);}});
 const T=require('../assets/toon.js');
@@ -361,4 +422,73 @@ test('validate says where a wrong sheet field is and what it takes',()=>{
   for(const [w,message] of cases)assert.throws(()=>C.validate(w),message,String(message));
   const w=make();w.activeSheet='Sheet1';
   assert.throws(()=>C.validate(w),/activeSheet "Sheet1"（最初に開くシートの id。s のどれか）/);
+});
+// 検索（Ctrl+F）。期待値は、デスクトップ版Excel 2021（16.0.20326）で同じセルを作り、Range.Find と FindNext（「次を検索」と同じ処理）で
+// 測った結果である。違うのは2つだけで、末尾の ~ だけを探すとExcelは始めたセルにとどまり（HTMLは見つからないとする）、
+// 「SS」で ß も見つかる（逆の「ß」では SS は見つからない）。どちらも使うことのまずない検索なので、合わせていない。
+const findBook=(cells,merges=[])=>({...make(),sheets:[{id:'s',name:'Sheet1',rows:30,cols:20,cells,merges,rowHeights:[],colWidths:[]}]});
+const found=(w,what,opts)=>C.findCells(w,w.sheets[0],what,opts).map(([r,c])=>C.addr(r,c)).join(',');
+test('find looks in the formula bar text (formulas) or the shown text (values), as Excel does',()=>{
+  const w=findBook({A1:{t:'s',v:'監視カメラ'},B1:{t:'n',v:30000,s:{numFmt:'¥#,##0'}},C1:{t:'n',v:0.125,s:{numFmt:'0.00%'}},D1:{t:'n',v:46023,s:{numFmt:'yyyy/mm/dd'}},
+    E1:{t:'f',f:'=ROUNDDOWN(B1*0.1,0)'},F1:{t:'b',v:true},L1:{t:'n',v:1.5,s:{numFmt:'0.00'}},M1:{t:'s',v:'00123',s:{numFmt:'@'}},N1:{t:'n',v:1234567.891,s:{numFmt:'#,##0.00'}},
+    O1:{t:'s',v:'1行目\n2行目'},P1:{t:'s',v:' 空白 '},A3:{t:'s',v:'結合した見出し'}},[C.range('A3:C3')]);
+  assert.deepEqual(['B1','C1','D1','E1','F1'].map(a=>C.findText(w,w.sheets[0],...C.coord(a))),['30000','12.5%','2026/1/1','=ROUNDDOWN(B1*0.1,0)','TRUE'],'数式バーの文字');
+  for(const [what,formulas,values] of [['30000','B1',''],['30,000','','B1'],['¥30,000','','B1'],['12.5','C1','C1'],['12.50','','C1'],['0.125','',''],['12.5%','C1',''],
+    ['2026/1/1','D1',''],['2026/01/01','','D1'],['46023','',''],['rounddown','E1',''],['3000','B1','E1'],['true','F1','F1'],['1.5','L1','L1'],['1.50','','L1'],
+    ['123','M1,N1','M1'],['1,234,567.89','','N1'],['行目','O1','O1'],['1行目 2行目','',''],['空白','P1','P1'],['結合','A3','A3']]){
+    assert.equal(found(w,what,{lookIn:'formulas'}),formulas,'数式 '+what);assert.equal(found(w,what,{lookIn:'values'}),values,'値 '+what);}
+});
+test('find takes case and full-width/half-width forms as the same unless told, with * ? ~ as Excel',()=>{
+  const w=findBook({G1:{t:'s',v:'ＡＢＣ'},H1:{t:'s',v:'abc'},I1:{t:'s',v:'ｶﾀｶﾅ'},J1:{t:'s',v:'カタカナ'},K1:{t:'s',v:'かたかな'}});
+  for(const [what,opts,want] of [['abc',{},'G1,H1'],['ＡＢＣ',{},'G1,H1'],['ｶﾀｶﾅ',{},'I1,J1'],['かたかな',{},'K1'],['abc',{matchCase:true},'H1'],['ABC',{matchCase:true},'G1'],
+    ['abc',{matchByte:true},'H1'],['カタカナ',{matchByte:true},'J1'],['abc',{wholeCell:true},'G1,H1']])assert.equal(found(w,what,opts),want,what+' '+JSON.stringify(opts));
+  const pairs=[['ガイド','ｶﾞｲﾄﾞ'],['①番','1番'],['全角\u3000空白','全角 空白'],['￥100','¥100'],['ー','ｰ'],['－5','-5'],['パン','ﾊﾟﾝ'],['・','･'],['「引用」','｢引用｣']];
+  for(const [a,b] of pairs){const v=findBook({A1:{t:'s',v:a},A2:{t:'s',v:b}});assert.equal(found(v,a,{}),'A1,A2',a);assert.equal(found(v,b,{wholeCell:true}),'A1,A2',b);}
+  for(const [a,b] of [['㈱','(株)'],['Ⅱ','II']]){const v=findBook({A1:{t:'s',v:a},A2:{t:'s',v:b}});assert.equal(found(v,a,{}),'A1',a+' と '+b+' は別の文字');}
+  const x=findBook(Object.fromEntries(['受付','受注受付','受*付','受?付','a~b','ab','~','x','受付窓口','＊'].map((v,i)=>['A'+(i+1),{t:'s',v,s:{numFmt:'@'}}])));
+  for(const [what,part,whole] of [['受*付','A1,A2,A3,A4,A9','A1,A2,A3,A4'],['受?付','A3,A4','A3,A4'],['受??付','A2','A2'],['?','A1,A2,A3,A4,A5,A6,A7,A8,A9,A10','A7,A8,A10'],
+    ['~*','A3,A10','A10'],['~?','A4',''],['~~','A5,A7','A7'],['a~b','A6','A6'],['~b','A5,A6',''],['受付*','A1,A2,A9','A1,A9'],['*受付','A1,A2,A9','A1,A2'],['＊','A3,A10','A10'],['~','','']])
+    {assert.equal(found(x,what,{}),part,'部分 '+what);assert.equal(found(x,what,{wholeCell:true}),whole,'完全 '+what);}
+});
+test('「次を検索」 goes on from the cell after the active one, by rows or columns, round to the first, back with Shift, and within a selection',()=>{
+  const w=findBook(Object.fromEntries(['B5','D5','A6','C6','B7','E7','A8'].map(a=>[a,{t:'s',v:'x'+a}])));
+  const walk=(from,opts={},within=null)=>{const list=C.findCells(w,w.sheets[0],'x',{...opts,within}),out=[];let at=C.coord(from);for(let i=0;i<list.length;i++){at=C.findNext(list,at,opts);out.push(C.addr(...at));}return out.join(',');};
+  assert.equal(walk('A1'),'B5,D5,A6,C6,B7,E7,A8');
+  assert.equal(walk('C6'),'B7,E7,A8,B5,D5,A6,C6','アクティブなセル自身は最後');
+  assert.equal(walk('A1',{byColumns:true}),'A6,A8,B5,B7,C6,D5,E7');
+  assert.equal(walk('C6',{backward:true}),'A6,D5,B5,A8,E7,B7,C6');
+  assert.equal(walk('B5',{},C.range('B5:D7')),'D5,C6,B7,B5','選んだ範囲の中だけ');
+  assert.equal(walk('C6',{},C.range('B5:D7')),'B7,B5,D5,C6');
+  assert.equal(C.findNext(C.findCells(w,w.sheets[0],'x'),C.coord('A8'),{wrap:false}),null,'wrap なし（ほかのシートへ進む前の確かめ）では、後ろになければ null');
+  assert.equal(C.findNext([],[0,0]),null);
+});
+// 置換（Ctrl+H）。期待値は、デスクトップ版Excel 2021で同じセルを作り、Range.Replace（「置換」「すべて置換」と同じ処理）で測った結果である。
+// 違うのは、文字の 00123 を置き換えた 00923 を、Excelが数値 923 にする所（表示形式「文字列」のセルでも）で、このHTMLは入力と同じく
+// 文字のまま残す。また、Excelが日付に付ける yyyy/m/d はこのHTMLにないので、yyyy/mm/dd にする。
+test('replace changes every part found, with * taking as little as it can except at the end, keeping the rest of the text',()=>{
+  for(const [text,what,by,opts,want] of [['受付窓口','受付','受注',{},'受注窓口'],['aXbXc','X','Y',{},'aYbYc'],['ＡＢＣ','abc','xyz',{},'xyz'],['Abc','a','x',{},'xbc'],
+    ['aaa','a','b',{},'bbb'],['a~b','~~','-',{},'a-b'],['x*y','~*','+',{},'x+y'],['ab','a','*',{},'*b'],['1行目\n2行目','行目','段',{},'1段\n2段'],['abc','ABC','xyz',{wholeCell:true},'xyz'],
+    ['受付と受付','受*付','★',{},'★と★'],['受注付','受?付','★',{},'★'],['受付窓口','受付*','★',{},'★'],['受注受付','*受付','★',{},'★'],['abc','*','★',{},'★'],
+    ['abcabc','a*c','★',{},'★★'],['abc','?','★',{},'★★★'],['abcabc','b?','★',{},'a★a★'],['受付と受付','受*付','★',{wholeCell:true},'★'],['xaxbx','x*x','★',{},'★bx'],
+    ['aaa','a*','★',{},'★'],['aaa','*a','★',{},'★★★'],['ab','a*b*','★',{},'★'],['ｶﾞｲﾄﾞ表','ガイド','案内',{},'案内表']])
+    assert.equal(C.replaceText(text,what,by,opts)?.text,want,text+' '+what+'→'+by);
+  assert.equal(C.replaceText('abc','x','y'),null,'一致しなければ null');
+  assert.equal(C.replaceText('abc','~','y'),null,'末尾の ~ だけでは置換しない');
+  assert.deepEqual(C.replaceText('aXbXc','x','Y'),{text:'aYbYc',count:2});
+});
+test('a replaced cell is its formula bar text typed in again: numbers, dates and percentages stay numbers, formulas formulas',()=>{
+  const at=(cell,what,by,opts)=>{const w=findBook({A1:cell});return C.replaceCell(w,w.sheets[0],0,0,what,by,opts);};
+  const yen={numFmt:'¥#,##0'},day={numFmt:'yyyy/mm/dd'},pct={numFmt:'0.00%'};
+  for(const [cell,what,by,want] of [
+    [{t:'n',v:30000,s:yen},'3','4',{t:'n',v:40000,s:yen}],[{t:'n',v:46023,s:day},'2026','2027',{t:'n',v:46388,s:day}],[{t:'n',v:46023.5,s:day},'2026','2027',{t:'n',v:46388.5,s:day}],
+    [{t:'n',v:0.125,s:pct},'12.5','15',{t:'n',v:0.15,s:pct}],[{t:'n',v:0.125,s:pct},'%','',{t:'n',v:12.5,s:pct}],[{t:'n',v:1.5,s:{numFmt:'0.00'}},'1.5','2',{t:'n',v:2,s:{numFmt:'0.00'}}],
+    [{t:'n',v:30000,s:yen},'0','a',{t:'s',v:'3aaaa',s:yen}],[{t:'n',v:46023,s:day},'/1/1','年',{t:'s',v:'2026年',s:day}],[{t:'n',v:123},'123','0123',{t:'n',v:123}],
+    [{t:'f',f:'=ROUNDDOWN(30000*0.1,0)'},'0.1','0.08',{t:'f',f:'=ROUNDDOWN(30000*0.08,0)'}],[{t:'f',f:'=SUM(1,2)'},'SUM','XYZ',{t:'f',f:'=XYZ(1,2)'}],[{t:'f',f:'=A1&"!"'},'A1','A2',{t:'f',f:'=A2&"!"'}],
+    [{t:'b',v:true},'TRUE','FALSE',{t:'b',v:false}],[{t:'s',v:'abc'},'abc','TRUE',{t:'b',v:true}],[{t:'s',v:'1a'},'a','',{t:'n',v:1}],[{t:'s',v:'2026年'},'年','/1/1',{t:'n',v:46023,s:day}],
+    [{t:'s',v:'12'},'12','12%',{t:'n',v:0.12,s:{numFmt:'0%'}}],[{t:'s',v:'abc'},'b',"'",{t:'s',v:"a'c"}],[{t:'s',v:'x'},'x','',{t:'s',v:''}],[{t:'n',v:5},'5','',{t:'s',v:''}],
+    [{t:'s',v:'00123'},'1','9',{t:'s',v:'00923'}],[{t:'s',v:'00123',s:{numFmt:'@'}},'1','9',{t:'s',v:'00923',s:{numFmt:'@'}}],
+  ])assert.deepEqual(at(cell,what,by)?.cell,want,JSON.stringify(cell)+' '+what+'→'+by);
+  assert.deepEqual(at({t:'f',f:'=SUM(1,2)'},')',''),{invalid:true},'読めない式になる置換はしない（Excelもセルを変えない）');
+  assert.deepEqual(at({t:'s',v:'ab'},'a','=1+1'),{invalid:true});
+  assert.equal(at({t:'s',v:'abc'},'x','y'),null);
 });

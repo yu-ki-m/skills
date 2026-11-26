@@ -143,8 +143,9 @@ function Open-Xlsx($xl) {
   # A hidden sheet cannot be activated, and its view would be read from the sheet that is: it is shown first (in this
   # read-only copy, which is never saved).
   $ws = $wb.Worksheets.Item($SheetName); if ($ws.Visible -ne -1) { $ws.Visible = -1 }; $ws.Activate(); $win = $wb.Windows.Item(1)
-  # Pictures only (msoPicture 13): a comment, a chart or a drawn shape is a shape too.
-  $pictures = @(foreach ($sh in $ws.Shapes) { if ($sh.Type -eq 13) { [ordered]@{ name = $sh.Name; type = $sh.Type; topLeft = $sh.TopLeftCell.Address(0, 0)
+  # Pictures only (msoPicture 13, and msoGraphic 28: an SVG picture, desktop Excel 16.0): a comment, a chart or a drawn
+  # shape is a shape too.
+  $pictures = @(foreach ($sh in $ws.Shapes) { if ($sh.Type -eq 13 -or $sh.Type -eq 28) { [ordered]@{ name = $sh.Name; type = $sh.Type; topLeft = $sh.TopLeftCell.Address(0, 0)
     left = $sh.Left; top = $sh.Top; width = $sh.Width; height = $sh.Height; placement = $sh.Placement } } })
   # Reading the page setup asks the printer driver, which fails where no printer is installed; then it is left out.
   $page = try { $p = $ws.PageSetup; [ordered]@{ paperSize = $p.PaperSize; orientation = $p.Orientation; zoom = $p.Zoom; fitWide = $p.FitToPagesWide; fitTall = $p.FitToPagesTall } } catch { $null }

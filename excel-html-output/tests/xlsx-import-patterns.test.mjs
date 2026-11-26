@@ -393,6 +393,31 @@ test('画像は、セルからのずれで置いた画像・絶対位置の画�
   assert.ok(result.notes.S.sheet.some(n => n.item === 'pictures'));
 });
 
+test('SVGの画像は、画像の拡張部分（svgBlip）にあるSVGを文字のまま移し、HTMLで使えないSVGは、一緒に保存された代わりのPNGを移して知らせる', () => {
+  const XDR = 'xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ' +
+    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"', EMU = 9525;
+  // Office 2016以降の書き方：blip は代わりのPNGを指し、拡張部分の svgBlip がSVGを指す（ほかの拡張が前にあってもよい）。
+  const blip = (png, svg) => `<a:blip r:embed="${png}"><a:extLst><a:ext uri="{28A0092B-C50C-407E-A947-70E740481C1C}"><a14:useLocalDpi ` +
+    'xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" val="0"/></a:ext><a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}">' +
+    `<asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="${svg}"/></a:ext></a:extLst></a:blip>`;
+  const anchor = (col, id, blipXml) => `<xdr:oneCellAnchor><xdr:from><xdr:col>${col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>` +
+    `<xdr:ext cx="${40 * EMU}" cy="${20 * EMU}"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${id}" name="グラフィックス ${id}"/><xdr:cNvPicPr/></xdr:nvPicPr>` +
+    `<xdr:blipFill>${blipXml}<a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr/></xdr:pic><xdr:clientData/></xdr:oneCellAnchor>`;
+  const good = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20"><rect width="40" height="20" fill="#217346"/></svg>';
+  const scripted = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20"><script>alert(1)</script></svg>';
+  const fallback = Buffer.from('代わりのPNGのかわり');
+  const result = fromXlsx(handXlsx({sheets: [{name: 'S', xml: '<sheetData/><drawing r:id="rId1"/>', rels: [['rId1', 'drawing', '../drawings/drawing1.xml']]}], parts: {
+    'xl/drawings/drawing1.xml': `<xdr:wsDr ${XDR}>${anchor(1, 2, blip('rId1', 'rId2'))}${anchor(3, 3, blip('rId1', 'rId2'))}${anchor(5, 4, blip('rId1', 'rId3'))}</xdr:wsDr>`,
+    'xl/drawings/_rels/drawing1.xml.rels': relsXml([['rId1', 'image', '../media/image1.png'], ['rId2', 'image', '../media/image2.svg'], ['rId3', 'image', '../media/image3.svg']]),
+    'xl/media/image1.png': fallback, 'xl/media/image2.svg': Buffer.from('﻿' + good), 'xl/media/image3.svg': Buffer.from(scripted),
+  }}));
+  const {workbook: w} = result;
+  assert.deepEqual(w.sheets[0].images.map(p => [p.c, p.asset, p.w, p.h]), [[1, 'img-1', 40, 20], [3, 'img-1', 40, 20], [5, 'img-2', 40, 20]], '同じSVGは1つの画像データ');
+  assert.deepEqual(w.assets, {'img-1': good, 'img-2': 'data:image/png;base64,' + fallback.toString('base64')}, 'SVGは先頭のBOMを除いた文字。使えないSVGは代わりのPNG');
+  assert.ok(result.warnings.includes('シート「S」：SVG の画像 1 個は、HTMLで使えないもの（<script>（スクリプト）は使えない）を含むので、' +
+    'Excelが一緒に保存していた代わりの画像（PNG）を移した。図の中身は同じだが、拡大すると粗くなる'), result.warnings.join('\n'));
+});
+
 test('互換のための書き方（mc:AlternateContent）で包んだ図形も移せないことを知らせ、包まれた画像は1つ目の選択肢を移す', () => {
   const XDR = 'xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ' +
     'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"';

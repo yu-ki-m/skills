@@ -334,6 +334,18 @@ export class ExcelPage {
     }, html, text);
   }
   /** Pastes a PNG picture of width x height (drawn in the page), optionally together with html / text. */
+  /** Sends the paste event the browser fires for Ctrl+V after a file was copied (an .svg file copied in Explorer, say). */
+  pasteFile({name = 'picture.svg', type = 'image/svg+xml', content = '', html = null, text = null} = {}) {
+    return this.evaluate((name, type, content, html, text) => {
+      const data = new DataTransfer(), target = document.activeElement || document.body;
+      data.items.add(new File([content], name, {type}));
+      if (html !== null) data.setData('text/html', html);
+      if (text !== null) data.setData('text/plain', text);
+      const event = new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true, composed: true});
+      target.dispatchEvent(event);
+      return {prevented: event.defaultPrevented, target: target.id};
+    }, name, type, content, html, text);
+  }
   pastePicture({width = 120, height = 60, color = '#ff0000', html = null, text = null} = {}) {
     return this.evaluate(async (width, height, color, html, text) => {
       const canvas = document.createElement('canvas');

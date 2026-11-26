@@ -184,6 +184,28 @@ test('このスキルで書き出したxlsxを読み込むと、元の表に戻�
   assert.deepEqual(b.cells.A1, {t: 'f', f: '=SUM(B1:B3)'});
 });
 
+// tests/fixtures/excel-svg.xlsx は、デスクトップ版Excel 16.0（ビルド20326）にSVGのファイルを画像として挿入させて保存した見本である
+// （作り方は tests/fixtures/make-excel-svg.ps1）。ExcelはSVGの文字を書き直して保存する（<style> を属性にし、<title> を落とす）。
+test('Excelに挿入して保存したSVGの画像は、ExcelのSVGの文字のまま、置いたセルからのずれと大きさで移す', () => {
+  const {workbook: w, warnings} = fromXlsx(readFileSync(join(SKILL_ROOT, 'tests', 'fixtures', 'excel-svg.xlsx')), {name: 'excel-svg.xlsx'});
+  const [picture] = w.sheets[0].images, svg = w.assets[picture.asset];
+  assert.deepEqual(picture, {id: 'pic-1', asset: 'img-1', r: 1, c: 1, x: 10, y: 4, w: 480, h: 160}, 'B2 から右へ10px、下へ4px。SVGの大きさ（360×120pt）');
+  assert.match(svg, /^<svg /, '代わりのPNGでなく、SVGの文字を移す');
+  assert.deepEqual(Core.svgInfo(svg).viewBox, [0, 0, 480, 160]);
+  assert.ok(['受付', '検査', '出荷'].every(label => svg.includes(label)), 'SVGの中の文字');
+  assert.deepEqual(warnings, []);
+});
+
+test('SVGの画像は、書き出して読み込み直しても、同じSVGの文字と、同じ位置・大きさに戻る', () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60"><rect width="120" height="60" rx="8" fill="#e2efda" stroke="#217346"/><text x="60" y="36" text-anchor="middle">検査 &amp; 出荷</text></svg>';
+  const book = blankBook({assets: {flow: svg}, sheet: {images: [{id: 'a', asset: 'flow', r: 2, c: 1, x: 6, y: 3, w: 240, h: 120}, {id: 'b', asset: 'flow', r: 9, c: 0, x: 0, y: 0, w: 60, h: 30}]}});
+  Core.validate(book);
+  const back = fromXlsx(toXlsx(book).bytes).workbook, images = back.sheets[0].images;
+  assert.deepEqual(images.map(({asset, ...p}) => p), [{id: 'pic-1', r: 2, c: 1, x: 6, y: 3, w: 240, h: 120}, {id: 'pic-2', r: 9, c: 0, x: 0, y: 0, w: 60, h: 30}]);
+  assert.equal(images[0].asset, images[1].asset, '同じSVGは1つの画像データにまとまる');
+  assert.deepEqual(back.assets, {[images[0].asset]: svg});
+});
+
 test('値のある範囲がHTMLの上限を超えるxlsxは読み込まずに止め、どのシートが何行・何列かを伝える', () => {
   const big = miniXlsx({sheet: '<sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="501"><c r="CW501"><v>2</v></c></row></sheetData>'});
   assert.throws(() => fromXlsx(big), /シート「S」は 501 行・101 列/);

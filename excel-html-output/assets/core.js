@@ -58,6 +58,130 @@
   // The merged cell at (r,c), if it lies wholly inside q; a merged cell only partly inside q is copied as separate cells.
   const mergeIn=(s,r,c,q)=>{const m=mergeAt(s,r,c);return m&&inside(m,q)?m:undefined;};
   const PICTURE_DATA=/^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+  // An SVG picture is held as the text of the SVG file, not as a data URL, so that Claude can write it in a book and
+  // read and mend it in a state text. The page shows it through <img>, where a browser runs no script and loads nothing
+  // from outside. The text is checked all the same, because it also goes into state texts and xlsx files, which can be
+  // opened elsewhere: no script, event attribute, HTML, or reference outside the SVG (an <image> may hold a png / jpeg /
+  // gif / webp data URL). Animation is refused too, since Excel shows SVG pictures still. Excel and the browser parse
+  // the SVG as XML and show nothing when it is not well formed, so that is checked here, with where it fails.
+  const SVG_NS='http://www.w3.org/2000/svg',XHTML_NS='http://www.w3.org/1999/xhtml',XML_NS='http://www.w3.org/XML/1998/namespace';
+  const SVG_REFUSED={script:'スクリプト',handler:'スクリプト',listener:'イベント',foreignObject:'HTMLの埋め込み',iframe:'HTMLの埋め込み',
+    embed:'外の内容の埋め込み',object:'外の内容の埋め込み',audio:'音声',video:'動画',canvas:'HTMLの描画領域',animate:'アニメーション',
+    animateMotion:'アニメーション',animateTransform:'アニメーション',animateColor:'アニメーション',set:'アニメーション',discard:'アニメーション'};
+  const SVG_ENTITY={lt:'<',gt:'>',amp:'&',quot:'"',apos:"'"};
+  const isSvg=v=>typeof v==='string'&&v!==''&&!v.startsWith('data:');
+  // What the src of the picture's <img> is: a raster data URL as it is, an SVG as a data URL of its text.
+  const pictureSrc=v=>isSvg(v)?'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(v):v;
+  // The XML text with its character references read, or null where an & does not start one (XML refuses that).
+  function xmlText(s){let ok=true;const v=s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[A-Za-z][A-Za-z0-9]*);|&/g,(m,n)=>{
+    if(!n){ok=false;return m;}if(n[0]==='#'){const cp=n[1]==='x'?parseInt(n.slice(2),16):parseInt(n.slice(1),10);if(!(cp>0&&cp<=0x10ffff)){ok=false;return m;}return String.fromCodePoint(cp);}
+    if(!own(SVG_ENTITY,n)){ok=false;return m;}return SVG_ENTITY[n];});return ok?v:null;}
+  // CSS in a style attribute or a <style> element: references only inside the SVG (url(#id)). Escapes are refused, as
+  // \75 rl( would be read as url( by a CSS parser.
+  function cssProblem(css){
+    if(css.includes('\\'))return 'CSS のエスケープ（\\）は使えない';
+    if(/@import/i.test(css))return 'CSS の @import は使えない（SVG の外の CSS は読まない）';
+    for(const m of css.matchAll(/url\(\s*(['"]?)\s*([^'")]*)/gi))if(!m[2].trim().startsWith('#'))return 'url('+m[2].trim().slice(0,60)+')（参照は url(#id) のように SVG の中だけにする）';
+    if(/expression\s*\(/i.test(css))return 'CSS の expression( は使えない';
+    return '';
+  }
+  // {problem, viewBox, width, height} of an SVG text: problem is '' when the page takes it, else what is wrong and where.
+  // width and height are the size of the root <svg> in px when given in px (or without a unit). viewBox is
+  // [x, y, width, height] of the root <svg>, or [0, 0, width, height] without one: Chrome and Excel stretch such an SVG
+  // to its box from width and height (Chrome 158, desktop Excel 16.0). An SVG with neither has no size or shape.
+  function svgInfo(text){
+    const out={problem:'',viewBox:null,width:null,height:null},fail=m=>{out.problem=m;return out;};
+    if(typeof text!=='string'||!text)return fail('SVG の文字がない');
+    if(text.length>15e6)return fail('SVG は1500万文字まで');
+    if(/^\s*data:image\/svg\+xml/i.test(text))return fail('SVG は data URL にせず、<svg …> で始まる文字のまま書く');
+    const NAME=/[A-Za-z_][-A-Za-z0-9_.]*(?::[A-Za-z_][-A-Za-z0-9_.]*)?/y,SPACE=/\s*/y,EQ=/\s*=\s*/y,short=s=>s.length>60?s.slice(0,60)+'…':s;
+    const at=(re,i)=>{re.lastIndex=i;return re.exec(text);};
+    const stack=[];let i=0,root=false;
+    while(i<text.length){
+      const lt=text.indexOf('<',i),chunk=text.slice(i,lt<0?text.length:lt),top=stack[stack.length-1];
+      if(chunk){
+        if(!top){if(/\S/.test(chunk))return fail(root?'</svg> の後に文字がある':'<svg の前に文字がある');}
+        else{const t=xmlText(chunk);if(t===null)return fail('<'+top.name+'> の中の文字の & は &amp; と書く');if(top.css!==null)top.css+=t;}
+      }
+      if(lt<0)break;
+      i=lt;
+      if(text.startsWith('<!--',i)){const e=text.indexOf('-->',i+4);if(e<0)return fail('閉じていないコメント（<!-- … -->）');if(text.slice(i+4,e).includes('--'))return fail('コメントの中の --（XMLでは使えない）');i=e+3;continue;}
+      if(text.startsWith('<![CDATA[',i)){const e=text.indexOf(']]>',i+9);if(!top||e<0)return fail(top?'閉じていない CDATA':'<svg の外の CDATA');if(top.css!==null)top.css+=text.slice(i+9,e);i=e+3;continue;}
+      if(text.startsWith('<?',i)){const e=text.indexOf('?>',i+2),target=(/^<\?([^\s?]*)/.exec(text.slice(i,i+40))||[])[1]||'';if(e<0)return fail('閉じていない処理命令（<? … ?>）');
+        if(target!=='xml')return fail('処理命令 <?'+target+' … ?> は使えない');if(i!==0)return fail('XML宣言 <?xml … ?> は文字の先頭に置く（前に空白も置かない）');i=e+2;continue;}
+      if(text.startsWith('<!',i)){
+        if(root||!text.startsWith('<!DOCTYPE',i))return fail(short(text.slice(i,i+20))+' は使えない');
+        let j=i+9,q='';for(;j<text.length;j++){const ch=text[j];if(q){if(ch===q)q='';}else if(ch==='"'||ch==="'")q=ch;else if(ch==='[')return fail('DOCTYPE の中の宣言（[ … ]）は使えない');else if(ch==='>')break;}
+        if(j>=text.length)return fail('閉じていない DOCTYPE');i=j+1;continue;}
+      if(text[i+1]==='/'){
+        const m=at(NAME,i+2);if(!m)return fail('「</」の後に要素の名前がない');let j=i+2+m[0].length;j+=at(SPACE,j)[0].length;
+        if(text[j]!=='>')return fail('</'+m[0]+' の閉じかっこ > がない');
+        if(!top)return fail('</'+m[0]+'> に対応する開きタグがない');if(top.name!==m[0])return fail('<'+top.name+'> が閉じる前に </'+m[0]+'> がある');
+        if(top.css!==null){const p=cssProblem(top.css);if(p)return fail('<style> の '+p);}
+        stack.pop();i=j+1;continue;}
+      const m=at(NAME,i+1);if(!m)return fail('「<」の後に要素の名前がない（文字の < は &lt; と書く）');
+      const name=m[0],attrs=new Map();let j=i+1+name.length,close=false;
+      for(;;){
+        const sp=at(SPACE,j)[0];j+=sp.length;
+        if(text[j]==='>'){j++;break;}
+        if(text.startsWith('/>',j)){j+=2;close=true;break;}
+        const a=at(NAME,j);if(!a||!sp)return fail('<'+name+'> の属性の書き方（名前="値" を空白で区切る）');j+=a[0].length;
+        const eq=at(EQ,j);if(!eq)return fail('<'+name+'> の属性 '+a[0]+' に ="値" がない');j+=eq[0].length;
+        const quote=text[j];if(quote!=='"'&&quote!=="'")return fail('<'+name+'> の属性 '+a[0]+' の値を引用符で囲む');
+        const e=text.indexOf(quote,j+1);if(e<0)return fail('<'+name+'> の属性 '+a[0]+' の引用符が閉じていない');
+        const raw=text.slice(j+1,e);if(raw.includes('<'))return fail('<'+name+'> の属性 '+a[0]+' の値の < は &lt; と書く');
+        const value=xmlText(raw);if(value===null)return fail('<'+name+'> の属性 '+a[0]+' の値の & は &amp; と書く');
+        if(attrs.has(a[0]))return fail('<'+name+'> に同じ属性 '+a[0]+' が2つある');attrs.set(a[0],value);j=e+1;
+      }
+      // Namespaces: each element sees the declarations of its own and of the elements around it.
+      const ns=new Map(top?top.ns:[['xml',XML_NS]]);
+      for(const [k,v] of attrs)if(k==='xmlns')ns.set('',v);else if(k.startsWith('xmlns:'))ns.set(k.slice(6),v);
+      const split=q=>{const c=q.indexOf(':');return c<0?['',q]:[q.slice(0,c),q.slice(c+1)];},[prefix,local]=split(name);
+      if(prefix&&!ns.has(prefix))return fail('<'+name+'> の接頭辞 '+prefix+': に名前空間の宣言（xmlns:'+prefix+'="…"）がない');
+      const uri=ns.get(prefix)??'';
+      if(!top){
+        if(root)return fail('<svg> の外に2つ目の要素 <'+name+'> がある');
+        if(local!=='svg')return fail('いちばん外側の要素が <svg> ではない（<'+name+'>）');
+        if(uri!==SVG_NS)return fail('<svg> に xmlns="'+SVG_NS+'" がない');
+        root=true;
+        for(const k of ['width','height']){const v=/^\s*([0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)\s*(px)?\s*$/.exec(attrs.get(k)||'');if(v&&+v[1]>0)out[k]=+v[1];}
+        const box=attrs.has('viewBox')?attrs.get('viewBox').trim().split(/[\s,]+/).map(Number):out.width&&out.height?[0,0,out.width,out.height]:[];
+        if(box.length!==4||!box.every(Number.isFinite)||!(box[2]>0&&box[3]>0))
+          return fail(attrs.has('viewBox')?'<svg> の viewBox="'+short(attrs.get('viewBox'))+'"（4つの数で、幅と高さは正の数。例 viewBox="0 0 480 240"）':'<svg> に viewBox がない（例 viewBox="0 0 480 240"。書かないときは width と height を px で書く）');
+        out.viewBox=box;
+      }
+      if(uri===XHTML_NS)return fail('HTMLの要素 <'+name+'> は使えない');
+      if(own(SVG_REFUSED,local))return fail('<'+name+'>（'+SVG_REFUSED[local]+'）は使えない');
+      for(const [k,v] of attrs){
+        if(k==='xmlns'||k.startsWith('xmlns:'))continue;
+        const [ap,al]=split(k);
+        if(ap&&!ns.has(ap))return fail('<'+name+'> の属性 '+k+' の接頭辞 '+ap+': に名前空間の宣言がない');
+        if(/^on/i.test(al))return fail('<'+name+'> のイベントの属性 '+k+' は使えない');
+        if(al==='href'||al==='src'){const ref=v.trim();
+          if(!ref.startsWith('#')&&!(local==='image'&&PICTURE_DATA.test(ref.replace(/\s+/g,''))))
+            return fail('<'+name+'> の '+k+'="'+short(ref)+'"（参照は "#id" のように SVG の中だけにする。<image> には png / jpeg / gif / webp の data URL を書ける）');}
+        // Attributes without a prefix (fill, stroke, filter, style …) are read as CSS: checked as the <style> element is.
+        // Prefixed ones belong to an editor (inkscape:export-filename …) and are not shown.
+        const css=al==='style'||!ap&&(/url\(/i.test(v)||v.includes('\\'))?cssProblem(v):'';
+        if(css)return fail('<'+name+'> の '+k+' の '+css);
+      }
+      if(!close)stack.push({name,ns,css:local==='style'?'':null});
+      i=j;
+    }
+    if(stack.length)return fail('<'+stack[stack.length-1].name+'> が閉じていない');
+    if(!root)return fail('<svg> がない');
+    return out;
+  }
+  // What is wrong with the data of a picture ('' when nothing): a png / jpeg / gif / webp data URL, or the text of an SVG.
+  function pictureProblem(v){
+    if(typeof v!=='string'||!v)return 'png / jpeg / gif / webp の data URL か、SVG の文字';
+    if(v.startsWith('data:')){
+      if(/^data:image\/svg\+xml/i.test(v))return 'SVG は data URL にせず、<svg …> で始まる文字のまま書く';
+      if(!PICTURE_DATA.test(v))return 'png / jpeg / gif / webp の base64 の data URL か、SVG の文字';
+      return v.length>15e6?'data URL は1500万文字まで':'';
+    }
+    const p=svgInfo(v).problem;return p?'SVG: '+p:'';
+  }
   // What a style value has to be, or '' when it is one. A wrong value is told with where it was written and what is
   // taken, so that a book written by hand can be mended at once.
   function styleProblem(k,v) {
@@ -87,7 +211,7 @@
     if(typeof w.title!=='string'||!Array.isArray(w.sheets)||!w.sheets.length||w.sheets.length>30) fail('title（文字）と sheets（1〜30枚のシートの配列）');
     if(w.assets!==undefined){
       if(!w.assets||typeof w.assets!=='object'||Array.isArray(w.assets)) fail('assets');
-      for(const [k,v] of Object.entries(w.assets)) if(!k||typeof v!=='string'||v.length>15e6||!PICTURE_DATA.test(v)) fail('画像データ '+k+'（png / jpeg / gif / webp の data URL）');
+      for(const [k,v] of Object.entries(w.assets)){const problem=k?pictureProblem(v):'IDが空';if(problem) fail('画像データ '+k+'（'+problem+'）');}
     }
     const ids=new Set(), names=new Set();
     const vs = (st,where) => { if(!st) return; if(typeof st!=='object'||Array.isArray(st)) fail(where+'（書式のオブジェクト）');
@@ -299,9 +423,13 @@
   //     compute them, also when IFERROR hides the page's error;
   //   dependent: formulas that are #NAME? or #REF! only because a cell they read is the same error;
   //   errors: the other #NAME? and #REF! formulas (INDEX beyond its range, =#REF!), errors in Excel too;
-  //   textFormulas: formulas in cells formatted as text, which become text once edited.
+  //   textFormulas: formulas in cells formatted as text, which become text once edited;
+  //   svgShapes: SVG pictures shown in a box of another shape than their viewBox: the browser keeps the shape and leaves
+  //     margins (preserveAspectRatio), while Excel stretches the picture to the box (desktop Excel 16.0).
   function cautions(w) {
-    const limits=[],unreadable=[],uncomputable=[],dependent=[],errors=[],textFormulas=[],count=n=>n.toLocaleString('en-US');
+    const limits=[],unreadable=[],uncomputable=[],dependent=[],errors=[],textFormulas=[],svgShapes=[],count=n=>n.toLocaleString('en-US');
+    for(const s of w.sheets)for(const p of s.images||[]){const v=w.assets?.[p.asset];if(!isSvg(v))continue;const box=svgInfo(v).viewBox;
+      if(box&&Math.abs(p.w/p.h-box[2]/box[3])>box[2]/box[3]*0.02)svgShapes.push(s.name+'!'+p.id+'（w×h が '+p.w+'×'+p.h+'、viewBox の幅×高さが '+box[2]+'×'+box[3]+'）');}
     const walk=(node,fn)=>{if(!node||typeof node!=='object')return;fn(node);for(const k of ['x','l','r'])walk(node[k],fn);if(node.args)for(const x of node.args)walk(x,fn);};
     const area=n=>range(n.b?n.a+':'+n.b:n.a);
     for(const s of w.sheets){
@@ -333,7 +461,125 @@
         else if(v==='#NAME?'||v==='#REF!') (refs.some(n=>readsError(n,v))?dependent:errors).push(at+' '+v);
       }
     }
-    return {limits,unreadable,uncomputable,dependent,errors,textFormulas};
+    return {limits,unreadable,uncomputable,dependent,errors,textFormulas,svgShapes};
+  }
+  // Excel's Find (検索), as measured on desktop Excel 2021 with Range.Find and FindNext, which 「次を検索」 uses.
+  // The text of a cell it looks in (lookIn): 'formulas' (検索対象「数式」, the default) is the text of Excel's formula
+  // bar: the formula, TRUE / FALSE, a text as it is, a date as 2026/1/1, a percentage as 12.5%, another number in 15
+  // significant digits (30000 for ¥30,000; "30,000" is not found). 'values' (「値」) is the text the cell shows.
+  function findText(w,s,r,c,lookIn='formulas',cache=new Map()){
+    const cell=get(s,r,c),fmt=style(w,s,cell).numFmt;
+    if(lookIn==='values')return display(calculate(w,s,r,c,new Set(),cache),fmt);
+    if(cell.t==='f')return cell.f;
+    if(cell.t==='b')return cell.v?'TRUE':'FALSE';
+    if(cell.t==='s')return cell.v;
+    const v=cell.v;
+    if(fmt==='yyyy/mm/dd'&&v>=0&&v<2958466){const d=F.civil(v),sec=Math.round((v-Math.floor(v))*86400);
+      return d.y+'/'+d.m+'/'+d.d+(sec?' '+Math.floor(sec/3600)+':'+String(Math.floor(sec/60)%60).padStart(2,'0')+':'+String(sec%60).padStart(2,'0'):'');}
+    if(fmt.endsWith('%'))return F.numberText(v*100)+'%';
+    return F.numberText(v);
+  }
+  // Full-width and half-width forms that Find takes as the same unless 半角と全角を区別する (measured): letters, digits and
+  // signs, katakana and their signs (ｶﾞ is ガ, ･ is ・), the ideographic space, ￥ and the circled digits ① to ⑳.
+  // ㈱ and (株), Ⅱ and II stay apart, so this is not NFKC of the whole text.
+  const FIND_WIDE=/[！-～｡-ﾟ￠-￦　①-⑳]+/g;
+  // The test of a text against what to find, or null when nothing can be found (a ~ at the end, as in Excel). * is any
+  // characters and ? one character; ~ makes the next character plain (~*, ~?, ~~; before another character it is left
+  // out). Full-width ＊ ？ ～ are plain characters. The text is found when it holds the pattern, or, with wholeCell (セル
+  // 内容が完全に同一), when it is all of it. Case does not count unless matchCase. An empty cell is never found.
+  function findMatcher(what,{matchCase=false,wholeCell=false,matchByte=false}={}){
+    if(typeof what!=='string'||what==='')return null;
+    const fold=t=>{if(!matchByte)t=t.replace(FIND_WIDE,m=>m.normalize('NFKC'));return matchCase?t:t.toLowerCase();};
+    const escape=t=>t.replace(/[.*+?^${}()|[\]\\/]/g,'\\$&');
+    let re='',plain='';const flush=()=>{re+=escape(fold(plain));plain='';};
+    for(let i=0;i<what.length;i++){const ch=what[i];
+      if(ch==='~'){if(i+1>=what.length)return null;plain+=what[++i];}
+      else if(ch==='*'||ch==='?'){flush();re+=ch==='*'?'[\\s\\S]*':'[\\s\\S]';}
+      else plain+=ch;}
+    flush();
+    const pattern=new RegExp(wholeCell?'^(?:'+re+')$':re);
+    return text=>text!==''&&pattern.test(fold(text));
+  }
+  // Replace (置換) on a text: every part that what matches, left to right, becomes replacement, which is plain text (* ?
+  // ~ in it are characters). As measured on Excel 2021: a * between other parts takes as few characters as it can ("受*付"
+  // makes "受付と受付" "★と★"), a * at the end takes the rest of the text ("受付*" makes "受付窓口" "★"), and an empty part
+  // is never replaced. The parts are found as Find finds them (case and width ignored unless told), and the text keeps
+  // its own characters elsewhere. {text, count}, or null when nothing matches.
+  function replaceText(text,what,replacement,{matchCase=false,wholeCell=false,matchByte=false}={}){
+    if(typeof what!=='string'||what===''||text==='')return null;
+    // The folded text, with where each of its characters comes from in text (a half-width kana with its voiced mark is one).
+    let folded='';const from=[],to=[];
+    for(let i=0;i<text.length;){let j=i+1;const ch=text.charCodeAt(i);
+      if(ch>=0xd800&&ch<=0xdbff&&j<text.length)j++;
+      else if(!matchByte&&ch>=0xff61&&ch<=0xff9d&&/[\uff9e\uff9f]/.test(text[j]||''))j++;
+      let f=text.slice(i,j);if(!matchByte)f=f.replace(FIND_WIDE,m=>m.normalize('NFKC'));if(!matchCase)f=f.toLowerCase();
+      for(let k=0;k<f.length;k++){from.push(i);to.push(j);}folded+=f;i=j;}
+    const fold=t=>{if(!matchByte)t=t.replace(FIND_WIDE,m=>m.normalize('NFKC'));return matchCase?t:t.toLowerCase();};
+    const escape=t=>t.replace(/[.*+?^${}()|[\]\\/]/g,'\\$&');
+    const parts=[];let plain='';
+    for(let i=0;i<what.length;i++){const ch=what[i];
+      if(ch==='~'){if(i+1>=what.length)return null;plain+=what[++i];}
+      else if(ch==='*'||ch==='?'){if(plain)parts.push(escape(fold(plain)));plain='';parts.push(ch);}
+      else plain+=ch;}
+    if(plain)parts.push(escape(fold(plain)));
+    const re=parts.map((p,i)=>p==='*'?(i===parts.length-1?'[\\s\\S]*':'[\\s\\S]*?'):p==='?'?'[\\s\\S]':p).join('');
+    const pattern=new RegExp(wholeCell?'^(?:'+re+')$':re,'g');
+    let out='',last=0,count=0;
+    for(const m of folded.matchAll(pattern)){if(!m[0])continue;const a=from[m.index],b=to[m.index+m[0].length-1];out+=text.slice(last,a)+replacement;last=b;count++;}
+    return count?{text:out+text.slice(last),count}:null;
+  }
+  // What a cell holds after Replace: the formula bar text with the parts replaced (replaceText), taken as a typed entry, as
+  // Excel takes it (measured): a formula stays a formula (one that cannot be read is not replaced: Excel keeps the cell),
+  // TRUE and FALSE are logical values, a number, date or percentage is a number (40000 for ¥30,000 with 3 made 4,
+  // 2027/1/1, 15% for 12.50% with 12.5 made 15), keeping the cell's format or, in a cell without one, taking the format
+  // the text has (yyyy/mm/dd, 0%, #,##0, ¥#,##0). Unlike Excel, a cell formatted as text keeps a text, and so does a
+  // text with leading zeros (Excel makes the text 00123 with 1 made 9 the number 923, also in a cell formatted as text):
+  // this page keeps such codes as text when typed in too (infer). A number stays a number (123 made 0123 is 123, as in
+  // Excel). An empty text empties the cell, which keeps its format.
+  // {cell} (null for an emptied cell), {invalid: true} for a formula that cannot be read, or null when nothing matches.
+  function replaceCell(w,s,r,c,what,replacement,opts={}){
+    const old=get(s,r,c),done=replaceText(findText(w,s,r,c,'formulas'),what,replacement,opts);
+    if(!done)return null;
+    const text=done.text,fmt=style(w,s,old).numFmt,st=old.s?{s:clone(old.s)}:{};
+    if(text==='')return {cell:{t:'s',v:'',...st},count:done.count};
+    if(fmt==='@')return {cell:{...st,t:'s',v:text},count:done.count};
+    if(text.startsWith('=')){try{F.evalFormula(text,null,true);}catch(e){return {invalid:true};}return {cell:{...st,t:'f',f:text},count:done.count};}
+    if(/^(true|false)$/i.test(text))return {cell:{...st,t:'b',v:/^true$/i.test(text)},count:done.count};
+    if(text.startsWith("'"))return {cell:{...st,t:'s',v:text.slice(1)},count:done.count};
+    const t=text.trim(),digits=t.replace(/\D/g,'').length;
+    if(t&&!(old.t!=='n'&&/^[+-]?0\d/.test(t))&&digits<=15){
+      const n=F.plainNumber(t),day=n===null?F.dateTimeOf(t):null;
+      const v=n!==null?n:day&&day.day!==null?day.day+(day.time||0):null;
+      if(v!==null&&Number.isFinite(v)){
+        const own=n===null?'yyyy/mm/dd':/%$/.test(t)?(/\.\d/.test(t)?'0.00%':'0%'):/^[+-]?\(?¥/.test(t)?'¥#,##0':/,/.test(t)?(/\.\d/.test(t)?'#,##0.00':'#,##0'):null;
+        const s2=own&&fmt==='General'?{...(old.s||{}),numFmt:own}:old.s;
+        return {cell:{...(s2?{s:clone(s2)}:{}),t:'n',v},count:done.count};
+      }
+    }
+    return {cell:{...st,t:'s',v:text},count:done.count};
+  }
+  // The cells of sheet s that Find finds, in its order: by rows (left to right, then the next row) or, with byColumns
+  // (検索方向「列」), by columns. within limits them to a range (Excel looks only in the selection when more than one
+  // cell is selected). A merged cell is found as its top-left cell. cache keeps computed values for lookIn 'values'.
+  function findCells(w,s,what,{lookIn='formulas',matchCase=false,wholeCell=false,matchByte=false,byColumns=false,within=null,cache=new Map()}={}){
+    const test=findMatcher(what,{matchCase,wholeCell,matchByte});if(!test)return [];
+    const out=[];
+    for(const a of Object.keys(s.cells)){const [r,c]=coord(a);
+      if(r>=s.rows||c>=s.cols||within&&!(r>=within.r1&&r<=within.r2&&c>=within.c1&&c<=within.c2))continue;
+      const m=mergeAt(s,r,c);if(m&&(m.r1!==r||m.c1!==c))continue;
+      if(test(findText(w,s,r,c,lookIn,cache)))out.push([r,c]);}
+    const key=([r,c])=>byColumns?c*1e4+r:r*1e4+c;
+    return out.sort((p,q)=>key(p)-key(q));
+  }
+  // The cell 「次を検索」 goes to among found (findCells): the first one after the cell `from` in the same order, going
+  // round to the first when none is after it, so that `from` itself comes last. backward (Shift+「次を検索」) goes the other
+  // way. Without wrap, null when none is after (or, backward, before) `from`.
+  function findNext(found,from,{byColumns=false,backward=false,wrap=true}={}){
+    if(!found.length)return null;
+    const key=([r,c])=>byColumns?c*1e4+r:r*1e4+c,at=key(from);
+    if(backward){for(let i=found.length-1;i>=0;i--)if(key(found[i])<at)return found[i];return wrap?found[found.length-1]:null;}
+    for(const p of found)if(key(p)>at)return p;
+    return wrap?found[0]:null;
   }
   // Edges where two cells side by side draw different lines: Excel keeps one line per cell edge, so one of the two is
   // lost there (the page draws the line of the upper or left cell). A merged cell is one block with the lines of its
@@ -657,5 +903,6 @@
     return TOON.decode(end > nl ? raw.slice(nl + 1, end) : '', {firstLine: 2});
   }
   return {SCHEMA,SIZE_LIMITS,FORMATS,MSO_FORMAT,BORDER_XL,DEFAULT,FONT_ALIAS,CHOICES,CELL_TYPES,FUNCTIONS,FIELDS,stateText,readStateText,selectionArea,splitsMerge,xlCss,excelWouldConvert,blockFormula,generalAlign,
-    fontCharset,cssUnescape,parseDecls,parseRules,cssHex,formatFromMso,borderFromCss,styleFromDecls,valueFromDisplay,clone,esc,colName,addr,coord,rect,range,within,overlap,same,each,get,style,mergeAt,expanded,validate,expand,cautions,borderConflicts,width,height,infer,raw,isErr,calculate,evalFormula,display,css,mapRefs,sheetName,shiftFormula,rangeData,clipboard,markdown,parseTSV,paste};
+    fontCharset,cssUnescape,parseDecls,parseRules,cssHex,formatFromMso,borderFromCss,styleFromDecls,valueFromDisplay,clone,esc,colName,addr,coord,rect,range,within,overlap,same,each,get,style,mergeAt,expanded,validate,expand,cautions,borderConflicts,width,height,infer,raw,isErr,calculate,evalFormula,display,css,mapRefs,sheetName,shiftFormula,rangeData,clipboard,markdown,parseTSV,paste,
+    isSvg,pictureSrc,svgInfo,pictureProblem,findText,findMatcher,findCells,findNext,replaceText,replaceCell};
 });

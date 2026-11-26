@@ -101,7 +101,10 @@
    const nums=[];let count=0;C.each(selected,(r,c)=>{const v=valueAt(r,c);if(v!=='')count++;if(typeof v==='number')nums.push(v);});$('stats').textContent=nums.length?'平均: '+C.display(nums.reduce((a,b)=>a+b,0)/nums.length)+'　データの個数: '+count+'　合計: '+C.display(nums.reduce((a,b)=>a+b,0)):count?'データの個数: '+count:'';
    $('selection-size').textContent=(selected.r2-selected.r1+1)+'行 × '+(selected.c2-selected.c1+1)+'列';positionRect($('selection'),selected);if(!editing){editor.hidden=false;editor.value='';editor.style.opacity='0';editor.style.pointerEvents='none';positionRect(editor,C.expanded(sheet(),C.rect(active)));}
  }
- function focusGrid(){if(!document.querySelector('dialog[open]')&&!editing){editor.focus({preventScroll:true});}}
+ // A dialog that holds the page until it is closed. The find dialog is not one: as Excel's, it stays open while cells are
+ // chosen, edited, copied and pasted.
+ function modalOpen(){return !!document.querySelector('dialog[open]:not(#find-dialog)');}
+ function focusGrid(){if(!modalOpen()&&!editing){editor.focus({preventScroll:true});}}
  function select(a,b=a,{focus=true,scroll=false}={}){commit();const s=sheet();a=[Math.min(s.rows-1,Math.max(0,a[0])),Math.min(s.cols-1,Math.max(0,a[1]))];b=[Math.min(s.rows-1,Math.max(0,b[0])),Math.min(s.cols-1,Math.max(0,b[1]))];anchor=a;extent=b;const m=C.mergeAt(s,...a);active=m?[m.r1,m.c1]:a;selected=C.selectionArea(s,C.rect(a,b));paintSelection();if(scroll)reveal(...extent);if(focus)focusGrid();}
  // The column headers, the row numbers and the frozen rows and columns stay over the sheet's top and left edges, so the
  // cell at r,c is seen only below and right of them: where that part of the view starts, or null in a direction the cell
@@ -179,11 +182,13 @@
    if(editing){if(e.key==='Escape'){e.preventDefault();commit(true);focusGrid();}else if(e.key==='Enter'&&e.altKey){e.preventDefault();editor.setRangeText('\n',editor.selectionStart,editor.selectionEnd,'end');lineBreakTyped=true;$('formula').value=editor.value;fitEditor();}else if(e.key==='Enter'||e.key==='Tab'){e.preventDefault();advance(e.key,e.shiftKey);}return;}
    if(picked){if(e.key==='Delete'||e.key==='Backspace'){e.preventDefault();removePicture(picked);return;}if(e.key==='Escape'){picked=null;renderPictures();return;}if(!cmd&&!['Shift','Control','Alt','Meta'].includes(e.key)){picked=null;renderPictures();}}
    if(cmd&&['c','v','x'].includes(e.key.toLowerCase()))return;
-   if(cmd){const k=e.key.toLowerCase();if(['z','y','b','i','u','a','s','f','d','r'].includes(k))e.preventDefault();switch(k){case 'z':undo(e.shiftKey);return;case 'y':undo(true);return;case 'b':format({bold:!stAt(...active).bold});return;case 'i':format({italic:!stAt(...active).italic});return;case 'u':format({underline:!stAt(...active).underline});return;case 'a':{const u=used();select([0,0],C.same(selected,u)?[sheet().rows-1,sheet().cols-1]:[u.r2,u.c2]);return;}case 's':openHandoff();return;case 'f':find();return;case 'd':fillSelection('down');return;case 'r':fillSelection('right');return;}
+   if(cmd){const k=e.key.toLowerCase();if(['z','y','b','i','u','a','s','f','h','d','r'].includes(k))e.preventDefault();switch(k){case 'z':undo(e.shiftKey);return;case 'y':undo(true);return;case 'b':format({bold:!stAt(...active).bold});return;case 'i':format({italic:!stAt(...active).italic});return;case 'u':format({underline:!stAt(...active).underline});return;case 'a':{const u=used();select([0,0],C.same(selected,u)?[sheet().rows-1,sheet().cols-1]:[u.r2,u.c2]);return;}case 's':openHandoff();return;case 'f':find(false);return;case 'h':find(true);return;case 'd':fillSelection('down');return;case 'r':fillSelection('right');return;}
    }
    const arrows={ArrowUp:[-1,0],ArrowDown:[1,0],ArrowLeft:[0,-1],ArrowRight:[0,1]};if(arrows[e.key]){e.preventDefault();const [dr,dc]=arrows[e.key];if(cmd){const s=sheet();let [r,c]=active;const nonempty=(rr,cc)=>C.raw(C.get(s,rr,cc))!=='';const nr=r+dr,nc=c+dc,filled=nr>=0&&nc>=0&&nr<s.rows&&nc<s.cols&&nonempty(r,c)&&nonempty(nr,nc);while(r+dr>=0&&c+dc>=0&&r+dr<s.rows&&c+dc<s.cols){if(filled&&!nonempty(r+dr,c+dc))break;r+=dr;c+=dc;if(!filled&&nonempty(r,c))break;}select(e.shiftKey?anchor:[r,c],[r,c],{scroll:true});}else move(dr,dc,e.shiftKey);return;}
    if(e.key==='Enter'&&e.altKey){e.preventDefault();say('セル内の改行は、F2 かダブルクリックで編集を始めてから Alt+Enter');return;}
    if(e.key==='Enter'||e.key==='Tab'){e.preventDefault();advance(e.key,e.shiftKey);return;}
+   // Shift+F4 is Excel's 「次を検索」 with the find dialog closed: the next cell for the text last looked for.
+   if(e.key==='F4'&&e.shiftKey&&!cmd&&!e.altKey){e.preventDefault();findNextCell(false);return;}
    if(e.key==='F2'){e.preventDefault();begin();return;}if(e.key==='Delete'||e.key==='Backspace'){e.preventDefault();if(clear()&&e.key==='Backspace')begin('');return;}
    // Ctrl+Home goes to A1, or, with frozen panes, to the first cell below and right of them as in Excel (the scrolled
    // part then shows its start). With every row (column) frozen nothing scrolls that way, and it goes to the first row
@@ -195,9 +200,9 @@
  editor.addEventListener('keydown',keydown);viewport.addEventListener('keydown',e=>{if(e.target===viewport)keydown(e);});
  editor.addEventListener('beforeinput',e=>{if(!editing&&e.inputType.startsWith('insert')){editing=true;placeEditor();editor.style.opacity='1';editor.style.pointerEvents='auto';editor.value='';const st=stAt(...active);editor.style.fontFamily=st.font;editor.style.fontSize=st.size+'pt';}});
  editor.addEventListener('compositionstart',()=>{composing=true;if(!editing){editing=true;placeEditor();editor.style.opacity='1';editor.style.pointerEvents='auto';}});editor.addEventListener('compositionend',()=>{composing=false;});editor.addEventListener('input',()=>{$('formula').value=editor.value;if(editing)fitEditor();});
- document.addEventListener('copy',e=>{if(e.defaultPrevented||editing||formulaEditing||document.querySelector('dialog[open]')||!['cell-editor','viewport'].includes(document.activeElement?.id))return;if(picked){e.preventDefault();copyPicture();return;}const p=payload();e.clipboardData.setData('text/html',p.html);e.clipboardData.setData('text/plain',p.text);e.preventDefault();clipboardLocal=p;$('selection').classList.add('copying');say('選択範囲をコピーしました。Excelで左上のセルを選んでCtrl+V。');});
- document.addEventListener('cut',e=>{if(editing||formulaEditing||document.querySelector('dialog[open]')||!['cell-editor','viewport'].includes(document.activeElement?.id))return;if(picked){e.preventDefault();copyPicture(true);return;}if(C.splitsMerge(sheet(),selected)){e.preventDefault();error(Error(MERGE_PART));return;}const p=payload();e.clipboardData.setData('text/html',p.html);e.clipboardData.setData('text/plain',p.text);e.preventDefault();clear();say('切り取りました。参照元の数式は自動追従しません。');});
- document.addEventListener('paste',e=>{if(editing||formulaEditing||document.querySelector('dialog[open]')||!['cell-editor','viewport'].includes(document.activeElement?.id))return;e.preventDefault();const html=e.clipboardData.getData('text/html'),text=e.clipboardData.getData('text/plain'),image=[...e.clipboardData.files].find(f=>PICTURE_TYPE.test(f.type));if(image&&isPictureOnly(html,text)){insertPicture(image).catch(error);return;}pastePayload(html,text);});
+ document.addEventListener('copy',e=>{if(e.defaultPrevented||editing||formulaEditing||modalOpen()||!['cell-editor','viewport'].includes(document.activeElement?.id))return;if(picked){e.preventDefault();copyPicture();return;}const p=payload();e.clipboardData.setData('text/html',p.html);e.clipboardData.setData('text/plain',p.text);e.preventDefault();clipboardLocal=p;$('selection').classList.add('copying');say('選択範囲をコピーしました。Excelで左上のセルを選んでCtrl+V。');});
+ document.addEventListener('cut',e=>{if(editing||formulaEditing||modalOpen()||!['cell-editor','viewport'].includes(document.activeElement?.id))return;if(picked){e.preventDefault();copyPicture(true);return;}if(C.splitsMerge(sheet(),selected)){e.preventDefault();error(Error(MERGE_PART));return;}const p=payload();e.clipboardData.setData('text/html',p.html);e.clipboardData.setData('text/plain',p.text);e.preventDefault();clear();say('切り取りました。参照元の数式は自動追従しません。');});
+ document.addEventListener('paste',e=>{if(editing||formulaEditing||modalOpen()||!['cell-editor','viewport'].includes(document.activeElement?.id))return;e.preventDefault();const html=e.clipboardData.getData('text/html'),text=e.clipboardData.getData('text/plain'),image=[...e.clipboardData.files].find(f=>PICTURE_TYPE.test(f.type));if(image&&isPictureOnly(html,text)){insertPicture(image).catch(error);return;}pastePayload(html,text);});
  grid.addEventListener('pointerdown',e=>{
    if(picked){picked=null;renderPictures();}
    if(e.button!==0)return;const rs=e.target.closest('[data-resize-row],[data-resize-col]');if(rs){commit();e.preventDefault();const axis=rs.dataset.resizeCol!==undefined?'col':'row',index=+(rs.dataset.resizeCol??rs.dataset.resizeRow),[first,last]=boundarySpan(axis,index);resize={axis,index,first,last,start:axis==='col'?e.clientX:e.clientY,value:axis==='col'?C.width(sheet(),index):C.height(sheet(),index),before:checkpoint()};return;}
@@ -258,9 +263,102 @@
      const merges=[];for(const m of s.merges){const n={...m},a=axis==='row'?'r1':'c1',b=axis==='row'?'r2':'c2';if(!remove){if(at<=n[a]){n[a]+=count;n[b]+=count;}else if(at<=n[b])n[b]+=count;}else{const surviving=[];for(let i=n[a];i<=n[b];i++){const v=change(i);if(v!==null)surviving.push(v);}if(!surviving.length)continue;n[a]=Math.min(...surviving);n[b]=Math.max(...surviving);}if(n.r1!==n.r2||n.c1!==n.c2)merges.push(n);}s.merges=merges;for(const p of s.images||[]){const k=axis==='row'?'r':'c',n=change(p[k]);p[k]=n===null?at:n;}
      const dims=axis==='row'?'rowHeights':'colWidths';while(s[dims].length<limit)s[dims].push(null);s[dims].splice(at,remove?count:0,...(remove?[]:Array(count).fill(at>0?s[dims][at-1]:null)));s[axis==='row'?'rows':'cols']+=remove?-count:count;for(const [i,st] of styles.entries())if(st)for(let k=0;k<count;k++){const [r,c]=axis==='row'?[at+k,i]:[i,at+k];if(!C.mergeAt(s,r,c))s.cells[C.addr(r,c)]={t:'s',v:'',s:C.clone(st)};}for(const p of s.images||[]){p.r=Math.min(p.r,s.rows-1);p.c=Math.min(p.c,s.cols-1);}if(s.freeze){const k=axis==='row'?'rows':'cols';s.freeze[k]=Math.max(0,Math.min(s[axis==='row'?'rows':'cols'],s.freeze[k]+(at<s.freeze[k]?(remove?-Math.min(count,s.freeze[k]-at):count):0)));}});focusGrid();
  }
- async function find(){const text=await message('検索','値または数式に含まれる文字を検索します。',{input:''});if(text===null||text==='')return;const s=sheet(),start=active[0]*s.cols+active[1],total=s.rows*s.cols;for(let i=1;i<=total;i++){const ix=(start+i)%total,r=Math.floor(ix/s.cols),c=ix%s.cols;if((labelAt(r,c)+'\n'+C.raw(C.get(s,r,c))).toLowerCase().includes(text.toLowerCase())){select([r,c],[r,c],{scroll:true});say('「'+text+'」を '+C.addr(r,c)+' に見つけました');return;}}say('一致するセルがありません');}
+ // 検索 (Ctrl+F): Excel's Find, measured on desktop Excel 2021 (core.js findCells / findNext). As Excel's dialog it stays
+ // open while cells are chosen and edited, and 「次を検索」 (Enter) goes on from the active cell to the next cell found, round
+ // and round; Shift goes back. 「すべて検索」 lists them all. More than one cell selected: only those are looked in, and the
+ // selection stays while the active cell goes through them. Shift+F4 finds the next one again with the dialog closed.
+ const finder={results:[],current:-1,replacing:false,look:'formulas'};
+ // Replace looks in formulas only, as Excel's 置換 tab does (its 検索対象 offers 数式 alone).
+ function findSettings(){return {what:$('find-text').value,book:$('find-within').value==='book'&&book.sheets.length>1,
+   opts:{lookIn:finder.replacing?'formulas':$('find-look').value,matchCase:$('find-case').checked,wholeCell:$('find-whole').checked,matchByte:$('find-byte').checked,byColumns:$('find-order').value==='columns'}};}
+ // The tab of the dialog: 検索 (Ctrl+F) or 置換 (Ctrl+H), which adds what to put instead and the buttons to replace.
+ function findMode(replacing){if(finder.replacing!==replacing){if(replacing)finder.look=$('find-look').value;$('find-look').value=replacing?'formulas':finder.look;}
+   finder.replacing=replacing;$('find-look').disabled=replacing;$('find-tab-find').setAttribute('aria-selected',String(!replacing));$('find-tab-replace').setAttribute('aria-selected',String(replacing));
+   for(const id of ['replace-row','replace-all','replace-one'])$(id).hidden=!replacing;}
+ function find(replacing=false){const d=$('find-dialog');findMode(replacing);if(!d.open)d.show();$('find-text').focus();$('find-text').select();}
+ function clearFindResults(){finder.results=[];finder.current=-1;findRows().replaceChildren();$('find-results').hidden=true;}
+ // 「置換」: when the active cell is one Find finds, its parts are replaced (one step to undo); then, either way, on to the
+ // next cell found, as Excel's button does. A formula that the replacement would break is left as it is, and told.
+ function replaceOne(){const f=findSettings();if(f.what===''){findStatus('検索する文字列を入力してください');find(true);return;}
+   const s=sheet(),[r,c]=active,test=C.findMatcher(f.what,f.opts);
+   if(test&&test(C.findText(book,s,r,c,'formulas'))){const res=C.replaceCell(book,s,r,c,f.what,$('replace-text').value,f.opts);
+     if(res?.invalid){findStatus(C.addr(r,c)+' は、置換すると数式として読めない式になるので、置換しませんでした');say(C.addr(r,c)+' は置換しませんでした（数式として読めない式になるため）');return;}
+     if(res){if(!transaction(()=>{s.cells[C.addr(r,c)]=res.cell;}))return;clearFindResults();}}
+   findNextCell(false);}
+ // 「すべて置換」: every cell Find finds in the same place (the selection, the sheet or the book) at once, as one step to
+ // undo, and how many cells were replaced. Formulas the replacement would break are left as they are, and named.
+ function replaceAll(){const f=findSettings();if(f.what===''){findStatus('検索する文字列を入力してください');find(true);return;}
+   const repl=$('replace-text').value,targets=f.book?book.sheets.map(x=>({x,within:null})):[{x:sheet(),within:findWithin()}],broken=[];let count=0;
+   const ok=transaction(()=>{for(const {x,within} of targets)for(const [r,c] of C.findCells(book,x,f.what,{...f.opts,within})){
+     const res=C.replaceCell(book,x,r,c,f.what,repl,f.opts);if(!res)continue;if(res.invalid){broken.push((f.book?x.name+'!':'')+C.addr(r,c));continue;}x.cells[C.addr(r,c)]=res.cell;count++;}});
+   if(!ok)return;clearFindResults();
+   const note=broken.length?'（'+broken.join('・')+' は、置換すると数式として読めない式になるので、置換しませんでした）':'';
+   const text=count?'すべて完了しました。'+count+' 件を置換しました。'+note:broken.length?note.slice(1,-1):'「'+f.what+'」に一致するセルはありません';
+   findStatus(text);say(text);}
+ function closeFind(){$('find-dialog').close();focusGrid();}
+ function findStatus(text){$('find-status').textContent=text;}
+ const sheetById=id=>book.sheets.find(x=>x.id===id);
+ // The range looked in on the active sheet: the selection when it is more than one cell (a merged cell is one cell).
+ const findWithin=()=>C.same(selected,C.expanded(sheet(),C.rect(active)))?null:{...selected};
+ // The found cells of sheet x in the order of the search, each as {id, cell, within}.
+ function foundIn(x,f,within=null){return C.findCells(book,x,f.what,{...f.opts,within,cache:renderCache}).map(cell=>({id:x.id,cell,within}));}
+ // Where 「次を検索」 goes from the active cell, or null. Through the whole book: on to the next sheets that have one,
+ // and round to this sheet again.
+ function nextFound(f,backward){const s=sheet(),key={byColumns:f.opts.byColumns,backward};
+   if(!f.book){const within=findWithin(),cells=C.findCells(book,s,f.what,{...f.opts,within,cache:renderCache}),cell=C.findNext(cells,active,key);return cell&&{id:s.id,cell,within};}
+   const ids=book.sheets.map(x=>x.id),n=ids.length,here=ids.indexOf(s.id),own=foundIn(s,f),after=C.findNext(own.map(x=>x.cell),active,{...key,wrap:false});
+   if(after)return {id:s.id,cell:after,within:null};
+   for(let k=1;k<n;k++){const list=foundIn(sheetById(ids[((here+(backward?-k:k))%n+n)%n]),f);if(list.length)return backward?list[list.length-1]:list[0];}
+   return own.length?(backward?own[own.length-1]:own[0]):null;}
+ // Goes to a found cell: to its sheet, then the cell, keeping a selection that was looked in (only the active cell moves).
+ function goToFound(found){if(found.id!==book.activeSheet){commit();picked=null;book.activeSheet=found.id;active=[0,0];anchor=[0,0];selected=C.rect(active);viewport.scrollTo(0,0);render();}
+   if(picked){picked=null;renderPictures();}
+   const [r,c]=found.cell;if(found.within&&C.same(found.within,selected)){commit();active=[r,c];paintSelection();reveal(r,c);}else select([r,c],[r,c],{scroll:true,focus:false});
+   finder.current=finder.results.findIndex(x=>x.id===found.id&&x.cell[0]===r&&x.cell[1]===c);paintFindResults();}
+ function findNextCell(backward=false){const f=findSettings();
+   if(f.what===''){findStatus('検索する文字列を入力してください');find(finder.replacing);return;}
+   const found=nextFound(f,backward);
+   if(!found){findStatus('「'+f.what+'」に一致するセルはありません');say('「'+f.what+'」に一致するセルはありません');return;}
+   goToFound(found);findStatus(finder.results.length?finder.results.length+' 件のセルが見つかりました':'');say('「'+f.what+'」を '+(f.book?sheet().name+'!':'')+C.addr(...found.cell)+' に見つけました');}
+ // 「すべて検索」: every cell found, from the one 「次を検索」 would go to on, as the list of Excel's dialog. The first is chosen.
+ function findAll(){const f=findSettings();if(f.what===''){findStatus('検索する文字列を入力してください');return;}
+   let list=f.book?book.sheets.flatMap(x=>foundIn(x,f)):foundIn(sheet(),f,findWithin());
+   const first=nextFound(f,false),at=first?list.findIndex(x=>x.id===first.id&&x.cell[0]===first.cell[0]&&x.cell[1]===first.cell[1]):-1;
+   if(at>0)list=list.slice(at).concat(list.slice(0,at));
+   finder.results=list;finder.current=-1;$('find-results').hidden=!list.length;
+   const body=findRows();body.replaceChildren();
+   for(const [i,x] of list.entries()){const s=sheetById(x.id),[r,c]=x.cell,cell=C.get(s,r,c),tr=document.createElement('tr');tr.dataset.index=i;
+     const value=C.display(C.calculate(book,s,r,c,new Set(),renderCache),C.style(book,s,cell).numFmt);
+     for(const t of [s.name,'$'+C.colName(c)+'$'+(r+1),value,cell.t==='f'?cell.f:'']){const td=document.createElement('td');td.textContent=t;td.title=t;tr.append(td);}body.append(tr);}
+   if(!list.length){findStatus('「'+f.what+'」に一致するセルはありません');say('「'+f.what+'」に一致するセルはありません');return;}
+   findStatus(list.length+' 件のセルが見つかりました');goToFound(list[0]);}
+ const findRows=()=>$('find-results').querySelector('tbody');
+ function paintFindResults(){for(const tr of findRows().rows)tr.classList.toggle('current',+tr.dataset.index===finder.current);
+   const tr=findRows().rows[finder.current];if(tr)tr.scrollIntoView({block:'nearest'});}
+ $('find-next').addEventListener('click',e=>findNextCell(e.shiftKey));
+ $('replace-one').addEventListener('click',replaceOne);
+ $('replace-all').addEventListener('click',replaceAll);
+ $('find-tab-find').addEventListener('click',()=>find(false));
+ $('find-tab-replace').addEventListener('click',()=>find(true));
+ $('find-all').addEventListener('click',findAll);
+ $('find-close').addEventListener('click',closeFind);
+ $('find-toggle').addEventListener('click',()=>{const open=$('find-options').hidden;$('find-options').hidden=!open;$('find-toggle').setAttribute('aria-expanded',String(open));$('find-toggle').textContent=open?'オプション <<':'オプション >>';});
+ // Changing what or how to find makes a new search: the old list no longer answers it.
+ for(const id of ['find-text','find-within','find-order','find-look','find-case','find-whole','find-byte'])$(id).addEventListener(id==='find-text'?'input':'change',()=>{clearFindResults();findStatus('');});
+ $('find-dialog').addEventListener('keydown',e=>{
+   if(e.isComposing)return;
+   if(e.key==='Escape'){e.preventDefault();closeFind();return;}
+   if((e.ctrlKey||e.metaKey)&&['f','h'].includes(e.key.toLowerCase())){e.preventDefault();find(e.key.toLowerCase()==='h');return;}
+   if(e.key==='Enter'&&!e.target.closest('button')){e.preventDefault();findNextCell(e.shiftKey);}});
+ $('find-results').addEventListener('click',e=>{const tr=e.target.closest('tr[data-index]');if(tr)goToFound(finder.results[+tr.dataset.index]);});
+ $('find-results').addEventListener('keydown',e=>{const step=e.key==='ArrowDown'?1:e.key==='ArrowUp'?-1:0;if(!step||!finder.results.length)return;e.preventDefault();
+   goToFound(finder.results[Math.min(finder.results.length-1,Math.max(0,finder.current+step))]);});
+ // The dialog moves by its title, as Excel's does, so that it can be put away from the cells being looked at.
+ $('find-title').addEventListener('pointerdown',e=>{if(e.button!==0)return;const d=$('find-dialog'),box=d.getBoundingClientRect(),dx=e.clientX-box.left,dy=e.clientY-box.top;e.preventDefault();
+   const move=ev=>{d.style.left=Math.max(0,Math.min(innerWidth-40,ev.clientX-dx))+'px';d.style.top=Math.max(0,Math.min(innerHeight-30,ev.clientY-dy))+'px';d.style.right='auto';};
+   const up=()=>{removeEventListener('pointermove',move);removeEventListener('pointerup',up);};addEventListener('pointermove',move);addEventListener('pointerup',up);});
  function sum(){const s=sheet(),[r,c]=active;let start=r-1;while(start>=0&&typeof valueAt(start,c)==='number')start--;if(start===r-1){say('上に連続した数値がありません');return;}transaction(()=>{s.cells[C.addr(r,c)]={t:'f',f:'=SUM('+C.addr(start+1,c)+':'+C.addr(r-1,c)+')',s:C.get(s,r,c).s||{}};});focusGrid();}
- const actions={undo:()=>undo(),redo:()=>undo(true),copy,'copy-markdown':copyMarkdown,paste:pasteButton,clear,merge,sum,find,'insert-row':()=>structural('row',false),'delete-row':()=>structural('row',true),'insert-col':()=>structural('col',false),'delete-col':()=>structural('col',true),'autofit-col':()=>autofit('col'),'autofit-row':()=>autofit('row'),freeze:()=>transaction(()=>{sheet().freeze={rows:active[0],cols:active[1]};}),unfreeze:()=>transaction(()=>{sheet().freeze={rows:0,cols:0};}),gridlines:()=>transaction(()=>{sheet().gridlines=sheet().gridlines===false;}),link:async()=>{const v=await message('リンク','https:// または http:// のURLを入力してください。空欄で解除します。',{input:C.get(sheet(),...active).link||''});if(v===null)return;transaction(()=>{const a=C.addr(...active),cell=C.clone(C.get(sheet(),...active));if(v)cell.link=v;else delete cell.link;sheet().cells[a]=cell;});}};
+ const actions={undo:()=>undo(),redo:()=>undo(true),copy,'copy-markdown':copyMarkdown,paste:pasteButton,clear,merge,sum,find:()=>find(false),replace:()=>find(true),'insert-row':()=>structural('row',false),'delete-row':()=>structural('row',true),'insert-col':()=>structural('col',false),'delete-col':()=>structural('col',true),'autofit-col':()=>autofit('col'),'autofit-row':()=>autofit('row'),freeze:()=>transaction(()=>{sheet().freeze={rows:active[0],cols:active[1]};}),unfreeze:()=>transaction(()=>{sheet().freeze={rows:0,cols:0};}),gridlines:()=>transaction(()=>{sheet().gridlines=sheet().gridlines===false;}),link:async()=>{const v=await message('リンク','https:// または http:// のURLを入力してください。空欄で解除します。',{input:C.get(sheet(),...active).link||''});if(v===null)return;transaction(()=>{const a=C.addr(...active),cell=C.clone(C.get(sheet(),...active));if(v)cell.link=v;else delete cell.link;sheet().cells[a]=cell;});}};
  document.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>{$('context-menu').hidden=true;Promise.resolve(actions[b.dataset.action]()).catch(error);}));
  document.querySelectorAll('[data-style]').forEach(b=>b.addEventListener('click',()=>format({[b.dataset.style]:!stAt(...active)[b.dataset.style]})));
  $('fill-none').addEventListener('click',()=>format({fill:'none'}));
@@ -294,7 +392,7 @@
  grid.addEventListener('contextmenu',e=>{e.preventDefault();const td=e.target.closest('td'),ch=e.target.closest('th[data-col]'),rh=e.target.closest('th[data-row]'),s=sheet(),q=selected;if(td&&!C.within(+td.dataset.r,+td.dataset.c,q))select([+td.dataset.r,+td.dataset.c]);else if(ch&&!(q.r1===0&&q.r2===s.rows-1&&q.c1<=+ch.dataset.col&&+ch.dataset.col<=q.c2))select([0,+ch.dataset.col],[s.rows-1,+ch.dataset.col]);else if(rh&&!(q.c1===0&&q.c2===s.cols-1&&q.r1<=+rh.dataset.row&&+rh.dataset.row<=q.r2))select([+rh.dataset.row,0],[+rh.dataset.row,s.cols-1]);const menu=$('context-menu');menu.hidden=false;menu.style.left=Math.min(e.clientX,window.innerWidth-210)+'px';menu.style.top=Math.min(e.clientY,window.innerHeight-300)+'px';});document.addEventListener('pointerdown',e=>{if(!e.target.closest('#context-menu'))$('context-menu').hidden=true;});
  // Pictures float over the cells like Excel's. Each is anchored to a cell with an offset, so it moves with inserted rows and
  // resized columns. A picture anchored in frozen rows or columns stays with them; others pass under the frozen cells (3 < 4).
- const PICTURE_TYPE=/^image\/(png|jpeg|gif|webp)$/;
+ const PICTURE_TYPE=/^image\/(png|jpeg|gif|webp|svg\+xml)$/;
  // An image goes in as a picture only when no cells come with it: Excel and web tables also put an image of the range on the clipboard.
  const isPictureOnly=(html,text)=>!text.trim()&&!/<table[\s>]/i.test(html);
  const uid=prefix=>prefix+Date.now().toString(36)+Math.random().toString(36).slice(2,8);
@@ -303,14 +401,25 @@
  function renderPictures(){const s=sheet(),layer=$('pictures'),fr=s.freeze?.rows||0,fc=s.freeze?.cols||0;layer.replaceChildren();
    for(const p of s.images||[]){const src=assets.get(p.asset);if(!src)continue;const el=document.createElement('div'),img=document.createElement('img');el.className='picture'+(p.id===picked?' picked':'');el.dataset.picture=p.id;el.dataset.freeze=(p.r<fr?'r':'')+(p.c<fc?'c':'');
      Object.assign(el.style,{left:colLeft(s,p.c)+p.x+'px',top:rowTop(p.r)+p.y+'px',width:p.w+'px',height:p.h+'px',zIndex:p.r<fr&&p.c<fc?'7':p.r<fr||p.c<fc?'5':'3'});
-     img.src=src;img.alt='';img.draggable=false;el.append(img);if(p.id===picked){const h=document.createElement('span');h.className='picture-handle';h.title='ドラッグで大きさを変更（縦横比を保つ）';el.append(h);}layer.append(el);}
+     img.src=pictureUrl(p.asset);img.alt='';img.draggable=false;el.append(img);if(p.id===picked){const h=document.createElement('span');h.className='picture-handle';h.title='ドラッグで大きさを変更（縦横比を保つ）';el.append(h);}layer.append(el);}
    $('selection').style.visibility=picked?'hidden':'';stickPictures();}
  function stickPictures(){const z=(book.view?.zoom??100)/100;for(const el of $('pictures').children){const f=el.dataset.freeze;el.style.transform=f?'translate('+(f.includes('c')?viewport.scrollLeft/z:0)+'px,'+(f.includes('r')?viewport.scrollTop/z:0)+'px)':'';}}
  function pictureElement(id){return [...$('pictures').children].find(el=>el.dataset.picture===id);}
+ // The src of a picture's <img>. An SVG (kept as its text) is made a data URL once, not each time the pictures are drawn;
+ // the data of an asset never changes, since a new picture gets a new asset.
+ const pictureSrcs=new Map();
+ function pictureUrl(asset){if(!pictureSrcs.has(asset))pictureSrcs.set(asset,C.pictureSrc(assets.get(asset)));return pictureSrcs.get(asset);}
  function placePicture(s,p,left,top){let c=0;while(c<s.cols-1&&colLeft(s,c+1)<=left)c++;let r=0;while(r<s.rows-1&&rowTop(r+1)<=top)r++;p.c=c;p.r=r;p.x=Math.round(Math.max(0,left-colLeft(s,c)));p.y=Math.round(Math.max(0,top-rowTop(r)));}
  // Stored as a data URL. Longer sides above 2000px are scaled down (WebP keeps transparency and stays small).
  // Shown at the size it had on screen (device pixels / devicePixelRatio), fitted into 1000 x 1000.
- async function readPicture(blob){const url=URL.createObjectURL(blob);try{
+ // An SVG is kept as its text, checked as in a book (core.js svgInfo), at the size its <svg> gives: the width in px,
+ // else the height, else the viewBox, with the shape of the viewBox, fitted into 1000 x 1000. It is drawn once first,
+ // so that an SVG the browser cannot show is refused instead of placed as an empty picture.
+ async function readSvg(blob){const text=(await blob.text()).replace(/^﻿/,''),info=C.svgInfo(text);if(info.problem)throw Error('このSVGは貼り付けられません: '+info.problem);
+   await new Promise((ok,ng)=>{const i=new Image();i.onload=ok;i.onerror=()=>ng(Error('このSVGは表示できないため、貼り付けられません'));i.src=C.pictureSrc(text);});
+   const [,,vw,vh]=info.viewBox,w=info.width??(info.height?info.height*vw/vh:vw),h=w*vh/vw,fit=Math.min(1,1000/w,1000/h);
+   return {src:text,w:Math.max(8,Math.round(w*fit)),h:Math.max(8,Math.round(h*fit))};}
+ async function readPicture(blob){if(blob.type==='image/svg+xml')return readSvg(blob);const url=URL.createObjectURL(blob);try{
    const img=await new Promise((ok,ng)=>{const i=new Image();i.onload=()=>ok(i);i.onerror=()=>ng(Error('画像を読み込めません'));i.src=url;});
    const nw=img.naturalWidth,nh=img.naturalHeight;if(!nw||!nh)throw Error('画像を読み込めません');const scale=Math.min(1,2000/Math.max(nw,nh));let src;
    if(scale===1&&blob.size<=1.5e6&&PICTURE_TYPE.test(blob.type))src=await new Promise((ok,ng)=>{const fr=new FileReader();fr.onload=()=>ok(fr.result);fr.onerror=()=>ng(fr.error);fr.readAsDataURL(blob);});
@@ -321,8 +430,11 @@
    if(!transaction(()=>{s.images=[...(s.images||[]),{id,asset,r:active[0],c:active[1],x:0,y:0,w:pic.w,h:pic.h}];}))return;
    picked=id;renderPictures();focusGrid();say('画像を貼り付けました。ドラッグで移動、右下の丸で大きさの変更、Deleteで削除');}
  function removePicture(id,note='画像を削除しました'){const s=sheet();picked=null;transaction(()=>{s.images=(s.images||[]).filter(p=>p.id!==id);if(!s.images.length)delete s.images;});focusGrid();say(note);}
- function pngBlob(src){return new Promise((ok,ng)=>{const img=new Image();img.onload=()=>{const cv=document.createElement('canvas');cv.width=img.naturalWidth;cv.height=img.naturalHeight;cv.getContext('2d').drawImage(img,0,0);cv.toBlob(b=>b?ok(b):ng(Error('画像を変換できません')),'image/png');};img.onerror=()=>ng(Error('画像を読み込めません'));img.src=src;});}
- async function copyPicture(cut=false){const p=sheet().images?.find(x=>x.id===picked);if(!p)return;try{await navigator.clipboard.write([new ClipboardItem({'image/png':pngBlob(assets.get(p.asset))})]);if(cut)removePicture(p.id,'画像を切り取りました');else say('画像をコピーしました');}catch(e){error(Error('画像をコピーできませんでした: '+(e.message||e)));}focusGrid();}
+ // A PNG of the picture: of its own pixels, or of w x h pixels (an SVG, drawn at that size).
+ function pngBlob(src,w,h){return new Promise((ok,ng)=>{const img=new Image();img.onload=()=>{const cv=document.createElement('canvas');cv.width=w||img.naturalWidth;cv.height=h||img.naturalHeight;cv.getContext('2d').drawImage(img,0,0,cv.width,cv.height);cv.toBlob(b=>b?ok(b):ng(Error('画像を変換できません')),'image/png');};img.onerror=()=>ng(Error('画像を読み込めません'));img.src=src;});}
+ // Excel places a pasted PNG at its pixel size (1px = 0.75pt). A raster picture goes as its own pixels, as it came; an
+ // SVG has no pixels of its own and goes at the size it has on the sheet, so that it is as large in Excel as here.
+ async function copyPicture(cut=false){const p=sheet().images?.find(x=>x.id===picked);if(!p)return;const data=assets.get(p.asset);try{await navigator.clipboard.write([new ClipboardItem({'image/png':C.isSvg(data)?pngBlob(pictureUrl(p.asset),p.w,p.h):pngBlob(data)})]);if(cut)removePicture(p.id,'画像を切り取りました');else say('画像をコピーしました');}catch(e){error(Error('画像をコピーできませんでした: '+(e.message||e)));}focusGrid();}
  // The state handed to the AI: the whole book with the view and the pictures in use. It is taken once each time the
  // dialog opens, so that switching between TOON and JSON shows the same state.
  function handoffState(){commit();const state=C.clone(book);state.view={...state.view,zoom:book.view?.zoom??100,selection:{...selected},active:[...active],scrollTop:viewport.scrollTop,scrollLeft:viewport.scrollLeft};const used={};for(const s of state.sheets)for(const p of s.images||[])if(assets.has(p.asset))used[p.asset]=assets.get(p.asset);if(Object.keys(used).length)state.assets=used;return {schema:'excel-html-state/v1',workbookId:baseline.id,baseRevision:baseline.revision,exportedAt:new Date().toISOString(),workbook:state};}
@@ -336,6 +448,6 @@
  $('download-state').onclick=()=>{const text=$('handoff-text').value;if(!text)return;const blob=new Blob([text],{type:'text/plain;charset=utf-8'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=book.title.replace(/[\\/:*?"<>|]/g,'_')+'-edits.txt';a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);savedState=JSON.stringify(book);$('dirty-state').textContent='編集状態を書き出し済み';$('handoff-result').textContent='テキストのダウンロードを開始しました';};
  $('help-open').onclick=()=>$('help-dialog').showModal();window.addEventListener('beforeunload',e=>{if(dirty()){e.preventDefault();e.returnValue='';}});
  for(const dlg of document.querySelectorAll('dialog'))dlg.addEventListener('close',focusGrid);
- document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'&&!document.querySelector('dialog[open]')){e.preventDefault();openHandoff();}});
+ document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'&&!modalOpen()){e.preventDefault();openHandoff();}});
  if(book.view?.active)active=book.view.active;if(book.view?.selection)selected=book.view.selection;anchor=[...active];render();viewport.scrollTop=book.view?.scrollTop??0;viewport.scrollLeft=book.view?.scrollLeft??0;focusGrid();
 })();

@@ -1,0 +1,340 @@
+EXCEL_HTML_STATE_V1 TOON
+schema: excel-html-state/v1
+workbookId: shipping-steps-2026
+baseRevision: "sha256:53eeeef60f7c0fba79cfb7b6e1c87c9685753fbada3945f1bb8dbb56ff6af6c1"
+exportedAt: "2026-11-26T06:10:00.000Z"
+workbook:
+  schema: excel-html-workbook/v1
+  id: shipping-steps-2026
+  revision: "sha256:53eeeef60f7c0fba79cfb7b6e1c87c9685753fbada3945f1bb8dbb56ff6af6c1"
+  title: 業務手順
+  activeSheet: main
+  defaultStyle:
+    font: Yu Gothic
+    size: 11
+  view:
+    zoom: 100
+    selection:
+      r1: 4
+      c1: 4
+      r2: 4
+      c2: 4
+    active[2]: 4,4
+    scrollTop: 0
+    scrollLeft: 0
+  assets:
+    flow: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 600 150\"><title>受注から出荷までの5つの工程の流れ</title><defs><marker id=\"arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto\"><path d=\"M0 0 10 5 0 10z\" fill=\"#404040\"/></marker></defs><style>.box{fill:#e2efda;stroke:#217346;stroke-width:2}.label{font-family:'Yu Gothic','Meiryo',sans-serif;font-size:14px;fill:#1f1f1f}.num{font-family:'Yu Gothic','Meiryo',sans-serif;font-size:12px;fill:#217346;font-weight:bold}</style><text x=\"300\" y=\"24\" text-anchor=\"middle\" font-family=\"Yu Gothic, Meiryo, sans-serif\" font-size=\"15\" font-weight=\"bold\" fill=\"#404040\">受注から出荷までの流れ</text><rect class=\"box\" x=\"10\" y=\"55\" width=\"96\" height=\"56\" rx=\"8\"/><text class=\"num\" x=\"58\" y=\"75\" text-anchor=\"middle\">1</text><text class=\"label\" x=\"58\" y=\"97\" text-anchor=\"middle\">受注受付</text><line x1=\"106\" y1=\"83\" x2=\"128\" y2=\"83\" stroke=\"#404040\" stroke-width=\"2\" marker-end=\"url(#arrow)\"/><rect class=\"box\" x=\"131\" y=\"55\" width=\"96\" height=\"56\" rx=\"8\"/><text class=\"num\" x=\"179\" y=\"75\" text-anchor=\"middle\">2</text><text class=\"label\" x=\"179\" y=\"97\" text-anchor=\"middle\">在庫確認</text><line x1=\"227\" y1=\"83\" x2=\"249\" y2=\"83\" stroke=\"#404040\" stroke-width=\"2\" marker-end=\"url(#arrow)\"/><rect class=\"box\" x=\"252\" y=\"55\" width=\"96\" height=\"56\" rx=\"8\"/><text class=\"num\" x=\"300\" y=\"75\" text-anchor=\"middle\">3</text><text class=\"label\" x=\"300\" y=\"97\" text-anchor=\"middle\">出荷指示</text><line x1=\"348\" y1=\"83\" x2=\"370\" y2=\"83\" stroke=\"#404040\" stroke-width=\"2\" marker-end=\"url(#arrow)\"/><rect class=\"box\" x=\"373\" y=\"55\" width=\"96\" height=\"56\" rx=\"8\"/><text class=\"num\" x=\"421\" y=\"75\" text-anchor=\"middle\">4</text><text class=\"label\" x=\"421\" y=\"97\" text-anchor=\"middle\">梱包</text><line x1=\"469\" y1=\"83\" x2=\"491\" y2=\"83\" stroke=\"#404040\" stroke-width=\"2\" marker-end=\"url(#arrow)\"/><rect x=\"494\" y=\"55\" width=\"96\" height=\"56\" rx=\"8\" fill=\"#fff2cc\" stroke=\"#bf9000\" stroke-width=\"2\"/><text class=\"num\" x=\"542\" y=\"75\" text-anchor=\"middle\" style=\"fill:#7f6000\">5</text><text class=\"label\" x=\"542\" y=\"97\" text-anchor=\"middle\">出荷</text><text x=\"300\" y=\"138\" text-anchor=\"middle\" font-family=\"Yu Gothic, Meiryo, sans-serif\" font-size=\"12\" fill=\"#595959\">番号は表の「手順番号」と同じ</text></svg>"
+  sheets[1]:
+    - id: main
+      name: 業務手順
+      rows: 30
+      cols: 14
+      colWidths[5]: 80,110,110,150,110
+      rowHeights[1]: 28
+      images[1]{id,asset,r,c,x,y,w,h}:
+        flow-pic,flow,0,6,8,0,600,150
+      merges: []
+      cells:
+        A1:
+          t: s
+          v: 手順番号
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+            bold: true
+            fill: "#e2efda"
+            align: center
+        B1:
+          t: s
+          v: 工程
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+            bold: true
+            fill: "#e2efda"
+            align: center
+        C1:
+          t: s
+          v: 担当部署
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+            bold: true
+            fill: "#e2efda"
+            align: center
+        D1:
+          t: s
+          v: 使うシステム
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+            bold: true
+            fill: "#e2efda"
+            align: center
+        E1:
+          t: s
+          v: 目安時間（分）
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+            bold: true
+            fill: "#e2efda"
+            align: center
+        A2:
+          t: n
+          v: 1
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+            align: center
+        B2:
+          t: s
+          v: 受注受付
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        C2:
+          t: s
+          v: 営業部
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        D2:
+          t: s
+          v: 受注管理システム
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        E2:
+          t: n
+          v: 10
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        A3:
+          t: n
+          v: 2
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+            align: center
+        B3:
+          t: s
+          v: 在庫確認
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        C3:
+          t: s
+          v: 倉庫管理課
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        D3:
+          t: s
+          v: 在庫管理システム
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        E3:
+          t: n
+          v: 5
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        A4:
+          t: n
+          v: 3
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+            align: center
+        B4:
+          t: s
+          v: 出荷指示
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        C4:
+          t: s
+          v: 物流部
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        D4:
+          t: s
+          v: 出荷管理システム
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        E4:
+          t: n
+          v: 10
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        A5:
+          t: n
+          v: 4
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+            align: center
+        B5:
+          t: s
+          v: 検品・梱包
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        C5:
+          t: s
+          v: 倉庫管理課
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        D5:
+          t: s
+          v: なし
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        E5:
+          t: n
+          v: 25
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        A6:
+          t: n
+          v: 5
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+            align: center
+        B6:
+          t: s
+          v: 出荷
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        C6:
+          t: s
+          v: 物流部
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        D6:
+          t: s
+          v: 配送会社の伝票システム
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        E6:
+          t: n
+          v: 20
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        D7:
+          t: s
+          v: 合計
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+            bold: true
+        E7:
+          t: f
+          f: "=SUM(E2:E6)"
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+            bold: true
+        A7:
+          t: s
+          v: ""
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        B7:
+          t: s
+          v: ""
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+        C7:
+          t: s
+          v: ""
+          s:
+            borderTop: 1px solid #808080
+            borderRight: 1px solid #808080
+            borderBottom: 1px solid #808080
+            borderLeft: 1px solid #808080
+EXCEL_HTML_STATE_END

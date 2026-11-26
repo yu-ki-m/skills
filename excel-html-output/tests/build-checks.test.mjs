@@ -246,3 +246,27 @@ test('結合セル同士が複数のセルで接する辺の食い違いは、1�
   assert.match(result.stderr, /罫線の食い違いが1か所あります/);
   assert.equal(result.stderr.match(/B2:B3 の右と C2:C3 の左/g).length, 1, result.stderr);
 });
+
+test('SVGの画像のブックは、SVGの文字のままHTMLに入れ、使えないSVGは画像データと理由を示して止まり、縦横の比が viewBox と違う画像は注意で知らせる', () => {
+  const folder = newFolder('svg'), json = join(folder, 'b.json'), html = join(folder, 'b.html');
+  // SVGの文字の中の </script> も、埋め込んだデータの script 要素を閉じない（< は \u003c にして埋め込む）。
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><title>受付</title><text x="10" y="50">&lt;/script&gt; のような文字</text></svg>';
+  const image = {id: 'flow-pic', asset: 'flow', r: 1, c: 1, x: 0, y: 0, w: 200, h: 100};
+  writeFileSync(json, JSON.stringify(blankBook({assets: {flow: svg}, sheet: {images: [image]}})), 'utf8');
+  let result = runBuild(['--input', json, '--output', html]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stderr, /注意/);
+  assert.equal(embeddedBook(html).assets.flow, svg, 'data URL にせず、SVGの文字のまま入れる');
+  assert.doesNotMatch(readFileSync(html, 'utf8'), /<svg xmlns/, 'HTMLの中では < を \u003c にしたJSONの文字として入る');
+
+  writeFileSync(json, JSON.stringify(blankBook({assets: {flow: svg.replace('<title>', '<script>alert(1)</script><title>')}, sheet: {images: [image]}})), 'utf8');
+  result = runBuild(['--input', json, '--output', join(folder, 'bad.html')]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /ブック形式エラー: 画像データ flow（SVG: <script>（スクリプト）は使えない）/);
+  assert.equal(existsSync(join(folder, 'bad.html')), false);
+
+  writeFileSync(json, JSON.stringify(blankBook({assets: {flow: svg}, sheet: {images: [{...image, h: 200}]}})), 'utf8');
+  result = runBuild(['--input', json, '--output', join(folder, 'tall.html')]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /^注意: SVGの画像の縦横の比が、SVGの viewBox の比と違います: Sheet1!flow-pic（w×h が 200×200、viewBox の幅×高さが 200×100）。.*w と h の比を viewBox の幅と高さの比に合わせてください。$/m);
+});

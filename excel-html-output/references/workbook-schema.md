@@ -255,23 +255,57 @@ Excelに貼ると、参照先がすべてコピー範囲の中にある数式は
 
 ## 画像
 
-画像は、Excelと同じくセルの上に浮かぶ画像として、シートの `images` に置く。
-画像の中身は、ブックの `assets` に、IDをキーにした data URL で持つ。
+画像は、Excelの「セルの上に配置」と同じく、セルの上に浮かぶ画像として、シートの `images` に置く。
+画像の中身は、ブックの `assets` に、IDをキーにして持つ。
+PNG・JPEG・GIF・WebP は data URL で、SVG はSVGのファイルの文字のまま書く。
 
 ```json
-"assets": {"img-1": "data:image/png;base64,…"},
-"sheets": [{"id": "main", "…": "…", "images": [{"id": "pic-1", "asset": "img-1", "r": 5, "c": 2, "x": 0, "y": 0, "w": 240, "h": 120}]}]
+"assets": {
+  "img-1": "data:image/png;base64,…",
+  "flow": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 480 160\"><title>受付から出荷までの流れ</title>…</svg>"
+},
+"sheets": [{"id": "main", "…": "…", "images": [
+  {"id": "pic-1", "asset": "img-1", "r": 5, "c": 2, "x": 0, "y": 0, "w": 240, "h": 120},
+  {"id": "flow-pic", "asset": "flow", "r": 1, "c": 6, "x": 8, "y": 0, "w": 480, "h": 160}
+]}]
 ```
 
 - `r`・`c` は、画像の左上を置くセル（0始まり）である。
   `x`・`y` は、そのセルの左上からのずれ（CSSピクセル）である。
   行や列を挿入・削除すると、画像もセルと一緒に動く。
 - `w`・`h` は、表示する大きさ（CSSピクセル、4〜10000）である。
-- 画像の中身は、png / jpeg / gif / webp の base64 の data URL に限る。
-  SVGは、スクリプトを含められるので使えない。
-- 1シートに100枚まで、画像1つの data URL は1500万文字まで。
+- 画像の中身は、png / jpeg / gif / webp の base64 の data URL か、SVGの文字に限る。
+- 1シートに100枚まで、画像1つの中身（data URL かSVGの文字）は1500万文字まで。
 - 画面で貼った画像は、長い辺が2000pxを超えると縮めて保存される。
   置く大きさは、貼ったときに画面で見えていた大きさ（1000×1000に収まるよう縮める）である。
+- 画面で貼ったSVGのファイルは、文字のまま保存される。
+  置く大きさは、`<svg>` の `width`（px）、なければ `height`、なければ `viewBox` の大きさで、比は `viewBox` に合わせる（1000×1000に収まるよう縮める）。
+
+### SVGの書き方
+
+SVGは、ブラウザーとExcelが同じように描けて、スクリプトなどを含まないものだけを受け付ける。
+ブラウザーは画像を `<img>` で描くのでスクリプトは動かないが、SVGの文字は状態テキストやxlsxに入って、ほかのアプリで開かれることがあるからである。
+受け付けないものを書くと、ビルドが `画像データ flow（SVG: <script>（スクリプト）は使えない）` のように、どの画像データの何が使えないかを示して止まる。
+
+- `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 幅 高さ">` で始める。
+  `xmlns` がないと、ブラウザーはSVGとして描かない。
+  `viewBox` は図の座標の範囲で、`images` の `w`・`h` の大きさに伸縮して描かれる。
+  `viewBox` を書かないときは `width` と `height` を px で書き、その範囲が図の座標になる。
+- `w` と `h` の比は、`viewBox` の幅と高さの比に合わせる。
+  比が違うと、HTMLは図の比を保って上下か左右に余白を作り、xlsxにしたExcelは枠に合わせて図を伸ばすので、見え方がそろわない（ビルドが「注意:」で知らせる）。
+- XMLとして正しく書く。
+  文字の `&` は `&amp;`、`<` は `&lt;` と書き、開いた要素は閉じ、属性の値は引用符で囲む。
+  ブラウザーもExcelも、XMLとして読めないSVGは何も描かない。
+- 参照は、同じSVGの中の `#id` だけにする（`marker-end="url(#arrow)"`、`fill="url(#g)"`、`<use href="#a"/>`）。
+  `<image>` には png / jpeg / gif / webp の data URL を書ける。
+  http(s) のURL、ほかのファイル、CSSの `@import` は使えない。
+- 使えない要素と属性は、`<script>`、`onload` などの `on` で始まる属性、`<foreignObject>` とHTMLの要素、アニメーション（`<animate>`・`<set>` など。Excelでは動かない）である。
+- CSSは `<style>` と `style` 属性で書ける（デスクトップ版Excel 2021でも同じに描かれた）。
+  CSSのエスケープ（`\`）は使えない。
+- 文字の書体は `font-family="Yu Gothic, Meiryo, sans-serif"` のように、Windowsにある書体を書く（フォントは埋め込めない）。
+- `data:image/svg+xml;base64,…` のような data URL にしない。
+  文字のままなら、「AIに渡す」の状態テキストでも中身を読んで直せる。
+- 描画ソフトが書くXML宣言・コメント・DOCTYPE（`[ … ]` の宣言を含まないもの）・独自の名前空間（Inkscape の `inkscape:…` など）は、そのままでよい。
 
 ## 編集状態（AIに渡すテキスト）
 

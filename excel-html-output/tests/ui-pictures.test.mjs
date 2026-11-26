@@ -1,4 +1,4 @@
-// 画像：貼り付け、移動、大きさの変更、削除と元に戻す、画像だけのコピー、表と一緒のときの扱い、重なり順と固定。
+// 画像：貼り付け、移動、大きさの変更、削除と元に戻す、画像だけのコピー、表と一緒のときの扱い、重なり順と固定、SVGの画像。
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {useBrowser} from './lib/app.mjs';
@@ -149,4 +149,89 @@ test('画像の重なり順は、固定しない位置で3、固定した行か�
   assert.equal(after.row.top, before.row.top, '固定した行の画像は上下に動かない');
   assert.equal(after.row.left, before.row.left - 100, '固定した行の画像も、左右にはスクロールに合わせて動く');
   assert.deepEqual([after.free.left, after.free.top], [before.free.left - 100, before.free.top - 150]);
+});
+
+// SVGの画像。SVGは、data URL にせず、SVGのファイルの文字のまま持つ（Claude が書き、状態テキストで読み直せるように）。
+const svgText = (width, height, {fill = '#217346', size = ''} = {}) => `<svg xmlns="http://www.w3.org/2000/svg"${size} viewBox="0 0 ${width} ${height}">` +
+  `<rect width="${width}" height="${height}" fill="${fill}"/><text x="${width / 2}" y="${height / 2}" text-anchor="middle" font-size="8" fill="#ffffff">受付→出荷</text></svg>`;
+const svgBook = (svg, picture) => {
+  const b = fixture('book');
+  b.assets = {flow: svg};
+  b.sheets[0].images = [{id: 'flow-pic', asset: 'flow', r: 4, c: 2, x: 0, y: 0, ...picture}];
+  return b;
+};
+/** The colour drawn at (x, y) of the first picture's <img>, which must have loaded (an SVG that fails to parse does not). */
+const pictureColor = (x, px, py) => x.evaluate(async (px, py) => {
+  const img = document.querySelector('#pictures .picture img');
+  await img.decode();
+  const cv = document.createElement('canvas');
+  cv.width = img.width; cv.height = img.height;
+  const ctx = cv.getContext('2d');
+  ctx.drawImage(img, 0, 0, cv.width, cv.height);
+  return [...ctx.getImageData(px, py, 1, 1).data];
+}, px, py);
+
+test('ブックに書いたSVGの画像は、SVGの文字から描き、「AIに渡す」の状態テキストにもSVGの文字のまま入る', async t => {
+  const svg = svgText(60, 30);
+  const x = await env.open(t, svgBook(svg, {w: 120, h: 60}));
+  const [pic] = await pictures(x);
+  assert.deepEqual([pic.width, pic.height], [120, 60], 'w と h の大きさに広げて描く');
+  assert.deepEqual(await pictureColor(x, 3, 3), [33, 115, 70, 255], 'SVGの四角形の塗り（#217346）が描かれる');
+  const {state} = await x.state();
+  assert.equal(state.workbook.assets.flow, svg, 'SVGの文字は1字も変えずに渡す');
+});
+
+test('SVGのファイルをコピーして Ctrl+V で貼ると、SVGの文字のまま、<svg> の width（なければ viewBox）と viewBox の形の大きさで置かれる', async t => {
+  const x = await env.open(t, book);
+  const sized = svgText(400, 100, {size: ' width="200" height="300"'}), bare = svgText(300, 60), large = svgText(4000, 1000, {fill: '#c00000'});
+  for (const [addr, svg] of [['C5', sized], ['C12', bare], ['C20', large]]) {
+    await x.clickCell(addr);
+    await x.pasteFile({content: svg});
+    await x.waitFor(n => document.querySelectorAll('#pictures .picture').length === n, {message: '画像の表示'}, {C5: 1, C12: 2, C20: 3}[addr]);
+    await x.press('Escape');
+  }
+  const {state, sheet} = await x.state();
+  const images = sheet('main').images;
+  assert.deepEqual(images.map(p => [p.w, p.h]), [[200, 50], [300, 60], [1000, 250]],
+    'width が 200 なら高さは viewBox の形から 50（height は使わない）。width がなければ viewBox の大きさ。1000×1000 に収まるよう縮める');
+  assert.deepEqual(images.map(p => state.workbook.assets[p.asset]), [sized, bare, large], 'data URL にせず、SVGの文字のまま持つ');
+  assert.match(await x.status(), /画像を貼り付けました/);
+});
+
+test('スクリプトやSVGの外への参照を含むSVG、XMLとして読めないSVGは貼り付けず、理由を知らせる', async t => {
+  const x = await env.open(t, book);
+  const NS = 'xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"';
+  for (const [svg, reason] of [
+    [`<svg ${NS}><script>alert(1)</script></svg>`, '<script>（スクリプト）は使えない'],
+    [`<svg ${NS}><image href="https://example.com/a.png" width="10" height="10"/></svg>`, '<image> の href="https://example.com/a.png"'],
+    [`<svg ${NS} onload="alert(1)"/>`, '<svg> のイベントの属性 onload は使えない'],
+    [`<svg ${NS}><text>A & B</text></svg>`, '<text> の中の文字の & は &amp; と書く'],
+  ]) {
+    await x.clickCell('C5');
+    await x.pasteFile({content: svg});
+    await x.waitDialog('message-dialog');
+    assert.equal((await x.dialog()).body, 'このSVGは貼り付けられません: ' + reason + (reason.startsWith('<image>') ?
+      '（参照は "#id" のように SVG の中だけにする。<image> には png / jpeg / gif / webp の data URL を書ける）' : ''));
+    await x.answer('ok');
+  }
+  assert.deepEqual(await pictures(x), [], '画像は置かない');
+  assert.equal((await x.state()).state.workbook.assets, undefined);
+});
+
+test('SVGの画像を選んで Ctrl+C を押すと、シート上の大きさ（w×h の画素）で描いたPNGがクリップボードに入る', async t => {
+  const x = await env.open(t, svgBook(svgText(40, 20), {w: 200, h: 100}));
+  await x.click('#pictures .picture');
+  const copied = await x.copy();
+  assert.equal(copied.prevented, true);
+  await x.waitFor(() => window.__testClipboard.writes > 0, {message: '画像のコピー'});
+  const png = await x.evaluate(async () => {
+    const [item] = await navigator.clipboard.read(), bitmap = await createImageBitmap(await item.getType('image/png'));
+    const cv = new OffscreenCanvas(bitmap.width, bitmap.height), ctx = cv.getContext('2d');
+    ctx.drawImage(bitmap, 0, 0);
+    return {types: item.types, size: [bitmap.width, bitmap.height], color: [...ctx.getImageData(4, 4, 1, 1).data]};
+  });
+  assert.deepEqual(png.types, ['image/png']);
+  assert.deepEqual(png.size, [200, 100], 'viewBox（40×20）でなく、シート上の大きさ。Excelでは 150pt×75pt で置かれる');
+  assert.deepEqual(png.color, [33, 115, 70, 255], 'SVGの塗り（#217346）が描かれている');
+  assert.equal(await x.status(), '画像をコピーしました');
 });

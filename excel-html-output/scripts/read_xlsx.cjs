@@ -679,7 +679,7 @@ function readPictures(parts, book, rels, xml, sheetName, report, notes) {
   const target = rels[drawing.attrs['r:id']]?.target;
   if (!target || !parts.has(target)) return out;
   const dxml = parseXml(parts.get(target).toString('utf8')), drels = relationships(parts, target);
-  const skipped = {format: 0, small: 0, large: 0};
+  const skipped = {format: 0, small: 0, large: 0}, svgFallback = {count: 0, reason: ''};
   let other = 0;
   for (const item of kids(dxml)) {
     // A drawing written for several versions of Office is wrapped in mc:AlternateContent; the first choice is the one shown.
@@ -688,9 +688,18 @@ function readPictures(parts, book, rels, xml, sheetName, report, notes) {
     if (!/Anchor$/.test(kind)) continue;
     const pic = kid(anchor, 'pic');
     if (!pic) { other++; continue; }
-    const embed = kid(kid(pic, 'blipFill'), 'blip')?.attrs['r:embed'], media = drels[embed]?.target;
+    const blip = kid(kid(pic, 'blipFill'), 'blip'), media = drels[blip?.attrs['r:embed']]?.target;
     const ext = (media || '').replace(/^.*\./, '').toLowerCase(), type = {png: 'png', jpg: 'jpeg', jpeg: 'jpeg', gif: 'gif', webp: 'webp'}[ext];
-    if (!media || !parts.has(media) || !type) { skipped.format++; continue; }
+    // An SVG picture (Office 2016 and later) names a PNG in its blip, for programs that cannot show SVG, and the SVG in
+    // an extension of the blip. The SVG is taken as its text when the page can show it (core.js svgInfo), else the PNG.
+    const svgMedia = drels[kids(kid(blip, 'extLst'), 'ext').map(e => kid(e, 'svgBlip')).find(Boolean)?.attrs['r:embed']]?.target;
+    let svg = null;
+    if (svgMedia && parts.has(svgMedia)) {
+      const textOfSvg = parts.get(svgMedia).toString('utf8').replace(/^﻿/, ''), problem = C.svgInfo(textOfSvg).problem;
+      if (!problem) svg = textOfSvg;
+      else if (media && parts.has(media) && type) { svgFallback.count++; svgFallback.reason ||= problem; }
+    }
+    if (!svg && (!media || !parts.has(media) || !type)) { skipped.format++; continue; }
     const from = kid(anchor, 'from'), num = (el, n) => +textOf(kid(el, n)) || 0;
     const xfrm = kid(kid(pic, 'spPr'), 'xfrm'), size = kid(xfrm, 'ext') || kid(anchor, 'ext');
     let r = 0, c = 0, x = 0, y = 0;
@@ -698,12 +707,13 @@ function readPictures(parts, book, rels, xml, sheetName, report, notes) {
     else { const pos = kid(anchor, 'pos'); x = +(pos?.attrs.x || 0) / EMU_PER_PX; y = +(pos?.attrs.y || 0) / EMU_PER_PX; }
     const w = size ? +size.attrs.cx / EMU_PER_PX : 0, h = size ? +size.attrs.cy / EMU_PER_PX : 0;
     if (!(w >= 4 && h >= 4)) { skipped.small++; continue; }
-    let asset = book.mediaAssets.get(media);
+    const source = svg === null ? media : svgMedia;
+    let asset = book.mediaAssets.get(source);
     if (!asset) {
-      const data = 'data:image/' + type + ';base64,' + parts.get(media).toString('base64');
+      const data = svg ?? 'data:image/' + type + ';base64,' + parts.get(media).toString('base64');
       if (data.length > 15e6) { skipped.large++; continue; }
       asset = 'img-' + (book.mediaAssets.size + 1);
-      book.mediaAssets.set(media, asset);
+      book.mediaAssets.set(source, asset);
       book.assets[asset] = data;
     }
     if (kid(kid(pic, 'blipFill'), 'srcRect') && Object.keys(kid(kid(pic, 'blipFill'), 'srcRect').attrs).length) report.add(sheetName, 'crop', '画像の切り抜きは移せないので、元の画像全体を表示した');
@@ -713,6 +723,8 @@ function readPictures(parts, book, rels, xml, sheetName, report, notes) {
   const lost = {format: n => `画像 ${n} 個は、HTMLで扱えない形式（EMF・BMPなど）なので移せなかった`, small: n => `幅か高さが4px未満の画像 ${n} 個は移せなかった`,
     large: n => `HTMLに入れられる大きさ（15MB）を超える画像 ${n} 個は移せなかった`};
   for (const [kind, n] of Object.entries(skipped)) if (n) report.add(sheetName, 'pictures-' + kind, lost[kind](n));
+  if (svgFallback.count) report.add(sheetName, 'pictures-svg', `SVG の画像 ${svgFallback.count} 個は、HTMLで使えないもの（${svgFallback.reason}）を含むので、` +
+    'Excelが一緒に保存していた代わりの画像（PNG）を移した。図の中身は同じだが、拡大すると粗くなる');
   if (skipped.format + skipped.small + skipped.large) notes.sheet.push({item: 'pictures', reason: '移せない画像'});
   if (other) { report.add(sheetName, 'shapes', `図形・グラフなど ${other} 個は移せない`); }
   return out;

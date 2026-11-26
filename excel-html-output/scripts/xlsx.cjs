@@ -43,7 +43,9 @@ const DEFAULT_ROW_PX = C.height({rowHeights: []}, 0); // the page's row height w
 // verify_excel_paste.py makes it, and as Excel pastes a linked cell).
 const LINK_COLOR = '0563C1';
 const EMU_PER_PX = 9525; // a CSS pixel, 0.75pt
-const PICTURE_TYPE = {png: 'image/png', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp'};
+const PICTURE_TYPE = {png: 'image/png', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml'};
+// Where a picture holds an SVG: an extension of its blip, as Office 2016 and later write it.
+const SVG_BLIP = '{96DAC541-7B7A-43D3-8B79-37D633B846F1}', SVG_BLIP_NS = 'http://schemas.microsoft.com/office/drawing/2016/SVG/main';
 
 // Text for XML. Characters XML 1.0 cannot hold (and CR, which XML readers turn into LF) are written as Excel writes them,
 // _xHHHH_; a "_xHHHH_" already in the text has its "_" written as _x005F_, so that it is not read as such a character.
@@ -192,15 +194,16 @@ function anchorOf(s, p) {
 
 function drawingXml(s, pictures) {
   return HEAD + `<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="${REL}">` +
-    pictures.map(({picture: p, rel}, i) => {
+    pictures.map(({picture: p, rel, svgRel}, i) => {
       const at = anchorOf(s, p), cx = Math.round(p.w * EMU_PER_PX), cy = Math.round(p.h * EMU_PER_PX);
+      const blip = svgRel ? `<a:blip r:embed="${rel}"><a:extLst><a:ext uri="${SVG_BLIP}"><asvg:svgBlip xmlns:asvg="${SVG_BLIP_NS}" r:embed="${svgRel}"/></a:ext></a:extLst></a:blip>` : `<a:blip r:embed="${rel}"/>`;
       let left = 0, top = 0;
       for (let c = 0; c < at.col; c++) left += C.width(s, c);
       for (let r = 0; r < at.row; r++) top += C.height(s, r);
       const x = Math.round(left * EMU_PER_PX) + at.colOff, y = Math.round(top * EMU_PER_PX) + at.rowOff;
       return `<xdr:oneCellAnchor><xdr:from><xdr:col>${at.col}</xdr:col><xdr:colOff>${at.colOff}</xdr:colOff><xdr:row>${at.row}</xdr:row><xdr:rowOff>${at.rowOff}</xdr:rowOff></xdr:from>` +
         `<xdr:ext cx="${cx}" cy="${cy}"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${i + 2}" name="図 ${i + 1}"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr>` +
-        `<xdr:blipFill><a:blip r:embed="${rel}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>` +
+        `<xdr:blipFill>${blip}<a:stretch><a:fillRect/></a:stretch></xdr:blipFill>` +
         `<xdr:spPr><a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:oneCellAnchor>`;
     }).join('') + '</xdr:wsDr>';
 }
@@ -255,11 +258,14 @@ function sheetParts(w, s, index, ctx) {
   const parts = [];
   let drawing = '';
   if (s.images?.length) {
-    const drawingRels = [], pictures = s.images.map(p => {
-      const target = '../media/' + ctx.media.file(p.asset);
+    const drawingRels = [], relOf = file => {
+      const target = '../media/' + file;
       let rel = drawingRels.find(x => x[2] === target);
       if (!rel) drawingRels.push(rel = ['rId' + (drawingRels.length + 1), REL + '/image', target]);
-      return {picture: p, rel: rel[0]};
+      return rel[0];
+    }, pictures = s.images.map(p => {
+      const {file, svg} = ctx.media.file(p.asset);
+      return {picture: p, rel: relOf(file), svgRel: svg ? relOf(svg) : null};
     });
     const name = `xl/drawings/drawing${index + 1}.xml`, id = 'rId' + (relList.length + 1);
     relList.push([id, REL + '/drawing', `../drawings/drawing${index + 1}.xml`]);
@@ -284,19 +290,46 @@ function sheetParts(w, s, index, ctx) {
   return parts;
 }
 
-/** Picture files: each asset used by a picture is stored once, as xl/media/image<n>.<type>. */
+/**
+ * Picture files: each asset used by a picture is stored once, as xl/media/image<n>.<type>. file(asset) gives
+ * {file, svg}: the file the picture's blip names, and for an SVG the SVG file in the blip's extension. Office keeps an
+ * SVG picture so, with a PNG in the blip for programs that cannot show SVG. Here that PNG is one transparent pixel,
+ * shared by the SVG pictures: Node has nothing to draw an SVG with, and Excel shows the SVG itself, not the PNG
+ * (desktop Excel 2021, 16.0 build 20326: gradients, <style> classes, markers and Japanese text drawn as in the page).
+ */
 class Media {
-  constructor(assets) { this.assets = assets || {}; this.files = new Map(); this.parts = []; }
+  constructor(assets) { this.assets = assets || {}; this.files = new Map(); this.parts = []; this.fallback = null; }
+  add(type, bytes) {
+    const name = `image${this.parts.length + 1}.${type}`;
+    this.parts.push([`xl/media/${name}`, bytes]);
+    return name;
+  }
   file(asset) {
     if (!this.files.has(asset)) {
-      const m = /^data:image\/(png|jpeg|gif|webp);base64,(.*)$/.exec(this.assets[asset] || '');
-      if (!m) throw Error('画像の中身がありません: ' + asset);
-      const name = `image${this.files.size + 1}.${m[1]}`;
-      this.files.set(asset, name);
-      this.parts.push([`xl/media/${name}`, Buffer.from(m[2], 'base64')]);
+      const data = this.assets[asset] || '';
+      if (C.isSvg(data)) {
+        this.fallback ??= this.add('png', transparentPng());
+        this.files.set(asset, {file: this.fallback, svg: this.add('svg', Buffer.from(data, 'utf8'))});
+      } else {
+        const m = /^data:image\/(png|jpeg|gif|webp);base64,(.*)$/.exec(data);
+        if (!m) throw Error('画像の中身がありません: ' + asset);
+        this.files.set(asset, {file: this.add(m[1], Buffer.from(m[2], 'base64')), svg: null});
+      }
     }
     return this.files.get(asset);
   }
+}
+
+/** A PNG of one transparent pixel (8-bit RGBA). */
+function transparentPng() {
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type, 'latin1'), data]), head = Buffer.alloc(4), tail = Buffer.alloc(4);
+    head.writeUInt32BE(data.length);
+    tail.writeUInt32BE(crc32(body));
+    return Buffer.concat([head, body, tail]);
+  };
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', Buffer.from([0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0])),
+    chunk('IDAT', zlib.deflateSync(Buffer.from([0, 0, 0, 0, 0]))), chunk('IEND', Buffer.alloc(0))]);
 }
 
 // ZIP (stored or deflated, no zip64). The time stamp is fixed, so the same workbook always gives the same bytes.

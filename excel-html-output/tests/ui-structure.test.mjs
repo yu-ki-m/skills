@@ -1,4 +1,4 @@
-// 表の構造と履歴：行・列の挿入と削除、元に戻す・やり直し、オートフィル、Σ、検索、シート、ズーム、ブック名。
+// 表の構造と履歴：行・列の挿入と削除、元に戻す・やり直し、オートフィル、Σ、シート、ズーム、ブック名（検索は ui-find.test.mjs）。
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {useBrowser} from './lib/app.mjs';
@@ -362,25 +362,6 @@ test('Σ は、上に続く数値の範囲を SUM する数式を入れる', asy
   await x.clickCell('A2');
   await x.action('sum');
   assert.equal(await x.status(), '上に連続した数値がありません');
-});
-
-test('検索（Ctrl+F）は、表示されている値と数式の中から次に一致するセルを選ぶ', async t => {
-  const x = await env.open(t, book);
-  await x.press('Control+f');
-  assert.equal((await x.dialog())?.title, '検索');
-  await x.answer('ok', '監視');
-  assert.equal(await x.nameBox(), 'B5');
-  assert.match(await x.status(), /「監視」を B5 に見つけました/);
-  await x.action('find');
-  await x.answer('ok', 'rounddown');
-  assert.equal(await x.nameBox(), 'E8', '数式の中の関数名も、大文字小文字を区別せずに探す');
-  await x.action('find');
-  await x.answer('ok', '¥36,000');
-  assert.equal(await x.nameBox(), 'E4', '表示形式を付けた表示のままでも探せる');
-  await x.action('find');
-  await x.answer('ok', '存在しない文字');
-  assert.equal(await x.status(), '一致するセルがありません');
-  assert.equal(await x.nameBox(), 'E4');
 });
 
 test('シートタブで切り替え、ダブルクリックで名前を変え、＋で追加し、追加は元に戻せる', async t => {

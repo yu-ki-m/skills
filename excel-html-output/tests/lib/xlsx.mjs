@@ -256,11 +256,15 @@ function readSheet(parts, path, name, styles, strings) {
     for (const anchor of kids(parseXml(parts.get(drawingPath).toString('utf8')))) {
       const from = kid(anchor, 'from'), ext = kid(anchor, 'ext'), pic = kid(anchor, 'pic');
       const num = (el, n) => +textOf(kid(el, n));
-      const media = drawingRels[kid(kid(pic, 'blipFill'), 'blip').attrs['r:embed']].target;
+      const blip = kid(kid(pic, 'blipFill'), 'blip'), media = drawingRels[blip.attrs['r:embed']].target;
+      // An SVG picture: the SVG is named in an extension of the blip (uri, and the svgBlip's r:embed).
+      const svgExt = kids(kid(blip, 'extLst'), 'ext').find(e => kid(e, 'svgBlip')), svgBlip = kid(svgExt, 'svgBlip');
+      const svgMedia = svgBlip ? drawingRels[svgBlip.attrs['r:embed']].target : null;
       pictures.push({
         anchor: local(anchor.name), editAs: anchor.attrs.editAs, name: kid(kid(pic, 'nvPicPr'), 'cNvPr').attrs.name,
         from: {col: num(from, 'col'), colOff: num(from, 'colOff'), row: num(from, 'row'), rowOff: num(from, 'rowOff')},
         ext: ext ? {cx: +ext.attrs.cx, cy: +ext.attrs.cy} : null, media, bytes: parts.get(media),
+        svg: svgBlip ? {uri: svgExt.attrs.uri, ns: svgBlip.attrs['xmlns:asvg'], media: svgMedia, text: parts.get(svgMedia)?.toString('utf8')} : null,
       });
     }
   }
