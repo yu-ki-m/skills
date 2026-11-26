@@ -360,7 +360,8 @@ test('条件付き書式・入力規則・フィルター・テーブル・シ�
   for (const name of ['隠し', 'とても隠し']) assert.ok(result.warnings.includes(`シート「${name}」：Excelでは非表示のシートだが、HTMLでは表示した`), name);
 });
 
-test('画像は、セルからのずれで置いた画像・絶対位置の画像・JPEG・GIFを移し、同じ画像は1つにまとめ、移せない画像・形のない図形・グラフ・切り抜き・回転は知らせる', () => {
+// 絶対位置の画像（absoluteAnchor）は、その位置の下にあるセルに結び付けて置く（列は72px、行は25pxで読む）。回した画像は回したまま移す。
+test('画像は、セルからのずれで置いた画像・絶対位置の画像・回した画像・JPEG・GIFを移し、同じ画像は1つにまとめ、移せない画像・形のない図形・グラフ・切り抜きは知らせる', () => {
   const XDR = 'xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ' +
     'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"', EMU = 9525;
   const from = (col, colOff, row, rowOff) => `<xdr:from><xdr:col>${col}</xdr:col><xdr:colOff>${colOff * EMU}</xdr:colOff><xdr:row>${row}</xdr:row><xdr:rowOff>${rowOff * EMU}</xdr:rowOff></xdr:from>`;
@@ -384,12 +385,12 @@ test('画像は、セルからのずれで置いた画像・絶対位置の画�
     'xl/media/image1.png': media.png, 'xl/media/image2.jpg': media.jpg, 'xl/media/image3.emf': media.emf, 'xl/media/image4.gif': media.gif,
   }}));
   const {workbook: w} = result;
-  assert.deepEqual(w.sheets[0].images, [{id: 'pic-1', asset: 'img-1', r: 2, c: 1, x: 2, y: 1, w: 100, h: 50}, {id: 'pic-2', asset: 'img-1', r: 0, c: 0, x: 200, y: 100, w: 50, h: 50},
-    {id: 'pic-3', asset: 'img-2', r: 0, c: 4, x: 0, y: 0, w: 30, h: 30}, {id: 'pic-4', asset: 'img-3', r: 0, c: 9, x: 0, y: 0, w: 20, h: 20}], '同じ画像の中身は、1つの画像データを使う');
+  assert.deepEqual(w.sheets[0].images, [{id: 'pic-1', asset: 'img-1', r: 2, c: 1, x: 2, y: 1, w: 100, h: 50}, {id: 'pic-2', asset: 'img-1', r: 4, c: 2, x: 56, y: 0, w: 50, h: 50},
+    {id: 'pic-3', asset: 'img-2', r: 0, c: 4, x: 0, y: 0, w: 30, h: 30, rot: 90}, {id: 'pic-4', asset: 'img-3', r: 0, c: 9, x: 0, y: 0, w: 20, h: 20}], '同じ画像の中身は、1つの画像データを使う');
   assert.deepEqual(w.assets, {'img-1': 'data:image/png;base64,' + media.png.toString('base64'), 'img-2': 'data:image/jpeg;base64,' + media.jpg.toString('base64'),
     'img-3': 'data:image/gif;base64,' + media.gif.toString('base64')});
-  for (const text of ['画像の切り抜きは移せないので、元の画像全体を表示した', '画像の回転は移せない', '画像 1 個は、HTMLで扱えない形式（EMF・BMPなど）なので移せなかった',
-    '幅か高さが4px未満の画像 1 個は移せなかった', 'グラフ・グループ化した図形・フリーフォームなど 2 個は移せない']) assert.ok(result.warnings.includes('シート「S」：' + text), text);
+  for (const text of ['画像の切り抜きは移せないので、元の画像全体を表示した', '画像 1 個は、HTMLで扱えない形式（EMF・BMPなど）なので移せなかった',
+    '幅か高さが4px未満の画像 1 個は移せなかった', 'グラフ・フリーフォーム・インクなど 2 個は移せない']) assert.ok(result.warnings.includes('シート「S」：' + text), text);
   assert.ok(result.notes.S.sheet.some(n => n.item === 'pictures'));
 });
 
@@ -447,7 +448,7 @@ test('互換のための書き方（mc:AlternateContent）で包んだ、形（p
     'xl/drawings/drawing1.xml': `<xdr:wsDr ${XDR}>${wrap(anchor(1, shape), anchor(1, shape))}${wrap(anchor(3, pic), anchor(5, pic))}</xdr:wsDr>`,
     'xl/drawings/_rels/drawing1.xml.rels': relsXml([['rId1', 'image', '../media/image1.png']]), 'xl/media/image1.png': Buffer.from('png のかわり')}}));
   assert.deepEqual(result.workbook.sheets[0].images.map(p => [p.r, p.c, p.w]), [[0, 3, 20]], '包まれた画像は、1つ目の選択肢（mc:Choice）の位置に1つ');
-  assert.ok(result.warnings.includes('シート「S」：グラフ・グループ化した図形・フリーフォームなど 1 個は移せない'));
+  assert.ok(result.warnings.includes('シート「S」：グラフ・フリーフォーム・インクなど 1 個は移せない'));
 });
 
 test('行やセルの番地（r）のない書き方、絶対パスで書いた部品の参照先、数値文字参照も読む', () => {

@@ -30,7 +30,7 @@ const workbook = blankBook({view: {zoom: 120}, assets: {p: 'data:image/png;base6
 // zoom of 100%, and two pictures (one more than the page has; the first one wider: 36pt where the page has 30pt).
 const excel = {repairs: [], sheetNames: ['S'], activeSheet: 'S', colWidths: [60, 0, 54, 54], rowHeights: [22.5, 0, 16.5], freeze: true, splitRow: 1, splitColumn: 0,
   gridlines: true, zoom: 100, page: {paperSize: 9, orientation: 1, zoom: false, fitWide: 1, fitTall: false},
-  pictures: [{topLeft: 'A1', left: 0, top: 0, width: 36, height: 15}, {topLeft: 'B2', left: 60, top: 22.5, width: 10, height: 10}]};
+  objects: [{picture: true, name: '図 1', left: 0, top: 0, width: 36, height: 15, rotation: 0, flipH: 0, flipV: 0}, {picture: true, name: '図 2', left: 60, top: 22.5, width: 10, height: 10, rotation: 0, flipH: 0, flipV: 0}]};
 const DEFAULT_WIDTH = 'Excelの既定の列幅は、表示の倍率で少し変わる（96dpiで72px、120dpiで70.4px相当）';
 
 test('元のxlsxとの照合では、読み込みが知らせた列・行・固定・倍率・画像の差を、その列や行に付いた理由ごとに仕様どおりの差にする', () => {
@@ -47,7 +47,7 @@ test('元のxlsxとの照合でも、理由のない差・修復・シートの�
   const notes = {cells: {}, sheet: [{item: 'colWidth', cols: ['B'], reason: '非表示の列'}, {item: 'colWidthAll', reason: '標準のフォントが游ゴシック11ptでないので、列幅は近い値'}]};
   const info = {...excel, repairs: ['修復したレコード: セルの情報'], sheetNames: ['S', '別'], activeSheet: '別', gridlines: false, page: {paperSize: 1, orientation: 2, zoom: 100, fitWide: false, fitTall: false}};
   const {problems, expected} = checkSheet(workbook, info, notes);
-  assert.deepEqual(items(problems), ['Excelによる修復', 'シートの名前と順番', '開いたときのシート', '2 行目の高さ（pt）', '枠の固定', '枠線の表示', '倍率（%）', '画像の数',
+  assert.deepEqual(items(problems), ['Excelによる修復', 'シートの名前と順番', '開いたときのシート', '2 行目の高さ（pt）', '枠の固定', '枠線の表示', '倍率（%）', '図形と画像の数',
     '画像 1（p1）の幅'], '印刷の設定は、元のファイルのものなので比べない');
   assert.deepEqual(items(expected), [['列 B の幅（pt）', '非表示の列'], ['列 C の幅（pt）', '標準のフォントが游ゴシック11ptでないので、列幅は近い値'],
     ['列 D の幅（pt）', '標準のフォントが游ゴシック11ptでないので、列幅は近い値']], '列ごとの理由がない列は、ブック全体の列幅の理由');
@@ -72,8 +72,8 @@ test('セルの差は、読み込みが置き換えたと伝えた項目なら�
 test('書き出したxlsxの照合では、差はすべて想定外の差にし、印刷の設定（A4縦・すべての列を1ページ）と画像の位置も比べる', () => {
   const {problems, expected} = checkSheet(workbook, excel);
   assert.deepEqual(expected, []);
-  assert.deepEqual(items(problems), ['列 B の幅（pt）', '列 C の幅（pt）', '列 D の幅（pt）', '2 行目の高さ（pt）', '枠の固定', '倍率（%）', '画像の数', '画像 1（p1）の幅']);
-  const same = {...excel, colWidths: [60, 72, 72, 72], rowHeights: [22.5, 16.5, 16.5], freeze: false, zoom: 120, pictures: [{topLeft: 'A1', left: 0.5, top: 0, width: 30.4, height: 15}]};
+  assert.deepEqual(items(problems), ['列 B の幅（pt）', '列 C の幅（pt）', '列 D の幅（pt）', '2 行目の高さ（pt）', '枠の固定', '倍率（%）', '図形と画像の数', '画像 1（p1）の幅']);
+  const same = {...excel, colWidths: [60, 72, 72, 72], rowHeights: [22.5, 16.5, 16.5], freeze: false, zoom: 120, objects: [{picture: true, name: '図 1', left: 0.5, top: 0, width: 30.4, height: 15, rotation: 0, flipH: 0, flipV: 0}]};
   assert.deepEqual(checkSheet(workbook, same).problems, [], '大きさは0.8pt、位置は3ptまでの差を同じとする');
   const letter = checkSheet(workbook, {...same, page: {paperSize: 1, orientation: 1, zoom: false, fitWide: 1, fitTall: false}});
   assert.deepEqual(items(letter.problems), ['印刷の設定（A4縦、すべての列を1ページに印刷）']);

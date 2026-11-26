@@ -68,10 +68,22 @@ def as_list(value):
     return value if isinstance(value, list) else [] if value is None else [value]
 
 
-def check_sheet(workbook, sheet, info, source_notes=None):
-    """(unexpected, expected) differences of the sheet's view, sizes, pictures and printing between Excel and the page.
+def page_drawings(workbook, sheet_id):
+    """The sheet's pictures and shapes where the page has them (scripts/excel_check/drawings.cjs)."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / 'workbook.json'
+        path.write_text(json.dumps(workbook, ensure_ascii=False), encoding='utf-8')
+        result = subprocess.run(['node', str(CHECK / 'drawings.cjs'), str(path), sheet_id], capture_output=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.decode('utf-8', 'replace'))
+    return json.loads(result.stdout.decode('utf-8'))
+
+
+def check_sheet(workbook, sheet, info, source_notes=None, drawings=None):
+    """(unexpected, expected) differences of the sheet's view, sizes, pictures, shapes and printing between Excel and the page.
 
     source_notes: the reader's notes for this sheet when the .xlsx is the file the table was read from, else None.
+    drawings: the sheet's pictures and shapes as scripts/excel_check/drawings.cjs gives them (worked out when not given).
     """
     problems, expected = [], []
     sheet_notes = (source_notes or {}).get('sheet', [])
@@ -122,42 +134,50 @@ def check_sheet(workbook, sheet, info, source_notes=None):
         got_page = {k: page.get(k) for k in want_page}
         if got_page != want_page:
             differ('印刷の設定（A4縦、すべての列を1ページに印刷）', want_page, got_page)
-    # Shapes, in the order they are drawn: where they are and how large before they are turned, the turn, the flips, and
-    # their own text (a text shown from cells, by textLink or bind, is what the cells show, which this does not compute).
-    drawn, shapes = as_list(info.get('shapes')), sheet.get('shapes') or []
-    if len(drawn) != len(shapes):
-        differ('図形の数', len(shapes), len(drawn))
-    for i, (shape, got) in enumerate(zip(shapes, drawn)):
-        r, c, x, y = anchor(sheet, shape)
-        left = sum(widths[k] if k < len(widths) else width_px(sheet, k) * 0.75 for k in range(c)) + x * 0.75
-        top = sum(heights[k] if k < len(heights) else height_px(sheet, k) * 0.75 for k in range(r)) + y * 0.75
-        want = {'左': left, '上': top, '幅': shape['w'] * 0.75, '高さ': shape['h'] * 0.75, '回転': shape.get('rot', 0),
-                '左右反転': bool(shape.get('flipH')), '上下反転': bool(shape.get('flipV'))}
-        have = {'左': got['left'], '上': got['top'], '幅': got['width'], '高さ': got['height'], '回転': got['rotation'],
-                '左右反転': got['flipH'] != 0, '上下反転': got['flipV'] != 0}
-        if 'textLink' not in shape and not shape.get('bind'):
-            want['文字'], have['文字'] = shape.get('text', ''), (got.get('text') or '').replace('\r\n', '\n').replace('\r', '\n')
-        tolerance = {'左': POSITION_TOLERANCE, '上': POSITION_TOLERANCE, '幅': SIZE_TOLERANCE, '高さ': SIZE_TOLERANCE, '回転': 0.5}
-        bad = [k for k in want if (abs(want[k] - have[k]) > tolerance[k] if k in tolerance else want[k] != have[k])]
-        if bad:
-            differ(f'図形 {i + 1}（{shape["id"]}）の' + '・'.join(bad), want, have)
-    pictures, images = as_list(info['pictures']), sheet.get('images') or []
+    # Pictures and shapes, in the order they are drawn, those in groups too (scripts/excel_check/drawings.cjs gives where
+    # the page has them): where they are and how large before they are turned, the turn as seen, their own flips, their
+    # own text (a text shown from cells, by textLink or bind, is what the cells show, which this does not compute), and
+    # what a connector connects. An object's place is its anchor's corner in Excel's columns and rows, and from there
+    # its place in its group on the page.
+    if drawings is None:
+        drawings = page_drawings(workbook, sheet['id'])
+    objects, want_list = as_list(info.get('objects')), drawings
     if 'pictures' in reasons:
-        if len(pictures) != len(images):
-            differ('画像の数', len(images), len(pictures), reasons['pictures'])
-        return problems, expected
-    if len(pictures) != len(images):
-        differ('画像の数', len(images), len(pictures))
-    for i, (image, got) in enumerate(zip(images, pictures)):
-        r, c, x, y = anchor(sheet, image)
-        left = sum(widths[k] if k < len(widths) else width_px(sheet, k) * 0.75 for k in range(c)) + x * 0.75
-        top = sum(heights[k] if k < len(heights) else height_px(sheet, k) * 0.75 for k in range(r)) + y * 0.75
-        want = {'セル': paste.col_name(c + 1) + str(r + 1), '左': left, '上': top, '幅': image['w'] * 0.75, '高さ': image['h'] * 0.75}
-        have = {'セル': got['topLeft'], '左': got['left'], '上': got['top'], '幅': got['width'], '高さ': got['height']}
-        bad = [k for k in want if (want[k] != have[k] if k == 'セル' else
-                                   abs(want[k] - have[k]) > (POSITION_TOLERANCE if k in ('左', '上') else SIZE_TOLERANCE))]
+        got_pictures = [o for o in objects if o.get('picture')]
+        if len(got_pictures) != sum(1 for o in want_list if o['kind'] == 'picture'):
+            differ('画像の数', sum(1 for o in want_list if o['kind'] == 'picture'), len(got_pictures), reasons['pictures'])
+        objects, want_list = [o for o in objects if not o.get('picture')], [o for o in want_list if o['kind'] != 'picture']
+    if len(objects) != len(want_list):
+        differ('図形と画像の数', len(want_list), len(objects))
+    names = {o['name']: i for i, o in enumerate(objects)}
+    for i, (want_obj, got) in enumerate(zip(want_list, objects)):
+        root = want_obj['root']
+        r, c, x, y = anchor(sheet, root)
+        lefts, tops = as_list(info.get('colLefts')), as_list(info.get('rowTops'))
+        corner_left = (lefts[c] if c < len(lefts) else sum(widths[k] if k < len(widths) else width_px(sheet, k) * 0.75 for k in range(c))) + x * 0.75
+        corner_top = (tops[r] if r < len(tops) else sum(heights[k] if k < len(heights) else height_px(sheet, k) * 0.75 for k in range(r))) + y * 0.75
+        left, top = corner_left + (want_obj['left'] - root['left']) * 0.75, corner_top + (want_obj['top'] - root['top']) * 0.75
+        kind = '画像' if want_obj['kind'] == 'picture' else '図形'
+        want = {'種類': kind, '左': left, '上': top, '幅': want_obj['w'] * 0.75, '高さ': want_obj['h'] * 0.75, '回転': want_obj['rotation'] % 360,
+                '左右反転': want_obj['flipH'], '上下反転': want_obj['flipV']}
+        have = {'種類': '画像' if got.get('picture') else '図形', '左': got['left'], '上': got['top'], '幅': got['width'], '高さ': got['height'], '回転': got['rotation'] % 360,
+                '左右反転': got['flipH'] != 0, '上下反転': got['flipV'] != 0}
+        if want_obj.get('text') is not None:
+            want['文字'], have['文字'] = want_obj['text'], (got.get('text') or '').replace('\r\n', '\n').replace('\r', '\n')
+        for end in ('from', 'to'):
+            label = '始点のつながり' if end == 'from' else '終点のつながり'
+            link, made = want_obj.get(end), got.get(end)
+            want[label] = [link['index'] + 1, link['site']] if link else None
+            have[label] = [names[made['name']] + 1 if made['name'] in names else made['name'], made['site']] if made else None
+        tolerance = {'左': POSITION_TOLERANCE, '上': POSITION_TOLERANCE, '幅': SIZE_TOLERANCE, '高さ': SIZE_TOLERANCE, '回転': 0.5}
+        bad = [k for k in want if (min(abs(want[k] - have[k]), 360 - abs(want[k] - have[k])) > tolerance[k] if k == '回転' else
+                                   abs(want[k] - have[k]) > tolerance[k] if k in tolerance else want[k] != have[k])]
+        # A connector connected to shapes in columns or rows the page sizes otherwise (told above) is routed again between
+        # them where the page has them, as Excel would route it if those columns or rows changed.
+        rerouted = (want_obj.get('from') or want_obj.get('to')) and set(bad) <= {'左', '上', '幅', '高さ'} and (col_reason or row_reason or 'colWidthAll' in reasons or 'rowHeightAll' in reasons)
         if bad:
-            differ(f'画像 {i + 1}（{image["id"]}）の' + '・'.join(bad), want, have)
+            differ(f'{kind} {i + 1}（{want_obj["id"]}）の' + '・'.join(bad), want, have,
+                   '列の幅か行の高さが Excel と違うので、つないだ図形の間を結び直した' if rerouted else None)
     return problems, expected
 
 
@@ -260,7 +280,8 @@ def main():
         source_notes = (import_notes or {}).get(sheet['name'], {'cells': {}, 'sheet': []}) if args.source else None
         cells, conflicts, expected = split_cells(unexpected, workbook, sheet, source_notes)
         sheet_info = json.loads(Path(str(base) + '.sheet.json').read_text(encoding='utf-8-sig'))
-        sheet_problems, sheet_expected = check_sheet(workbook, sheet, sheet_info, source_notes)
+        drawings = json.loads(paste.run(['node', str(CHECK / 'drawings.cjs'), str(wb_path), sheet['id']], '図形の位置の計算'))
+        sheet_problems, sheet_expected = check_sheet(workbook, sheet, sheet_info, source_notes, drawings)
         total += len(cells) + len(sheet_problems)
         summary.append({'sheet': sheet['name'], 'range': info['range'], 'cells': cells, 'conflicts': conflicts, 'sheetProblems': sheet_problems,
                         'expected': expected + sheet_expected, 'pageSetupRead': bool(sheet_info.get('page'))})

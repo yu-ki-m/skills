@@ -1,7 +1,8 @@
 /* Excel HTML Output — Excel's shapes (図形). The forms come from ECMA-376's preset shape definitions (shape-defs.js),
- * which Excel draws its shapes from: guides computed from the size and the adjust values, paths, the text rectangle and
- * the yellow handles. This file computes them, lists the gallery as Excel's 挿入 → 図形 lists it, and writes a shape as
- * an SVG (for Excel, a shape goes as a picture of itself, as a picture does). No runtime dependencies. */
+ * which Excel draws its shapes from: guides computed from the size and the adjust values, paths, the text rectangle,
+ * the yellow handles and the connection sites. This file computes them, routes connectors between sites as Excel does
+ * (measured), draws the effects of Excel's 図形の効果 (shadow, glow, soft edges, reflection), lists the gallery as Excel's
+ * 挿入 → 図形 lists it, and writes a shape as an SVG (the picture of it the clipboard gets). No runtime dependencies. */
 (function(root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory(require('./shape-defs.js'));
   else root.ExcelHTMLShapes = factory(root.ExcelHTMLShapeDefs);
@@ -135,6 +136,130 @@
     return out;
   }
 
+  /**
+   * The connection sites of a shape of type at w × h (the definition's cxnLst, where Excel's connectors attach), as
+   * [{x, y, ang}] in px from the box's top left before rotation and flips; ang is the direction in degrees (0 right, 90
+   * down) in which a connector leaves the site. A shape without sites (a connector) gives [].
+   */
+  function sites(type, w, h, adj = {}) {
+    const d = DEFS[type];
+    if (!d?.cx) return [];
+    const g = guides(type, w, h, adj), val = v => typeof v === 'number' ? v : g[v] ?? 0;
+    return d.cx.map(([a, x, y]) => ({x: val(x), y: val(y), ang: ((val(a) / 60000) % 360 + 360) % 360}));
+  }
+
+  // Affine matrices [a, b, c, d, e, f]: (x, y) → (a x + c y + e, b x + d y + f), for the boxes of shapes in groups.
+  const mat = {
+    id: [1, 0, 0, 1, 0, 0],
+    mul: (m, n) => [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+      m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]],
+    apply: (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]],
+    vector: (m, x, y) => [m[0] * x + m[2] * y, m[1] * x + m[3] * y],
+    inv(m) { const det = m[0] * m[3] - m[1] * m[2] || 1e-12; return [m[3] / det, -m[1] / det, -m[2] / det, m[0] / det, (m[2] * m[5] - m[3] * m[4]) / det, (m[1] * m[4] - m[0] * m[5]) / det]; },
+    /** The matrix of a box at (left, top), w × h, turned by rot degrees about its centre and flipped in it: from the
+     * box's own coordinates ((0, 0) its top left before turning) to the coordinates the box is placed in. */
+    box(left, top, w, h, rot = 0, flipH = false, flipV = false) {
+      const a = rot * Math.PI / 180, c = Math.cos(a), s = Math.sin(a), fx = flipH ? -1 : 1, fy = flipV ? -1 : 1;
+      const m = [c * fx, s * fx, -s * fy, c * fy, 0, 0], [ox, oy] = [left + w / 2, top + h / 2], [dx, dy] = [m[0] * -w / 2 + m[2] * -h / 2, m[1] * -w / 2 + m[3] * -h / 2];
+      return [m[0], m[1], m[2], m[3], ox + dx, oy + dy];
+    },
+  };
+  /**
+   * The turn and flips of a box inside a group, as seen outside it: a group flipped once (left to right, or top to
+   * bottom) turns what is in it the other way, as Excel does when it ungroups (measured: an arrow turned 20° in a group
+   * flipped left to right is turned 340° and flipped).
+   */
+  function compose(outer, inner) {
+    const once = !!outer.flipH !== !!outer.flipV, rot = ((outer.rot || 0) + (once ? -(inner.rot || 0) : inner.rot || 0)) % 360;
+    return {rot: (rot + 360) % 360, flipH: !!outer.flipH !== !!inner.flipH, flipV: !!outer.flipV !== !!inner.flipV};
+  }
+
+  // Excel's routing of a connector between connection sites (desktop Excel 2021, measured with COM on two rectangles in
+  // 17 placements): an elbow leaves a site in its direction (turned to the nearest of right, down, left, up) and turns
+  // in the middle of the gap between the two shapes; where it has to go round a shape, it goes 18pt (24px) past it.
+  // It is then the preset with as many segments (bentConnector2 to 5, curvedConnector2 to 5 for a curved one), turned
+  // by quarters and flipped so that it starts at the start and ends at the end, with the adjust values of its turns.
+  // When a connected shape moves, Excel routes the connector again, and the adjust values set by hand are lost.
+  const STUB = 24;
+  const quarter = deg => ((Math.round((deg || 0) / 90) % 4) + 4) % 4;
+  const turnQ = (k, x, y) => k === 1 ? [-y, x] : k === 2 ? [-x, -y] : k === 3 ? [y, -x] : [x, y];
+  /**
+   * A connector of kind ('bent' or 'curved') along the points pts (sheet or group coordinates, each segment along an
+   * axis, the first from the start), as {shape, left, top, w, h, rot, flipH, flipV, adj}.
+   */
+  function connectorAlong(kind, pts) {
+    let p = pts.filter((q, i) => i === 0 || Math.hypot(q[0] - pts[i - 1][0], q[1] - pts[i - 1][1]) > 1e-6);
+    if (p.length < 2) p = [pts[0], pts[pts.length - 1]];
+    const [x0, y0] = p[0], [x1, y1] = p[1], k = Math.abs(x1 - x0) >= Math.abs(y1 - y0) ? (x1 >= x0 ? 0 : 2) : (y1 >= y0 ? 1 : 3);
+    const local = p.map(([x, y]) => turnQ((4 - k) % 4, x - x0, y - y0));
+    if (local.length === 2) local.splice(1, 0, [local[1][0] / 2, 0], [local[1][0] / 2, local[1][1]]);
+    const n = local.length - 1, [ex0, ey0] = local[n], min = 4 / 3; // a side of no length is 1pt, as Excel makes it
+    const ex = Math.abs(ex0) < min ? (ex0 < 0 ? -min : min) : ex0, ey = Math.abs(ey0) < min ? (ey0 < 0 ? -min : min) : ey0;
+    const fx = v => Math.round(v / ex * 100000), fy = v => Math.round(v / ey * 100000), adj = {};
+    if (n === 3) adj.adj1 = fx(local[1][0]);
+    if (n === 4) { adj.adj1 = fx(local[1][0]); adj.adj2 = fy(local[2][1]); }
+    if (n >= 5) { adj.adj1 = fx(local[1][0]); adj.adj2 = fy(local[2][1]); adj.adj3 = fx(local[3][0]); }
+    const w = Math.abs(ex), h = Math.abs(ey), [cx, cy] = turnQ(k, ex / 2, ey / 2);
+    const out = {shape: (kind === 'curved' ? 'curvedConnector' : 'bentConnector') + Math.min(5, n), left: x0 + cx - w / 2, top: y0 + cy - h / 2, w, h,
+      rot: k * 90, flipH: ex < 0, flipV: ey < 0};
+    if (Object.keys(adj).length) out.adj = adj;
+    return out;
+  }
+  /**
+   * The route of an elbow (or curved) connector from point a, leaving in direction da (degrees), to point b, whose site
+   * faces db (null for an end that is not connected), between the boxes A and B ({l, t, r, b}, or null) of the shapes
+   * it joins. Returns the points of the route.
+   */
+  function routePoints(a, da, b, db, A, B) {
+    const k = quarter(da), toLocal = ([x, y]) => turnQ((4 - k) % 4, x - a[0], y - a[1]), back = ([x, y]) => { const [u, v] = turnQ(k, x, y); return [u + a[0], v + a[1]]; };
+    const boxIn = (box, at) => {
+      if (!box) { const [x, y] = toLocal(at); return {l: x, t: y, r: x, b: y}; }
+      const c = [[box.l, box.t], [box.r, box.t], [box.l, box.b], [box.r, box.b]].map(toLocal);
+      return {l: Math.min(...c.map(q => q[0])), t: Math.min(...c.map(q => q[1])), r: Math.max(...c.map(q => q[0])), b: Math.max(...c.map(q => q[1]))};
+    };
+    const [ex, ey] = toLocal(b), P = boxIn(A, a), Q = boxIn(B, b), end = db === null ? 2 : ((quarter(db) - k) % 4 + 4) % 4;
+    const gapX = () => P.r <= Q.l ? (P.r + Q.l) / 2 : ex / 2, out = Math.max(0, P.r) + STUB;
+    let pts;
+    if (end === 2) { // the end faces back: the connector comes in going the same way it left, turning half way
+      if (ex > 0) pts = [[0, 0], [ex / 2, 0], [ex / 2, ey], [ex, ey]];
+      else {
+        const y2 = Q.t >= P.b ? (P.b + Q.t) / 2 : P.t >= Q.b ? (Q.b + P.t) / 2 : Math.max(P.b, Q.b) + STUB, x3 = Math.min(ex, Q.l) - STUB;
+        pts = [[0, 0], [out, 0], [out, y2], [x3, y2], [x3, ey], [ex, ey]];
+      }
+    } else if (end === 0) { const x1 = Math.max(0, P.r, Q.r, ex) + STUB; pts = [[0, 0], [x1, 0], [x1, ey], [ex, ey]]; }
+    else {
+      const s = end === 3 ? 1 : -1; // 3: the end faces up, so the connector comes down into it; 1: it faces down
+      if (ex > 0 && ey * s > 0) pts = [[0, 0], [ex, 0], [ex, ey]];
+      else if (ex > 0) { const x1 = gapX(), y2 = s > 0 ? Math.min(ey, Q.t) - STUB : Math.max(ey, Q.b) + STUB; pts = [[0, 0], [x1, 0], [x1, y2], [ex, y2], [ex, ey]]; }
+      else {
+        const y2 = s > 0 ? (Q.t >= P.b ? (P.b + Q.t) / 2 : Math.min(P.t, Q.t) - STUB) : (P.t >= Q.b ? (Q.b + P.t) / 2 : Math.max(P.b, Q.b) + STUB);
+        pts = [[0, 0], [out, 0], [out, y2], [ex, y2], [ex, ey]];
+      }
+    }
+    return pts.map(back);
+  }
+  /**
+   * A connector of the shape type (a line, or an elbow or curved connector) from a to b as Excel routes it: start and
+   * end {x, y, ang (null for an end that is not connected), box ({l, t, r, b} of its shape, or null)}. Returns {shape,
+   * left, top, w, h, rot, flipH, flipV, adj}: the box (before turning), the preset (an elbow or curve gets as many
+   * segments as its route has) and the adjust values.
+   */
+  function route(type, start, end) {
+    const kind = /^bentConnector/.test(type) ? 'bent' : /^curvedConnector/.test(type) ? 'curved' : 'straight';
+    if (kind === 'straight') {
+      return {shape: type, left: Math.min(start.x, end.x), top: Math.min(start.y, end.y), w: Math.abs(end.x - start.x), h: Math.abs(end.y - start.y),
+        rot: 0, flipH: end.x < start.x, flipV: end.y < start.y};
+    }
+    const a = [start.x, start.y], b = [end.x, end.y];
+    // An end that is not connected leaves towards the other end, along the axis it is farther along.
+    const free = (p, q) => Math.abs(q[0] - p[0]) >= Math.abs(q[1] - p[1]) ? (q[0] >= p[0] ? 0 : 180) : (q[1] >= p[1] ? 90 : 270);
+    if (start.ang === null || start.ang === undefined) {
+      if (end.ang === null || end.ang === undefined) return connectorAlong(kind, routePoints(a, free(a, b), b, null, null, null));
+      return connectorAlong(kind, routePoints(b, end.ang, a, null, end.box, null).reverse());
+    }
+    return connectorAlong(kind, routePoints(a, start.ang, b, end.ang ?? null, start.box, end.box));
+  }
+
   // Excel's 挿入 → 図形 gallery, in its groups and order, with the names Excel shows. A line of the 線 group is a shape
   // with arrowheads (headEnd, tailEnd); テキスト ボックス is a rectangle in the text box's colours.
   const NAMES = {
@@ -257,12 +382,142 @@
     const c = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)).map(v => k <= 1 ? v * k : v + (255 - v) * (k - 1));
     return '#' + c.map(v => Math.round(Math.min(255, Math.max(0, v))).toString(16).padStart(2, '0')).join('');
   }
-  // The marker of an arrowhead, sized as Excel's medium heads are (about three times the line's width).
-  function marker(id, kind, color) {
+  // The marker of an arrowhead, sized as Excel's medium heads are: three times the line's width, and on a line thinner
+  // than 2pt as on a 2pt line (desktop Excel 2021, measured: the heads of 0.25pt to 2pt lines are all as large). scale:
+  // how much larger than three line widths the head is.
+  function marker(id, kind, color, scale = 1) {
     const paths = {triangle: 'M0 0L10 5L0 10Z', arrow: 'M0 0L10 5L0 10', stealth: 'M0 0L10 5L0 10L3 5Z', diamond: 'M0 5L5 0L10 5L5 10Z', oval: 'M0 5A5 5 0 1 0 10 5A5 5 0 1 0 0 5Z'};
-    const open = kind === 'arrow';
-    return `<marker id="${id}" viewBox="-1 -1 12 12" refX="${kind === 'diamond' || kind === 'oval' ? 5 : 9}" refY="5" markerWidth="3.5" markerHeight="3.5" orient="auto-start-reverse">` +
+    const open = kind === 'arrow', size = num(3.5 * scale);
+    return `<marker id="${id}" viewBox="-1 -1 12 12" refX="${kind === 'diamond' || kind === 'oval' ? 5 : 9}" refY="5" markerWidth="${size}" markerHeight="${size}" orient="auto-start-reverse">` +
       `<path d="${paths[kind]}" fill="${open ? 'none' : color}" stroke="${color}" stroke-width="${open ? 1.5 : 0}"/></marker>`;
+  }
+  // Excel's 図形の効果 (desktop Excel 2021): the presets of its 影, 反射, 光彩 and ぼかし galleries, with the values Excel
+  // writes for each (measured: the effectLst of every preset). Sizes in pt, angles in degrees (0 right, 90 down), size
+  // in %, transparency 0–1. A shadow is one of the presets, as a name or as {preset, color, transparency, size, blur,
+  // angle, distance} with the values of 影のオプション changed; sx, sy (%), kx (degrees) and align are the preset's.
+  const SHADOWS = {
+    outerBottomRight: {label: 'オフセット: 右下', kind: 'outer', blur: 4, distance: 3, angle: 45, align: 'tl', transparency: 0.6},
+    outerBottom: {label: 'オフセット: 下', kind: 'outer', blur: 4, distance: 3, angle: 90, align: 't', transparency: 0.6},
+    outerBottomLeft: {label: 'オフセット: 左下', kind: 'outer', blur: 4, distance: 3, angle: 135, align: 'tr', transparency: 0.6},
+    outerRight: {label: 'オフセット: 右', kind: 'outer', blur: 4, distance: 3, angle: 0, align: 'l', transparency: 0.6},
+    outerCenter: {label: 'オフセット: 中央', kind: 'outer', blur: 5, distance: 0, angle: 0, size: 102, align: 'ctr', transparency: 0.6},
+    outerLeft: {label: 'オフセット: 左', kind: 'outer', blur: 4, distance: 3, angle: 180, align: 'r', transparency: 0.6},
+    outerTopRight: {label: 'オフセット: 右上', kind: 'outer', blur: 4, distance: 3, angle: 315, align: 'bl', transparency: 0.6},
+    outerTop: {label: 'オフセット: 上', kind: 'outer', blur: 4, distance: 3, angle: 270, align: 'b', transparency: 0.6},
+    outerTopLeft: {label: 'オフセット: 左上', kind: 'outer', blur: 4, distance: 3, angle: 225, align: 'br', transparency: 0.6},
+    innerTopLeft: {label: '内側: 左上', kind: 'inner', blur: 5, distance: 4, angle: 225, transparency: 0.5},
+    innerTop: {label: '内側: 上', kind: 'inner', blur: 5, distance: 4, angle: 270, transparency: 0.5},
+    innerTopRight: {label: '内側: 右上', kind: 'inner', blur: 5, distance: 4, angle: 315, transparency: 0.5},
+    innerLeft: {label: '内側: 左', kind: 'inner', blur: 5, distance: 4, angle: 180, transparency: 0.5},
+    innerCenter: {label: '内側: 中央', kind: 'inner', blur: 9, distance: 0, angle: 0, transparency: 0},
+    innerRight: {label: '内側: 右', kind: 'inner', blur: 5, distance: 4, angle: 0, transparency: 0.5},
+    innerBottomLeft: {label: '内側: 左下', kind: 'inner', blur: 5, distance: 4, angle: 135, transparency: 0.5},
+    innerBottom: {label: '内側: 下', kind: 'inner', blur: 5, distance: 4, angle: 90, transparency: 0.5},
+    innerBottomRight: {label: '内側: 右下', kind: 'inner', blur: 5, distance: 4, angle: 45, transparency: 0.5},
+    perspectiveUpperLeft: {label: '透視投影: 左上', kind: 'outer', blur: 6, distance: 0, angle: 225, sy: 23, kx: 20, align: 'br', transparency: 0.8},
+    perspectiveUpperRight: {label: '透視投影: 右上', kind: 'outer', blur: 6, distance: 0, angle: 315, sy: 23, kx: -20, align: 'bl', transparency: 0.8},
+    perspectiveBelow: {label: '透視投影: 下', kind: 'outer', blur: 12, distance: 25, angle: 90, size: 90, sy: -19, align: 'b', transparency: 0.85},
+    perspectiveLowerLeft: {label: '透視投影: 左下', kind: 'outer', blur: 6, distance: 1, angle: 135, sy: -23, kx: 13.34, align: 'br', transparency: 0.8},
+    perspectiveLowerRight: {label: '透視投影: 右下', kind: 'outer', blur: 6, distance: 1, angle: 45, sy: -23, kx: -13.34, align: 'bl', transparency: 0.8},
+  };
+  const SHADOW_FIELDS = ['preset', 'color', 'transparency', 'size', 'blur', 'angle', 'distance'];
+  /** A shape's shadow with its preset's values filled in, or null. */
+  function shadowOf(v) {
+    const o = typeof v === 'string' ? {preset: v} : v, base = o && SHADOWS[o.preset];
+    if (!base) return null;
+    const out = {color: '#000000', size: 100, ...base, ...o}, k = out.size / (base.size || 100);
+    out.sx = (base.size || 100) * k; out.sy = (base.sy ?? base.size ?? 100) * k; out.kx = base.kx || 0; out.align = base.align || 'b';
+    return out;
+  }
+  // 反射: transparency (1 − the alpha at the shape's edge), size (how far it reaches, % of the shape's height),
+  // distance (its gap from the shape) and blur.
+  const REFLECTIONS = [
+    {label: '反射 (弱): 接触', transparency: 0.48, size: 35, distance: 0, blur: 0.5},
+    {label: '反射 (中): 接触', transparency: 0.5, size: 55, distance: 0, blur: 0.5},
+    {label: '反射 (強): 接触', transparency: 0.5, size: 90, distance: 0, blur: 0.5},
+    {label: '反射 (弱): 4 pt オフセット', transparency: 0.5, size: 38.5, distance: 4, blur: 0.5},
+    {label: '反射 (中): 4 pt オフセット', transparency: 0.5, size: 55.5, distance: 4, blur: 0.5},
+    {label: '反射 (強): 4 pt オフセット', transparency: 0.5, size: 90, distance: 4, blur: 0.5},
+    {label: '反射 (弱): 8 pt オフセット', transparency: 0.5, size: 40, distance: 8, blur: 0.5},
+    {label: '反射 (中): 8 pt オフセット', transparency: 0.5, size: 55.5, distance: 8, blur: 0.5},
+    {label: '反射 (強): 8 pt オフセット', transparency: 0.5, size: 92, distance: 8, blur: 0.5},
+  ];
+  // 光彩: the theme's accent colours (the Office theme) in four sizes, 60% transparent.
+  const GLOW_COLORS = [['#4472c4', '青、アクセント カラー 1'], ['#ed7d31', 'オレンジ、アクセント カラー 2'], ['#a5a5a5', '灰色、アクセント カラー 3'],
+    ['#ffc000', 'ゴールド、アクセント カラー 4'], ['#5b9bd5', '青、アクセント カラー 5'], ['#70ad47', '緑、アクセント カラー 6']];
+  const GLOW_SIZES = [5, 8, 11, 18];
+  const SOFT_EDGES = [1, 2.5, 5, 10, 25, 50];
+  const ALIGN = {tl: [0, 0], t: [0.5, 0], tr: [1, 0], l: [0, 0.5], ctr: [0.5, 0.5], r: [1, 0.5], bl: [0, 1], b: [0.5, 1], br: [1, 1]};
+  const hexRgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+  /**
+   * The matrix that makes a shape's outer shadow from the shape, about its alignment point: skewed by kx, then scaled
+   * (Excel: 透視投影: 左上 leans left by a third of the shape's height before it is flattened to 23%).
+   */
+  function shadowMatrix(o, w, h) {
+    const [fx, fy] = ALIGN[o.align] || ALIGN.b, ax = fx * w, ay = fy * h, sx = o.sx / 100, sy = o.sy / 100, k = Math.tan(o.kx * Math.PI / 180);
+    return [sx, 0, sx * k, sy, ax - sx * ax - sx * k * ay, ay - sy * ay];
+  }
+  /**
+   * The SVG of a shape's effects, for its form drawn as <g id="{id}-art">: {defs, under (drawn before the form), art
+   * (attributes of the form's group), pad: how far they reach out of the box (px)}. rot is the turn the shape is seen
+   * at: a shadow falls the same way on the page however the shape is turned, as in Excel (rotWithShape="0").
+   * Glow and soft edges blur by a quarter of their size, so that a glow fades out at its size and soft edges have
+   * faded in completely at their size from the edge (Excel: 50pt soft edges make an 80 × 50pt shape vanish).
+   */
+  function effectsSvg(item, w, h, id, rot = 0, text = '') {
+    const st = look(item), out = {defs: '', under: '', art: '', pad: 0};
+    const sh = shadowOf(st.shadow), glow = st.glow, soft = st.softEdge, refl = st.reflection;
+    if (!sh && !glow && !soft && !refl) return out;
+    const big = Math.max(w, h), region = p => `filterUnits="userSpaceOnUse" x="${num(-p)}" y="${num(-p)}" width="${num(w + 2 * p)}" height="${num(h + 2 * p)}"`;
+    const colorMatrix = (hex, alpha) => { const [r, g, b] = hexRgb(hex); return `<feColorMatrix type="matrix" values="0 0 0 0 ${num(r)} 0 0 0 0 ${num(g)} 0 0 0 0 ${num(b)} 0 0 0 ${num(alpha)} 0"/>`; };
+    let pad = 0, inner = '';
+    if (refl) {
+      // The shape as it is seen (with its text) mirrored under the box it covers on the page, fading out at size % of
+      // that box's height: a turned shape's reflection is not turned with it (Excel, rotWithShape="0").
+      const a = rot * Math.PI / 180, c = Math.cos(a), s = Math.sin(a), hb = (w * Math.abs(s) + h * Math.abs(c)) / 2, d = (refl.distance || 0) * PX_PER_PT;
+      const reach = 2 * hb * (refl.size ?? 50) / 100, blur = (refl.blur || 0) * PX_PER_PT / 2, A = [Math.cos(2 * a), -Math.sin(2 * a), -Math.sin(2 * a), -Math.cos(2 * a)];
+      const t = [(2 * hb + d) * s, (2 * hb + d) * c], e = w / 2 - (A[0] * w / 2 + A[2] * h / 2) + t[0], f = h / 2 - (A[1] * w / 2 + A[3] * h / 2) + t[1], y0 = h / 2 + hb + d;
+      out.defs += `<linearGradient id="${id}-rg" gradientUnits="userSpaceOnUse" x1="${num(w / 2)}" y1="${num(y0)}" x2="${num(w / 2)}" y2="${num(y0 + Math.max(1, reach))}"` +
+        (rot ? ` gradientTransform="rotate(${num(-rot)} ${num(w / 2)} ${num(h / 2)})"` : '') + '>' +
+        `<stop offset="0" stop-color="#fff" stop-opacity="${num(1 - (refl.transparency ?? 0.5))}"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>` +
+        `<mask id="${id}-rm" maskUnits="userSpaceOnUse" x="${num(-3 * big)}" y="${num(-3 * big)}" width="${num(w + 6 * big)}" height="${num(h + 6 * big)}">` +
+        `<rect x="${num(-3 * big)}" y="${num(-3 * big)}" width="${num(w + 6 * big)}" height="${num(h + 6 * big)}" fill="url(#${id}-rg)"/></mask>`;
+      if (blur) out.defs += `<filter id="${id}-rb" ${region(3 * big + d)}><feGaussianBlur stdDeviation="${num(blur)}"/></filter>`;
+      out.under += `<g mask="url(#${id}-rm)"><g${blur ? ` filter="url(#${id}-rb)"` : ''} transform="matrix(${[...A, e, f].map(num).join(' ')})"><use href="#${id}-art"/>${text}</g></g>`;
+      pad = Math.max(pad, d + reach + Math.max(w, h));
+    }
+    if (sh && sh.kind === 'outer') {
+      const a = (sh.angle - rot) * Math.PI / 180, dist = sh.distance * PX_PER_PT, dx = dist * Math.cos(a), dy = dist * Math.sin(a), sigma = sh.blur * PX_PER_PT / 2;
+      const m = shadowMatrix(sh, w, h), t = `matrix(${m.map(num).join(' ')})`;
+      const corners = [[0, 0], [w, 0], [0, h], [w, h]].map(([x, y]) => mat.apply(m, x, y));
+      const reach = Math.max(...corners.flatMap(([x, y]) => [-x, -y, x - w, y - h])) + dist + 3 * sigma;
+      out.defs += `<filter id="${id}-sh" ${region(reach + big * 0.1)}>${colorMatrix(sh.color, 1 - sh.transparency)}${sigma ? `<feGaussianBlur stdDeviation="${num(sigma)}"/>` : ''}</filter>`;
+      out.under += `<g transform="translate(${num(dx)} ${num(dy)}) ${t}"><use href="#${id}-art" filter="url(#${id}-sh)"/></g>`;
+      pad = Math.max(pad, reach);
+    }
+    if (glow && glow.size > 0) {
+      const r = glow.size * PX_PER_PT;
+      out.defs += `<filter id="${id}-gl" ${region(r * 2 + 4)}><feMorphology in="SourceAlpha" operator="dilate" radius="${num(r * 0.65)}"/>` +
+        `<feGaussianBlur stdDeviation="${num(r / 4)}"/>${colorMatrix(glow.color || '#4472c4', 1 - (glow.transparency ?? 0.6))}</filter>`;
+      out.under += `<g filter="url(#${id}-gl)"><use href="#${id}-art"/></g>`;
+      pad = Math.max(pad, r * 1.5);
+    }
+    if (sh && sh.kind === 'inner') {
+      // The shadow lies along the edge it is turned to (Excel: 内側: 左上 is angle 225°, dark along the top and left).
+      const a = (sh.angle - rot) * Math.PI / 180, dist = sh.distance * PX_PER_PT, sigma = sh.blur * PX_PER_PT / 2;
+      inner += `<feComponentTransfer in="SourceAlpha" result="outside"><feFuncA type="table" tableValues="1 0"/></feComponentTransfer>` +
+        `<feOffset in="outside" dx="${num(-dist * Math.cos(a))}" dy="${num(-dist * Math.sin(a))}"/>${sigma ? `<feGaussianBlur stdDeviation="${num(sigma)}"/>` : ''}` +
+        `${colorMatrix(sh.color, 1 - sh.transparency)}<feComposite in2="SourceAlpha" operator="in" result="inner"/>` +
+        `<feMerge result="shaded"><feMergeNode in="SourceGraphic"/><feMergeNode in="inner"/></feMerge>`;
+    }
+    if (soft && soft > 0) {
+      const r = soft * PX_PER_PT;
+      inner += `<feMorphology in="SourceAlpha" operator="erode" radius="${num(r / 2)}"/><feGaussianBlur stdDeviation="${num(r / 4)}" result="edge"/>` +
+        `<feComposite in="${inner ? 'shaded' : 'SourceGraphic'}" in2="edge" operator="in"/>`;
+    }
+    if (inner) { out.defs += `<filter id="${id}-in" ${region(big)}>${inner}</filter>`; out.art = ` filter="url(#${id}-in)"`; }
+    out.pad = Math.ceil(pad);
+    return out;
   }
   /**
    * The SVG of a shape's form: its paths in the shape's fill and line, flipped as the shape is (the text is not part of
@@ -274,7 +529,7 @@
     const line = st.line === 'none' ? 'none' : st.line, width = Math.max(0.5, (st.lineWidth || 0) * PX_PER_PT), dash = DASHES[st.lineDash] || '';
     let defs = '', ends = '';
     if (line !== 'none') for (const [k, attr] of [['headEnd', 'marker-start'], ['tailEnd', 'marker-end']]) if (st[k] && st[k] !== 'none' && ENDS.includes(st[k])) {
-      defs += marker(id + '-' + k, st[k], line); ends += ` ${attr}="url(#${id}-${k})"`; }
+      defs += marker(id + '-' + k, st[k], line, Math.max(2, st.lineWidth || 0) * PX_PER_PT / width); ends += ` ${attr}="url(#${id}-${k})"`; }
     const flip = item.flipH || item.flipV ? ` transform="translate(${item.flipH ? w : 0} ${item.flipV ? h : 0}) scale(${item.flipH ? -1 : 1} ${item.flipV ? -1 : 1})"` : '';
     let body = `<g${flip}>`;
     for (const p of g.paths) {
@@ -334,26 +589,29 @@
    * holds the shape as it is turned, with room for its line and arrowheads. text is what the shape shows (its text,
    * or its link's value), measure the width of a text in px. Returns {svg, w, h}.
    */
+  /** A shape's text as SVG <text> in its box (wrapped as the page wraps it), or '' for none. */
+  function textSvg(item, w, h, text, measure = estimate) {
+    if (!text || isLine(item.shape)) return '';
+    const st = look(item), box = textBox(item, w, h), size = st.size, lh = lineHeight(size, st.font), lines = wrap(text, box.width, size, measure);
+    const total = lines.length * lh, top = st.valign === 'middle' ? box.top + (box.height - total) / 2 : st.valign === 'bottom' ? box.top + box.height - total : box.top;
+    const x = st.align === 'center' ? box.left + box.width / 2 : st.align === 'right' ? box.left + box.width : box.left;
+    const anchor = st.align === 'center' ? 'middle' : st.align === 'right' ? 'end' : 'start';
+    const deco = [st.underline && 'underline', st.strike && 'line-through'].filter(Boolean).join(' ');
+    let out = '<text font-family="' + esc(st.font) + ', Meiryo, sans-serif" font-size="' + num(size * PX_PER_PT) + '" fill="' + st.color + '" text-anchor="' + anchor + '"' +
+      (st.bold ? ' font-weight="bold"' : '') + (st.italic ? ' font-style="italic"' : '') + (deco ? ' text-decoration="' + deco + '"' : '') + '>';
+    lines.forEach((l, i) => { out += '<tspan x="' + num(x) + '" y="' + num(top + lh * i + (lh + size * PX_PER_PT * 0.75) / 2) + '">' + esc(l) + '</tspan>'; });
+    return out + '</text>';
+  }
   function shapePicture(item, text = '', measure = estimate) {
-    const w = Math.max(0, item.w), h = Math.max(0, item.h), st = look(item), {defs, body} = shapeSvgBody(item, w, h, 's');
-    const rot = ((item.rot || 0) % 360 + 360) % 360, a = rot * Math.PI / 180, pad = Math.ceil(4 + 3 * (st.lineWidth || 0) * PX_PER_PT);
+    const w = Math.max(0, item.w), h = Math.max(0, item.h), st = look(item), rot = ((item.rot || 0) % 360 + 360) % 360, a = rot * Math.PI / 180, words = textSvg(item, w, h, text, measure);
+    const {defs, body} = shapeSvgBody(item, w, h, 's'), fx = effectsSvg(item, w, h, 's', rot, words), pad = Math.ceil(4 + 3 * (st.lineWidth || 0) * PX_PER_PT) + fx.pad;
     const bw = Math.abs(w * Math.cos(a)) + Math.abs(h * Math.sin(a)), bh = Math.abs(w * Math.sin(a)) + Math.abs(h * Math.cos(a));
     const W = Math.max(1, Math.ceil(num(bw) + 2 * pad)), H = Math.max(1, Math.ceil(num(bh) + 2 * pad));
-    let out = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '">' + (defs ? '<defs>' + defs + '</defs>' : '') +
-      '<g transform="translate(' + num(W / 2) + ' ' + num(H / 2) + ') rotate(' + num(rot) + ') translate(' + num(-w / 2) + ' ' + num(-h / 2) + ')">' + body;
-    if (text && !isLine(item.shape)) {
-      const box = textBox(item, w, h), size = st.size, lh = lineHeight(size, st.font), lines = wrap(text, box.width, size, measure);
-      const total = lines.length * lh, top = st.valign === 'middle' ? box.top + (box.height - total) / 2 : st.valign === 'bottom' ? box.top + box.height - total : box.top;
-      const x = st.align === 'center' ? box.left + box.width / 2 : st.align === 'right' ? box.left + box.width : box.left;
-      const anchor = st.align === 'center' ? 'middle' : st.align === 'right' ? 'end' : 'start';
-      const deco = [st.underline && 'underline', st.strike && 'line-through'].filter(Boolean).join(' ');
-      out += '<text font-family="' + esc(st.font) + ', Meiryo, sans-serif" font-size="' + num(size * PX_PER_PT) + '" fill="' + st.color + '" text-anchor="' + anchor + '"' +
-        (st.bold ? ' font-weight="bold"' : '') + (st.italic ? ' font-style="italic"' : '') + (deco ? ' text-decoration="' + deco + '"' : '') + '>';
-      lines.forEach((l, i) => { out += '<tspan x="' + num(x) + '" y="' + num(top + lh * i + (lh + size * PX_PER_PT * 0.75) / 2) + '">' + esc(l) + '</tspan>'; });
-      out += '</text>';
-    }
+    const out = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '">' + (defs || fx.defs ? '<defs>' + defs + fx.defs + '</defs>' : '') +
+      '<g transform="translate(' + num(W / 2) + ' ' + num(H / 2) + ') rotate(' + num(rot) + ') translate(' + num(-w / 2) + ' ' + num(-h / 2) + ')">' + fx.under + '<g id="s-art"' + fx.art + '>' + body + '</g>' + words;
     return {svg: out + '</g></svg>', w: W, h: H};
   }
-  return {DEFS, NAMES, GALLERY, DEFAULT, LINE_DEFAULT, TEXTBOX_DEFAULT, MARGIN, DASHES, ENDS, PX_PER_PT, has, nameOf, fromGallery, adjustNames, isLine,
-    guides, adjustValues, geometry, adjustTo, look, shapeSvgBody, textRect, textBox, lineSpacing, lineHeight, wrap, estimate, shapePicture, shade};
+  return {DEFS, NAMES, GALLERY, DEFAULT, LINE_DEFAULT, TEXTBOX_DEFAULT, MARGIN, DASHES, ENDS, PX_PER_PT, STUB, has, nameOf, fromGallery, adjustNames, isLine,
+    guides, adjustValues, geometry, adjustTo, sites, mat, compose, route, connectorAlong, look, shapeSvgBody, textRect, textBox, lineSpacing, lineHeight, wrap,
+    estimate, textSvg, shapePicture, shade, SHADOWS, SHADOW_FIELDS, REFLECTIONS, GLOW_COLORS, GLOW_SIZES, SOFT_EDGES, shadowOf, effectsSvg};
 });

@@ -364,6 +364,65 @@ const SAMPLES = [
       assert.deepEqual([b.paragraphs[0].algn, b.anchorText], ['r', 'b']); },
     back: w => assert.deepEqual(w.sheets[0].shapes.map(p => p.s), [{font: 'Meiryo', size: 14, bold: true, italic: true, underline: true, strike: true, color: '#ff0000', align: 'center', valign: 'middle'},
       {align: 'right', valign: 'bottom'}])},
+  // Excel does not open a file whose avLst has some of a shape's adjust values and not the others (measured: a
+  // wedgeRoundRectCallout with adj1 and adj2 only), so all of them are written; read back, only those that differ from
+  // the defaults are kept.
+  {name: '調整の値の一部だけを変えた図形（Excelにはすべての値を書く）', covers: ['shape.adj'],
+    book: () => bookOf({}, {sheet: {shapes: [{id: 'n', shape: 'wedgeRoundRectCallout', r: 1, c: 1, x: 0, y: 0, w: 130, h: 46, adj: {adj1: -75000, adj2: 60000}}]}}),
+    excel: x => assert.deepEqual(x.sheets[0].shapes[0].adj, {adj1: 'val -75000', adj2: 'val 60000', adj3: 'val 16667'}),
+    back: w => assert.deepEqual(w.sheets[0].shapes[0].adj, {adj1: -75000, adj2: 60000})},
+  // A group is Excel's group (<xdr:grpSp>): turned and flipped as a whole, its objects placed in it. Its own coordinates
+  // (chOff, chExt) are its box on the sheet, so its objects keep their places. Read back, a group is the same group.
+  {name: '図形のグループ（入れ子・回転・反転）', covers: ['group.id', 'group.group', 'group.r', 'group.c', 'group.x', 'group.y', 'group.rot', 'group.flipH', 'group.flipV'],
+    book: () => bookOf({}, {sheet: {shapes: [{id: 'g', group: [{id: 'a', shape: 'rect', x: 0, y: 0, w: 100, h: 40},
+      {id: 'h', group: [{id: 'b', shape: 'ellipse', x: 0, y: 0, w: 40, h: 40}, {id: 'c', shape: 'triangle', x: 50, y: 10, w: 30, h: 30}], x: 120, y: 20, flipV: true}], r: 2, c: 1, x: 6, y: 4, rot: 20, flipH: true}]}}),
+    excel: x => { const [g] = x.sheets[0].drawings, [a, h] = g.children;
+      assert.deepEqual({kind: g.kind, anchor: g.anchor, name: g.name, rot: g.xfrm.rot, flipH: g.xfrm.flipH, off: g.xfrm.off, ext: g.xfrm.ext, chOff: g.xfrm.chOff, chExt: g.xfrm.chExt},
+        {kind: 'grpSp', anchor: 'oneCellAnchor', name: 'グループ化 1', rot: String(20 * 60000), flipH: '1', off: {x: String(102 * EMU), y: String(48 * EMU)}, ext: {cx: String(200 * EMU), cy: String(60 * EMU)},
+          chOff: {x: String(102 * EMU), y: String(48 * EMU)}, chExt: {cx: String(200 * EMU), cy: String(60 * EMU)}});
+      assert.deepEqual([a.kind, a.xfrm.off, h.kind, h.xfrm.flipV, h.xfrm.off, h.children.map(c => [c.prst, c.xfrm.off])],
+        ['sp', {x: String(102 * EMU), y: String(48 * EMU)}, 'grpSp', '1', {x: String(222 * EMU), y: String(68 * EMU)},
+          [['ellipse', {x: String(222 * EMU), y: String(68 * EMU)}], ['triangle', {x: String(272 * EMU), y: String(78 * EMU)}]]]); },
+    back: w => assert.deepEqual(w.sheets[0].shapes, [{id: 'group-1', group: [{id: 'shape-1', shape: 'rect', x: 0, y: 0, w: 100, h: 40},
+      {id: 'group-2', group: [{id: 'shape-2', shape: 'ellipse', x: 0, y: 0, w: 40, h: 40}, {id: 'shape-3', shape: 'triangle', x: 50, y: 10, w: 30, h: 30}], x: 120, y: 20, flipV: true}],
+      rot: 20, flipH: true, r: 2, c: 1, x: 6, y: 4}])},
+  // A connector's ends are Excel's connections (stCxn, endCxn: the id of the shape and the index of its site), which
+  // Excel keeps: moving a connected shape in Excel routes the connector again. A connector written without its route
+  // (w, h of 0) is routed first, as the page shows it.
+  {name: 'コネクタの接続', covers: ['shape.from', 'shape.to', 'connection.id', 'connection.site'],
+    book: () => bookOf({}, {sheet: {shapes: [{id: 'a', shape: 'rect', r: 1, c: 1, x: 0, y: 0, w: 96, h: 44}, {id: 'b', shape: 'ellipse', r: 6, c: 4, x: 0, y: 0, w: 96, h: 44},
+      {id: 'k', shape: 'bentConnector3', r: 0, c: 0, x: 0, y: 0, w: 0, h: 0, from: {id: 'a', site: 3}, to: {id: 'b', site: 2}, s: {tailEnd: 'triangle'}}]}}),
+    excel: x => { const k = x.sheets[0].shapes[2];
+      assert.deepEqual({kind: k.kind, start: k.start, end: k.end, prst: k.prst, off: k.xfrm.off, ext: k.xfrm.ext, adj: k.adj},
+        {kind: 'cxnSp', start: {id: '2', idx: '3'}, end: {id: '3', idx: '2'}, prst: 'bentConnector3', off: {x: String(192 * EMU), y: String(44 * EMU)},
+          ext: {cx: String(192 * EMU), cy: String(110 * EMU)}, adj: {adj1: 'val 50000'}}, 'A の右の接続点（3）から B（楕円）の左の接続点（2）へ、間で曲がる'); },
+    back: w => assert.deepEqual(w.sheets[0].shapes[2], {id: 'shape-3', shape: 'bentConnector3', r: 2, c: 2, x: 0, y: 0, w: 192, h: 110,
+      from: {id: 'shape-1', site: 3}, to: {id: 'shape-2', site: 2}, s: {tailEnd: 'triangle'}})},
+  // 図形の効果 as Excel's presets write them (desktop Excel 2021, measured). A shadow changed in 影のオプション keeps the
+  // name of its preset with what was changed; read back, a shadow is the nearest preset with what differs from it.
+  {name: '図形の効果（影・光彩・ぼかし・反射）', covers: ['shapeStyle.shadow', 'shapeStyle.glow', 'shapeStyle.softEdge', 'shapeStyle.reflection'],
+    book: () => bookOf({}, {sheet: {shapes: [{id: 'a', shape: 'rect', r: 1, c: 1, x: 0, y: 0, w: 96, h: 44, s: {shadow: 'outerBottomRight', glow: {color: '#ffc000', size: 8, transparency: 0.6}}},
+      {id: 'b', shape: 'rect', r: 1, c: 4, x: 0, y: 0, w: 96, h: 44, s: {shadow: {preset: 'innerTopLeft', distance: 6, color: '#c00000'}, softEdge: 2.5}},
+      {id: 'c', shape: 'rect', r: 5, c: 1, x: 0, y: 0, w: 96, h: 44, s: {shadow: 'perspectiveBelow', reflection: {transparency: 0.5, size: 55, distance: 4, blur: 0.5}}},
+      {id: 'd', shape: 'rect', r: 5, c: 4, x: 0, y: 0, w: 96, h: 44, s: {shadow: 'perspectiveLowerRight'}}]}}),
+    excel: x => assert.deepEqual(x.sheets[0].shapes.map(p => p.effects), [
+      [{name: 'glow', rad: '101600', color: 'FFC000', alpha: '40000'}, {name: 'outerShdw', blurRad: '50800', dist: '38100', dir: '2700000', algn: 'tl', rotWithShape: '0', color: '000000', alpha: '40000'}],
+      [{name: 'innerShdw', blurRad: '63500', dist: '76200', dir: '13500000', color: 'C00000', alpha: '50000'}, {name: 'softEdge', rad: '31750', color: undefined, alpha: undefined}],
+      [{name: 'outerShdw', blurRad: '152400', dist: '317500', dir: '5400000', sx: '90000', sy: '-19000', algn: 'b', rotWithShape: '0', color: '000000', alpha: '15000'},
+        {name: 'reflection', blurRad: '6350', stA: '50000', endA: '300', endPos: '55000', dist: '50800', dir: '5400000', sy: '-100000', algn: 'bl', rotWithShape: '0', color: undefined, alpha: undefined}],
+      [{name: 'outerShdw', blurRad: '76200', dist: '12700', dir: '2700000', sy: '-23000', kx: '-800400', algn: 'bl', rotWithShape: '0', color: '000000', alpha: '20000'}]], '傾き（kx）は符号つき（-90°〜90°）で書く'),
+    back: w => assert.deepEqual(w.sheets[0].shapes.map(p => p.s), [{shadow: 'outerBottomRight', glow: {color: '#ffc000', size: 8, transparency: 0.6}},
+      {shadow: {preset: 'innerTopLeft', color: '#c00000', distance: 6}, softEdge: 2.5}, {shadow: 'perspectiveBelow', reflection: {transparency: 0.5, size: 55, distance: 4, blur: 0.5}},
+      {shadow: 'perspectiveLowerRight'}])},
+  // A picture may be turned and flipped (Excel's 図の形式 → 回転), and lie between shapes: the drawing keeps the order.
+  {name: '画像の回転・反転と、図形との重なり順', covers: ['image.rot', 'image.flipH', 'image.flipV'],
+    book: () => bookOf({}, {assets: {logo: PNG}, sheet: {shapes: [{id: 's', shape: 'rect', r: 1, c: 1, x: 0, y: 0, w: 96, h: 44},
+      {id: 'p', asset: 'logo', r: 1, c: 1, x: 20, y: 10, w: 90, h: 40, rot: 30, flipH: true, flipV: true}, {id: 't', shape: 'ellipse', r: 1, c: 1, x: 40, y: 20, w: 60, h: 30}]}}),
+    excel: x => { const d = x.sheets[0].drawings;
+      assert.deepEqual(d.map(o => o.kind), ['sp', 'pic', 'sp'], '画像は2つの図形の間');
+      assert.deepEqual({rot: d[1].xfrm.rot, flipH: d[1].xfrm.flipH, flipV: d[1].xfrm.flipV}, {rot: String(30 * 60000), flipH: '1', flipV: '1'}); },
+    back: w => { const s = w.sheets[0]; assert.equal(s.images, undefined, '図形の前にある画像は shapes に入る');
+      assert.deepEqual(s.shapes.map(p => [p.id, p.rot, p.flipH, p.flipV]), [['shape-1', undefined, undefined, undefined], ['pic-1', 30, true, true], ['shape-2', undefined, undefined, undefined]]); }},
   {name: '倍率', covers: ['book.view', 'view.zoom'],
     book: () => bookOf({A1: {t: 's', v: 'x'}}, {view: {zoom: 120}}),
     excel: x => assert.equal(x.sheets[0].view.zoomScale, 120),

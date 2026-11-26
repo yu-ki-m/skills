@@ -30,9 +30,10 @@
   const FIELDS={book:['schema','id','revision','title','activeSheet','defaultStyle','view','assets','sheets'],
     sheet:['id','name','rows','cols','cells','merges','colWidths','rowHeights','freeze','gridlines','images','shapes','defaultStyle'],
     cell:['t','v','f','s','link'],view:['zoom','active','selection','scrollTop','scrollLeft'],freeze:['rows','cols'],
-    range:['r1','c1','r2','c2'],image:['id','asset','r','c','x','y','w','h','bind'],
-    shape:['id','shape','r','c','x','y','w','h','rot','flipH','flipV','adj','textbox','text','textLink','bind','s'],
-    shapeStyle:['fill','line','lineWidth','lineDash','headEnd','tailEnd','font','size','bold','italic','underline','strike','color','align','valign']};
+    range:['r1','c1','r2','c2'],image:['id','asset','r','c','x','y','w','h','rot','flipH','flipV','bind'],
+    shape:['id','shape','r','c','x','y','w','h','rot','flipH','flipV','adj','textbox','text','textLink','bind','from','to','s'],
+    group:['id','group','r','c','x','y','rot','flipH','flipV'],connection:['id','site'],
+    shapeStyle:['fill','line','lineWidth','lineDash','headEnd','tailEnd','font','size','bold','italic','underline','strike','color','align','valign','shadow','glow','softEdge','reflection']};
   const clone = value => JSON.parse(JSON.stringify(value));
   // A key of the object itself: toString or constructor, which every object has, are not style keys.
   const own = (o,k) => Object.prototype.hasOwnProperty.call(o,k);
@@ -248,12 +249,179 @@
     if(k==='size') return Number.isFinite(v)&&v>=1&&v<=400?'':'1〜400 の数（pt）';
     if(k==='font') return styleProblem('font',v);
     if(own(SHAPE_CHOICES,k)) return SHAPE_CHOICES[k].includes(v)?'':SHAPE_CHOICES[k].join(' / ');
+    // 図形の効果: a shadow preset (or one with its values changed), a glow, soft edges, a reflection.
+    const object=x=>x&&typeof x==='object'&&!Array.isArray(x),range=(x,lo,hi)=>Number.isFinite(x)&&x>=lo&&x<=hi;
+    if(k==='shadow'){const o=typeof v==='string'?{preset:v}:v;
+      if(!object(o)||!own(S.SHADOWS,o.preset)) return '影のプリセットの名前（'+Object.keys(S.SHADOWS).join(' / ')+'）か、{"preset": 名前, "color", "transparency", "size", "blur", "angle", "distance"}';
+      for(const f of Object.keys(o))if(!S.SHADOW_FIELDS.includes(f)) return '影の項目は '+S.SHADOW_FIELDS.join(' / ');
+      if(o.color!==undefined&&!hex(o.color)) return '影の color は #rrggbb';
+      if(o.transparency!==undefined&&!range(o.transparency,0,1)) return '影の transparency は 0〜1';
+      if(o.size!==undefined&&!range(o.size,1,200)) return '影の size は 1〜200（%）';
+      if(o.blur!==undefined&&!range(o.blur,0,100)) return '影の blur は 0〜100（pt）';
+      if(o.angle!==undefined&&!range(o.angle,0,359.9)) return '影の angle は 0〜359.9（度。0 が右、90 が下）';
+      if(o.distance!==undefined&&!range(o.distance,0,200)) return '影の distance は 0〜200（pt）';
+      return '';}
+    if(k==='glow') return object(v)&&Object.keys(v).every(f=>['color','size','transparency'].includes(f))&&hex(v.color)&&range(v.size,0.5,150)&&(v.transparency===undefined||range(v.transparency,0,1))?'':
+      '{"color": "#rrggbb", "size": 0.5〜150（pt）, "transparency": 0〜1}';
+    if(k==='softEdge') return range(v,0.5,100)?'':'0.5〜100 の数（pt）';
+    if(k==='reflection') return object(v)&&Object.keys(v).every(f=>['transparency','size','distance','blur'].includes(f))&&range(v.size,1,100)&&
+      (v.transparency===undefined||range(v.transparency,0,1))&&(v.distance===undefined||range(v.distance,0,100))&&(v.blur===undefined||range(v.blur,0,100))?'':
+      '{"transparency": 0〜1, "size": 1〜100（%）, "distance": 0〜100（pt）, "blur": 0〜100（pt）}';
     return typeof v==='boolean'?'':'true / false';
   }
   // A reference to a cell of sheet s, as a bind or a text link holds one: an address ("E10", without $) inside the
   // sheet, or #REF! once the cell has been deleted. Returns what is wrong, or ''.
   function cellRefProblem(s,ref){if(ref==='#REF!')return '';let rc=null;try{rc=coord(ref);}catch(e){}
     return typeof ref==='string'&&rc&&ref===addr(...rc)&&rc[0]<s.rows&&rc[1]<s.cols?'':'同じシートのセルの番地。例 "E10"。シートは'+s.rows+'行・'+s.cols+'列';}
+
+  // ---- Drawing objects: pictures, shapes and groups (図・図形・グループ) ----
+  // A sheet's drawing objects lie over its cells from the back to the front: its images (pictures, as books written
+  // before shapes kept them), then its shapes, which hold shapes, pictures (an asset) and groups (group: the objects in
+  // it, from the back). An object at the top is anchored to a cell (r, c) with an offset (x, y) in px; one in a group
+  // has x, y from the group's top left. A group's box is the union of its objects' boxes, as Excel's, and it may be
+  // turned and flipped as a whole (rot, flipH, flipV); its size comes from its objects. Coordinates of the sheet here
+  // are px from the top left of A1.
+  const drawingKind=p=>Array.isArray(p&&p.group)?'group':p&&typeof p.asset==='string'?'picture':'shape';
+  const drawings=s=>[...(s.images||[]),...(s.shapes||[])];
+  /** Puts list (the objects at the top, from the back) back into s: the pictures at the back stay in images. */
+  function setDrawings(s,list){let i=0;while(i<list.length&&drawingKind(list[i])==='picture')i++;
+    const images=list.slice(0,i),shapes=list.slice(i);if(images.length)s.images=images;else delete s.images;if(shapes.length)s.shapes=shapes;else delete s.shapes;}
+  /** fn(item, group or null, depth) for every drawing object of s, those in groups too, from the back to the front. */
+  function eachDrawing(s,fn){const walk=(list,parent,depth)=>{for(const p of list){fn(p,parent,depth);if(drawingKind(p)==='group')walk(p.group,p,depth+1);}};walk(drawings(s),null,0);}
+  const isQuarter=rot=>{const r=((rot||0)%360+360)%360;return r>=45&&r<135||r>=225&&r<315;};
+  // The box an object takes in its group: its own box, or for one turned by about a quarter (45°–135°, 225°–315°) that
+  // box turned by 90° about its centre (desktop Excel: a group's box, as a shape's anchor, measured).
+  function boundBox(p,left,top,w,h){if(!isQuarter(p.rot))return {l:left,t:top,r:left+w,b:top+h};const cx=left+w/2,cy=top+h/2;return {l:cx-h/2,t:cy-w/2,r:cx+h/2,b:cy+w/2};}
+  /** The box of a group's objects in its own coordinates {l, t, w, h}; for another object, {l: 0, t: 0, w, h}. */
+  function drawingSize(p){if(drawingKind(p)!=='group')return {l:0,t:0,w:p.w,h:p.h};let l=Infinity,t=Infinity,r=-Infinity,b=-Infinity;
+    for(const c of p.group){const z=drawingSize(c),q=boundBox(c,c.x,c.y,z.w,z.h);l=Math.min(l,q.l);t=Math.min(t,q.t);r=Math.max(r,q.r);b=Math.max(b,q.b);}
+    return l===Infinity?{l:0,t:0,w:0,h:0}:{l,t,w:r-l,h:b-t};}
+  const round2=v=>Math.round(v*100)/100;
+  /**
+   * Where every drawing object of s is: a Map from id to {item, parent (its group or null), root (the object at the
+   * top it is in), depth, left, top, w, h (its box in its group's box, or on the sheet), origin (the corner of a group's
+   * own coordinates), m (the matrix from its box to the sheet), rot, flipH, flipV (as seen on the sheet), cx, cy}.
+   */
+  function drawingLayout(s){
+    const xs=[0],ys=[0];for(let c=0;c<s.cols;c++)xs.push(xs[c]+width(s,c));for(let r=0;r<s.rows;r++)ys.push(ys[r]+height(s,r));
+    const L=new Map(),plain={rot:0,flipH:false,flipV:false};
+    const visit=(p,parent,root,depth,left,top,pm,pv)=>{const z=drawingSize(p),m=S.mat.mul(pm,S.mat.box(left,top,z.w,z.h,p.rot||0,!!p.flipH,!!p.flipV)),v=S.compose(pv,p),[cx,cy]=S.mat.apply(m,z.w/2,z.h/2);
+      L.set(p.id,{item:p,parent,root,depth,left,top,w:z.w,h:z.h,origin:[z.l,z.t],m,rot:v.rot,flipH:v.flipH,flipV:v.flipV,cx,cy});
+      if(drawingKind(p)==='group')for(const c of p.group)visit(c,p,root,depth+1,c.x-z.l,c.y-z.t,m,v);};
+    for(const p of drawings(s))visit(p,null,p,0,(xs[p.c]??0)+p.x,(ys[p.r]??0)+p.y,S.mat.id,plain);
+    L.colX=c=>xs[Math.max(0,Math.min(s.cols,c))];L.rowY=r=>ys[Math.max(0,Math.min(s.rows,r))];
+    return L;
+  }
+  /** Anchors p (an object at the top of s) with its box's top left at (left, top) of the sheet. */
+  function anchorAt(s,p,left,top){let c=0,x=Math.max(0,left),r=0,y=Math.max(0,top);
+    while(c<s.cols-1&&x>=width(s,c)){x-=width(s,c);c++;}while(r<s.rows-1&&y>=height(s,r)){y-=height(s,r);r++;}
+    p.c=c;p.r=r;p.x=round2(Math.min(20000,x));p.y=round2(Math.min(20000,y));}
+  /** The box of f's object as seen on the sheet, {l, t, r, b} (or in the coordinates of matrix m given). */
+  function seenBox(f,m=f.m){const c=[[0,0],[f.w,0],[0,f.h],[f.w,f.h]].map(([x,y])=>S.mat.apply(m,x,y));
+    return {l:Math.min(...c.map(q=>q[0])),t:Math.min(...c.map(q=>q[1])),r:Math.max(...c.map(q=>q[0])),b:Math.max(...c.map(q=>q[1]))};}
+  /** The matrix from the box of f's group (the sheet for an object at the top) to the sheet. */
+  const parentMatrix=(L,f)=>f.parent?L.get(f.parent.id).m:S.mat.id;
+  /** The box of f's object in its group's box, as {l, t, r, b}: what it covers there, turned. */
+  const boxInParent=(L,f)=>seenBox(f,S.mat.box(f.left,f.top,f.w,f.h,f.item.rot||0,!!f.item.flipH,!!f.item.flipV));
+  /** The object with id: {item, parent, list (the array it is in)}, or null. */
+  function findDrawing(s,id){let out=null;eachDrawing(s,(p,parent)=>{if(!out&&p.id===id)out={item:p,parent,list:parent?parent.group:(s.images||[]).includes(p)?s.images:s.shapes};});return out;}
+  function setOwn(p,k,v){if(v)p[k]=v;else delete p[k];}
+  // A group's objects scaled by sx, sy about (ox, oy) of its coordinates; an object turned by a quarter takes them
+  // the other way round (desktop Excel: a group widened 1.5 times makes a child turned 90° 1.5 times as tall).
+  function scaleDrawing(c,sx,sy,ox,oy){const z=drawingSize(c),[ax,ay]=isQuarter(c.rot)?[sy,sx]:[sx,sy],cx=c.x+z.w/2,cy=c.y+z.h/2;
+    if(drawingKind(c)==='group')for(const k of c.group)scaleDrawing(k,ax,ay,z.l,z.t);else{c.w=round2(c.w*ax);c.h=round2(c.h*ay);}
+    const n=drawingSize(c);c.x=round2(ox+(cx-ox)*sx-n.w/2);c.y=round2(oy+(cy-oy)*sy-n.h/2);}
+  /**
+   * Puts objects of s where entries say, each {id, left, top} in its group's box (the sheet for one at the top), with
+   * w, h (a group's objects are scaled), rot, flipH, flipV when they change. L is where everything was before. A group
+   * whose objects moved takes their box again without moving what did not move, as Excel's.
+   */
+  function placeDrawings(s,L,entries){const touched=new Map();
+    for(const e of entries){const f=L.get(e.id);if(!f)continue;const p=f.item;
+      if(e.w!==undefined&&e.h!==undefined){if(drawingKind(p)==='group'){if(f.w&&f.h)for(const c of p.group)scaleDrawing(c,e.w/f.w,e.h/f.h,f.origin[0],f.origin[1]);}else{p.w=round2(e.w);p.h=round2(e.h);}}
+      if(e.rot!==undefined)setOwn(p,'rot',((Math.round(e.rot*100)/100)%360+360)%360);if(e.flipH!==undefined)setOwn(p,'flipH',!!e.flipH);if(e.flipV!==undefined)setOwn(p,'flipV',!!e.flipV);
+      if(!f.parent)anchorAt(s,p,e.left,e.top);else{const o=L.get(f.parent.id).origin;p.x=round2(e.left+o[0]);p.y=round2(e.top+o[1]);touched.set(f.parent.id,L.get(f.parent.id));}}
+    refitGroups(s,L,touched);}
+  /** The groups (a Map of their frames in L, where everything was before) take the box of their objects again, the
+   * deepest first, without moving what did not move. */
+  function refitGroups(s,L,touched){
+    while(touched.size){const gf=[...touched.values()].sort((a,b)=>b.depth-a.depth)[0];touched.delete(gf.item.id);const g=gf.item,n=drawingSize(g);
+      const lin=S.mat.box(0,0,0,0,g.rot||0,!!g.flipH,!!g.flipV),[dx,dy]=S.mat.vector(lin,n.l+n.w/2-(gf.origin[0]+gf.w/2),n.t+n.h/2-(gf.origin[1]+gf.h/2));
+      const left=gf.left+gf.w/2+dx-n.w/2,top=gf.top+gf.h/2+dy-n.h/2;
+      for(const c of g.group){c.x=round2(c.x-n.l);c.y=round2(c.y-n.t);}
+      if(!gf.parent)anchorAt(s,g,left,top);else{const o=L.get(gf.parent.id).origin;g.x=round2(left+o[0]);g.y=round2(top+o[1]);touched.set(gf.parent.id,L.get(gf.parent.id));}}
+  }
+  /** Groups the objects ids (in one group, or all at the top) into a new group gid, at the place of the frontmost. */
+  function groupDrawings(s,ids,gid){const L=drawingLayout(s),fs=ids.map(id=>L.get(id));
+    if(fs.length<2||fs.some(f=>!f)||fs.some(f=>f.parent!==fs[0].parent))throw Error('グループ化する図形は、同じグループの中か、すべてグループの外から2つ以上選ぶ');
+    const parent=fs[0].parent,list=parent?parent.group:drawings(s),chosen=new Set(fs.map(f=>f.item)),front=list.filter(p=>chosen.has(p)).pop();
+    let l=Infinity,t=Infinity;for(const f of fs){const q=boundBox(f.item,f.left,f.top,f.w,f.h);l=Math.min(l,q.l);t=Math.min(t,q.t);}
+    const kids=list.filter(p=>chosen.has(p)).map(p=>{const f=L.get(p.id);delete p.r;delete p.c;p.x=round2(f.left-l);p.y=round2(f.top-t);return p;}),g={id:gid,group:kids};
+    if(parent){const o=L.get(parent.id).origin;g.x=round2(l+o[0]);g.y=round2(t+o[1]);}else anchorAt(s,g,l,t);
+    const next=list.flatMap(p=>p===front?[g]:chosen.has(p)?[]:[p]);if(parent)parent.group=next;else setDrawings(s,next);return g;}
+  /** Takes group gid apart: its objects go where it was, turned and flipped as they were seen. Returns their ids. */
+  function ungroupDrawing(s,gid){const L=drawingLayout(s),f=L.get(gid);if(!f||drawingKind(f.item)!=='group')return [];
+    const g=f.item,parent=f.parent,list=parent?parent.group:drawings(s),inv=S.mat.inv(parentMatrix(L,f)),o=parent?L.get(parent.id).origin:[0,0];
+    for(const c of g.group){const cf=L.get(c.id),[cx,cy]=S.mat.apply(S.mat.mul(inv,cf.m),cf.w/2,cf.h/2),v=S.compose(g,c);
+      setOwn(c,'rot',v.rot?round2(v.rot)%360:0);setOwn(c,'flipH',v.flipH);setOwn(c,'flipV',v.flipV);
+      if(parent){c.x=round2(cx-cf.w/2+o[0]);c.y=round2(cy-cf.h/2+o[1]);}else anchorAt(s,c,cx-cf.w/2,cy-cf.h/2);}
+    const next=list.flatMap(p=>p===g?g.group:[p]);if(parent)parent.group=next;else setDrawings(s,next);return g.group.map(c=>c.id);}
+  /** Removes the objects ids from s, and their connections; a group left with one object is taken apart, as in Excel. */
+  function removeDrawings(s,ids){const gone=new Set(ids),L=drawingLayout(s),touched=new Map();
+    const strip=list=>list.filter(p=>{if(gone.has(p.id))return false;if(drawingKind(p)==='group'){const n=p.group.length;p.group=strip(p.group);if(p.group.length!==n&&p.group.length)touched.set(p.id,L.get(p.id));}return true;});
+    setDrawings(s,strip(drawings(s)));refitGroups(s,L,touched);
+    for(;;){const lone=[];eachDrawing(s,p=>{if(drawingKind(p)==='group'&&p.group.length<2)lone.push(p.id);});if(!lone.length)break;for(const id of lone){const f=findDrawing(s,id);if(!f)continue;
+      if(f.item.group.length)ungroupDrawing(s,id);else{const list=f.parent?f.parent.group:drawings(s);const next=list.filter(p=>p!==f.item);if(f.parent)f.parent.group=next;else setDrawings(s,next);}}}
+    unlinkMissing(s);}
+  /** Drops the connections of connectors to objects that are gone or have no such site. */
+  function unlinkMissing(s){const L=drawingLayout(s);eachDrawing(s,p=>{for(const k of ['from','to'])if(p[k]&&!siteOf(L,p[k]))delete p[k];});}
+  /**
+   * Moves the objects ids (siblings) forward or back among their siblings: 'front', 'back', 'forward' (past the next
+   * object), 'backward'. Returns whether anything moved.
+   */
+  function reorderDrawings(s,ids,kind){const f=findDrawing(s,ids[0]);if(!f)return false;const list=[...(f.parent?f.parent.group:drawings(s))],chosen=new Set(ids);let next;
+    if(kind==='front')next=[...list.filter(p=>!chosen.has(p.id)),...list.filter(p=>chosen.has(p.id))];
+    else if(kind==='back')next=[...list.filter(p=>chosen.has(p.id)),...list.filter(p=>!chosen.has(p.id))];
+    else{next=[...list];const step=kind==='forward'?1:-1;for(let i=step>0?list.length-2:1;step>0?i>=0:i<list.length;i-=step)if(chosen.has(next[i].id)&&!chosen.has(next[i+step].id))[next[i],next[i+step]]=[next[i+step],next[i]];}
+    if(next.every((p,i)=>p===list[i]))return false;if(f.parent)f.parent.group=next;else setDrawings(s,next);return true;}
+  /**
+   * Aligns the objects ids (siblings) by the boxes they are seen in (desktop Excel: a shape turned 45° is aligned by the
+   * box it covers): 'left', 'center', 'right', 'top', 'middle', 'bottom'; or spaces three or more evenly, 'horizontal' or
+   * 'vertical', with the outermost staying where they are.
+   */
+  function alignDrawings(s,ids,kind){const L=drawingLayout(s),fs=ids.map(id=>L.get(id)).filter(Boolean),boxes=fs.map(f=>boxInParent(L,f));if(fs.length<2)return false;
+    const l=Math.min(...boxes.map(q=>q.l)),t=Math.min(...boxes.map(q=>q.t)),r=Math.max(...boxes.map(q=>q.r)),b=Math.max(...boxes.map(q=>q.b)),move=[];
+    if(kind==='horizontal'||kind==='vertical'){if(fs.length<3)return false;const x=kind==='horizontal',lo=x?'l':'t',hi=x?'r':'b',order=fs.map((f,i)=>({f,q:boxes[i]})).sort((a,c)=>(a.q[lo]+a.q[hi])-(c.q[lo]+c.q[hi]));
+      const gap=((x?r-l:b-t)-order.reduce((n,o)=>n+o.q[hi]-o.q[lo],0))/(order.length-1);let at=x?l:t;
+      for(const o of order){const d=at-o.q[lo];move.push({id:o.f.item.id,left:o.f.left+(x?d:0),top:o.f.top+(x?0:d)});at+=o.q[hi]-o.q[lo]+gap;}}
+    else fs.forEach((f,i)=>{const q=boxes[i],dx=kind==='left'?l-q.l:kind==='right'?r-q.r:kind==='center'?(l+r)/2-(q.l+q.r)/2:0,dy=kind==='top'?t-q.t:kind==='bottom'?b-q.b:kind==='middle'?(t+b)/2-(q.t+q.b)/2:0;move.push({id:f.item.id,left:f.left+dx,top:f.top+dy});});
+    placeDrawings(s,L,move);return true;}
+  // Connection sites: a picture has those of a rectangle. A connector connects at its ends (from: its start, to: its
+  // end) to {id, site} of a shape or picture: site is the index in the shape's list of sites.
+  const sitesOf=f=>f&&drawingKind(f.item)!=='group'?S.sites(drawingKind(f.item)==='picture'?'rect':f.item.shape,f.w,f.h,f.item.adj||{}):[];
+  /** Site link.site of the object link.id on the sheet: {x, y, ang, box ({l, t, r, b} of the object)}, or null. */
+  function siteOf(L,link,m=S.mat.id){const f=L.get(link.id),q=sitesOf(f)[link.site];if(!q)return null;const t=S.mat.mul(m,f.m),[x,y]=S.mat.apply(t,q.x,q.y),a=q.ang*Math.PI/180,[vx,vy]=S.mat.vector(t,Math.cos(a),Math.sin(a));
+    return {x,y,ang:Math.atan2(vy,vx)*180/Math.PI,box:seenBox(f,t)};}
+  const isConnected=p=>drawingKind(p)==='shape'&&(p.from||p.to);
+  /** Connector p routed again between what it connects to, as an entry for placeDrawings (in its group's box). */
+  function routeEntry(L,p){const f=L.get(p.id),inv=S.mat.inv(parentMatrix(L,f)),own=S.mat.mul(inv,f.m);
+    const end=(link,u,v)=>{const at=link&&siteOf(L,link,inv);if(at)return at;const [x,y]=S.mat.apply(own,u,v);return {x,y,ang:null,box:null};};
+    const r=S.route(p.shape,end(p.from,0,0),end(p.to,f.w,f.h));return {id:p.id,left:r.left,top:r.top,w:r.w,h:r.h,rot:r.rot,flipH:r.flipH,flipV:r.flipV,shape:r.shape,adj:r.adj};}
+  function applyRoutes(s,L,entries){for(const e of entries){const p=L.get(e.id).item;p.shape=e.shape;if(e.adj)p.adj=e.adj;else delete p.adj;}placeDrawings(s,L,entries);}
+  const signature=f=>f?[Math.round(f.cx*100),Math.round(f.cy*100),round2(f.w),round2(f.h),f.rot,f.flipH,f.flipV,f.item.shape,JSON.stringify(f.item.adj||{})].join('|'):'';
+  /**
+   * Routes again the connectors of s whose connections changed since before (the sheet as it was), or whose connected
+   * objects moved, turned or changed form: as Excel does, which also drops the adjust values set by hand.
+   */
+  function rerouteConnectors(s,before){unlinkMissing(s);const La=drawingLayout(s),Lb=before?drawingLayout(before):new Map(),todo=[];
+    eachDrawing(s,p=>{if(!isConnected(p))return;const old=Lb.get(p.id)?.item,links=['from','to'].map(k=>p[k]).filter(Boolean);
+      if(!old||JSON.stringify([old.from,old.to])!==JSON.stringify([p.from,p.to])||links.some(k=>signature(La.get(k.id))!==signature(Lb.get(k.id))))todo.push(routeEntry(La,p));});
+    if(todo.length)applyRoutes(s,La,todo);return todo.length>0;}
+  /** Routes the connectors of book w whose ends are not at the sites they connect to (as a book written by hand has them). */
+  function fitConnectors(w){for(const s of w.sheets){const L=drawingLayout(s),todo=[];
+    eachDrawing(s,p=>{if(!isConnected(p))return;const f=L.get(p.id),ends=[[p.from,0,0],[p.to,f.w,f.h]];
+      if(ends.some(([link,u,v])=>{if(!link)return false;const at=siteOf(L,link);if(!at)return false;const [x,y]=S.mat.apply(f.m,u,v);return Math.hypot(x-at.x,y-at.y)>0.5;}))todo.push(routeEntry(L,p));});
+    if(todo.length)applyRoutes(s,L,todo);}return w;}
   // assetsDetached: the editor keeps picture bytes outside the book while editing, so references are not checked then.
   function validate(w,{assetsDetached=false}={}) {
     const fail=m=>{throw Error('ブック形式エラー: '+m);};
@@ -314,54 +482,72 @@
         (crossRows(crossing)?'行（'+s.freeze.rows+'行）':'列（'+s.freeze.cols+'列）')+'の境目をまたぐ）');
       if(s.freeze) fields('freeze',s.freeze,at+'freeze.');
       if(s.gridlines!==undefined&&typeof s.gridlines!=='boolean') fail('gridlines（true / false）');
-      // A picture and a shape are chosen by their ids, so no two of a sheet have the same.
-      const seen=new Set();
-      if(s.images!==undefined){
-        if(!Array.isArray(s.images)||s.images.length>100) fail('images（1シート100枚まで）');
-        for(const [pi,p] of s.images.entries()){
-          if(!p||typeof p.id!=='string'||!p.id||seen.has(p.id)||typeof p.asset!=='string'||!p.asset||!integer(p.r,0,s.rows-1)||!integer(p.c,0,s.cols-1)||![p.x,p.y].every(v=>Number.isFinite(v)&&v>=0&&v<=20000)||![p.w,p.h].every(v=>Number.isFinite(v)&&v>=4&&v<=10000)) fail('画像 '+(p&&p.id||''));
-          seen.add(p.id);
-          fields('image',p,at+'images['+pi+'].');
+      // Pictures, shapes and groups are chosen by their ids, so no two of a sheet have the same, also in groups.
+      const seen=new Set(),count={pictures:0,all:0},links=[];
+      const bindCheck=(p,where,inText)=>{if(p.bind===undefined)return;const bw=where+'.bind';
+        if(!p.bind||typeof p.bind!=='object'||Array.isArray(p.bind))fail(bw+'（{"名前": "番地"} のオブジェクト）');
+        for(const [name,ref] of Object.entries(p.bind)){
+          if(!BIND_NAME.test(name))fail(bw+' の名前 '+JSON.stringify(name)+'（英字か _ で始まる英数字と _。'+inText+'の中では {{'+'名前}} と書く）');
+          const problem=cellRefProblem(s,ref);if(problem)fail(bw+'.'+name+' '+JSON.stringify(ref)+'（'+problem+'）');}};
+      // An object at the top is anchored to a cell (r, c, and x, y from its top left); one in a group has only x, y,
+      // from the group's top left.
+      const placeCheck=(p,where,top)=>{
+        if(top){if(!integer(p.r,0,s.rows-1)||!integer(p.c,0,s.cols-1)) fail(where+' の r・c（左上を置くセルの行と列。0 から数える）');
+          if(![p.x,p.y].every(v=>Number.isFinite(v)&&v>=0&&v<=20000)) fail(where+' の x・y（そのセルの左上からの位置。0〜20000 px）');}
+        else{if(p.r!==undefined||p.c!==undefined) fail(where+' の r・c（グループの中の図形には書かない。x・y がグループの左上からの位置）');
+          if(![p.x,p.y].every(v=>Number.isFinite(v)&&v>=-20000&&v<=20000)) fail(where+' の x・y（グループの左上からの位置。px）');}
+        if(p.rot!==undefined&&!(Number.isFinite(p.rot)&&p.rot>=0&&p.rot<360)) fail(where+'.rot（右回りの角度。0 以上 360 未満）');
+        for(const k of ['flipH','flipV'])if(p[k]!==undefined&&typeof p[k]!=='boolean') fail(where+'.'+k+'（true / false）');};
+      const drawingCheck=(p,where,top,depth)=>{
+        if(!p||typeof p!=='object'||Array.isArray(p)) fail(where+'（図形・画像・グループのオブジェクト）');
+        const kind=drawingKind(p);count.all++;
+        if(typeof p.id!=='string'||!p.id||seen.has(p.id)) fail(where+'.id（空でない文字。同じシートの画像・図形・グループと重ならない）');
+        seen.add(p.id);
+        if(kind==='group'){
+          fields('group',p,where+'.');placeCheck(p,where,top);
+          if(p.group.length<2) fail(where+'.group（グループには図形や画像を2つ以上入れる）');
+          if(depth>=16) fail(where+'（グループの入れ子は16段まで）');
+          p.group.forEach((c,i)=>drawingCheck(c,where+'.group['+i+']',false,depth+1));return;}
+        if(kind==='picture'){count.pictures++;
+          fields('image',p,where+'.');placeCheck(p,'画像 '+where,top);
+          if(!p.asset||![p.w,p.h].every(v=>Number.isFinite(v)&&v>=4&&v<=10000)) fail('画像 '+p.id+'（asset と、4〜10000 px の w・h）');
           if(!assetsDetached&&!(w.assets&&Object.prototype.hasOwnProperty.call(w.assets,p.asset))) fail('画像の中身がありません '+p.id);
-          if(p.bind!==undefined){const where=at+'images['+pi+'].bind';
-            if(!p.bind||typeof p.bind!=='object'||Array.isArray(p.bind))fail(where+'（{"名前": "番地"} のオブジェクト）');
-            for(const [name,ref] of Object.entries(p.bind)){
-              if(!BIND_NAME.test(name))fail(where+' の名前 '+JSON.stringify(name)+'（英字か _ で始まる英数字と _。SVG の中では {{'+'名前}} と書く）');
-              const problem=cellRefProblem(s,ref);if(problem)fail(where+'.'+name+' '+JSON.stringify(ref)+'（'+problem+'）');}
-            if(!assetsDetached&&!isSvg(w.assets[p.asset]))fail(where+'（bind は SVG の画像にだけ書ける）');}
-        }
-      }
+          bindCheck(p,where,'SVG ');
+          if(p.bind!==undefined&&!assetsDetached&&!isSvg(w.assets[p.asset]))fail(where+'.bind（bind は SVG の画像にだけ書ける）');
+          return;}
+        fields('shape',p,where+'.');
+        if(!S.has(p.shape)) fail(where+'.shape '+JSON.stringify(p.shape)+'（Excel の図形の名前。例 "rect" "roundRect" "ellipse" "rightArrow" "wedgeRectCallout"）');
+        placeCheck(p,where,top);
+        if(![p.w,p.h].every(v=>Number.isFinite(v)&&v>=0&&v<=10000)) fail(where+' の w・h（幅と高さ。0〜10000 px）');
+        if(p.textbox!==undefined&&typeof p.textbox!=='boolean') fail(where+'.textbox（true / false）');
+        if(p.adj!==undefined){const names=S.adjustNames(p.shape);
+          if(!p.adj||typeof p.adj!=='object'||Array.isArray(p.adj)) fail(where+'.adj（{"adj": 25000} のような、調整の名前と値のオブジェクト）');
+          for(const [n,v] of Object.entries(p.adj))if(!names.includes(n)||!Number.isFinite(v)||Math.abs(v)>2147483647)
+            fail(where+'.adj.'+n+'（'+(names.length?'この図形の調整は '+names.join(' / ')+'。値は数':'この図形には調整がない')+'）');}
+        if(p.text!==undefined&&(typeof p.text!=='string'||p.text.length>32767)) fail(where+'.text（図形の文字。32,767文字まで）');
+        if(p.textLink!==undefined){const problem=cellRefProblem(s,p.textLink);if(problem)fail(where+'.textLink '+JSON.stringify(p.textLink)+'（'+problem+'）');}
+        if((p.text!==undefined||p.textLink!==undefined)&&S.isLine(p.shape)) fail(where+'（線 "'+p.shape+'" には文字を書けない）');
+        bindCheck(p,where,'text ');
+        for(const k of ['from','to'])if(p[k]!==undefined){
+          if(!S.isLine(p.shape)) fail(where+'.'+k+'（つなぐのはコネクタ（線）だけ）');
+          if(!p[k]||typeof p[k]!=='object'||Array.isArray(p[k])) fail(where+'.'+k+'（{"id": "つなぐ図形の id", "site": 接続点の番号}）');
+          fields('connection',p[k],where+'.'+k+'.');links.push([where+'.'+k,p[k],p.id]);}
+        if(p.s!==undefined){
+          if(!p.s||typeof p.s!=='object'||Array.isArray(p.s)) fail(where+'.s（図形の見た目のオブジェクト）');
+          fields('shapeStyle',p.s,where+'.s.');
+          for(const [k,v] of Object.entries(p.s)){const problem=shapeStyleProblem(k,v);if(problem)fail(where+'.s.'+k+' '+JSON.stringify(v)+'（'+problem+'）');}}};
+      if(s.images!==undefined){
+        if(!Array.isArray(s.images)) fail(at+'images（画像の配列）');
+        s.images.forEach((p,i)=>{if(drawingKind(p)!=='picture')fail(at+'images['+i+']（images には画像だけを書く。図形とグループは shapes に書く）');drawingCheck(p,at+'images['+i+']',true,0);});}
       if(s.shapes!==undefined){
-        if(!Array.isArray(s.shapes)||s.shapes.length>1000) fail(at+'shapes（図形の配列。1シート1000個まで）');
-        for(const [i,p] of s.shapes.entries()){const where=at+'shapes['+i+']';
-          if(!p||typeof p!=='object'||Array.isArray(p)) fail(where+'（図形のオブジェクト）');
-          fields('shape',p,where+'.');
-          if(typeof p.id!=='string'||!p.id||seen.has(p.id)) fail(where+'.id（空でない文字。同じシートの画像・図形と重ならない）');
-          seen.add(p.id);
-          if(!S.has(p.shape)) fail(where+'.shape '+JSON.stringify(p.shape)+'（Excel の図形の名前。例 "rect" "roundRect" "ellipse" "rightArrow" "wedgeRectCallout"）');
-          if(!integer(p.r,0,s.rows-1)||!integer(p.c,0,s.cols-1)) fail(where+' の r・c（左上を置くセルの行と列。0 から数える）');
-          if(![p.x,p.y].every(v=>Number.isFinite(v)&&v>=0&&v<=20000)) fail(where+' の x・y（そのセルの左上からの位置。0〜20000 px）');
-          if(![p.w,p.h].every(v=>Number.isFinite(v)&&v>=0&&v<=10000)) fail(where+' の w・h（幅と高さ。0〜10000 px）');
-          if(p.rot!==undefined&&!(Number.isFinite(p.rot)&&p.rot>=0&&p.rot<360)) fail(where+'.rot（右回りの角度。0 以上 360 未満）');
-          for(const k of ['flipH','flipV','textbox'])if(p[k]!==undefined&&typeof p[k]!=='boolean') fail(where+'.'+k+'（true / false）');
-          if(p.adj!==undefined){const names=S.adjustNames(p.shape);
-            if(!p.adj||typeof p.adj!=='object'||Array.isArray(p.adj)) fail(where+'.adj（{"adj": 25000} のような、調整の名前と値のオブジェクト）');
-            for(const [n,v] of Object.entries(p.adj))if(!names.includes(n)||!Number.isFinite(v)||Math.abs(v)>1e7)
-              fail(where+'.adj.'+n+'（'+(names.length?'この図形の調整は '+names.join(' / ')+'。値は数':'この図形には調整がない')+'）');}
-          if(p.text!==undefined&&(typeof p.text!=='string'||p.text.length>32767)) fail(where+'.text（図形の文字。32,767文字まで）');
-          if(p.textLink!==undefined){const problem=cellRefProblem(s,p.textLink);if(problem)fail(where+'.textLink '+JSON.stringify(p.textLink)+'（'+problem+'）');}
-          if((p.text!==undefined||p.textLink!==undefined)&&S.isLine(p.shape)) fail(where+'（線 "'+p.shape+'" には文字を書けない）');
-          if(p.bind!==undefined){const bw=where+'.bind';
-            if(!p.bind||typeof p.bind!=='object'||Array.isArray(p.bind))fail(bw+'（{"名前": "番地"} のオブジェクト）');
-            for(const [name,ref] of Object.entries(p.bind)){
-              if(!BIND_NAME.test(name))fail(bw+' の名前 '+JSON.stringify(name)+'（英字か _ で始まる英数字と _。text の中では {{'+'名前}} と書く）');
-              const problem=cellRefProblem(s,ref);if(problem)fail(bw+'.'+name+' '+JSON.stringify(ref)+'（'+problem+'）');}}
-          if(p.s!==undefined){
-            if(!p.s||typeof p.s!=='object'||Array.isArray(p.s)) fail(where+'.s（図形の見た目のオブジェクト）');
-            fields('shapeStyle',p.s,where+'.s.');
-            for(const [k,v] of Object.entries(p.s)){const problem=shapeStyleProblem(k,v);if(problem)fail(where+'.s.'+k+' '+JSON.stringify(v)+'（'+problem+'）');}}
-        }
-      }
+        if(!Array.isArray(s.shapes)) fail(at+'shapes（図形・画像・グループの配列）');
+        s.shapes.forEach((p,i)=>drawingCheck(p,at+'shapes['+i+']',true,0));}
+      if(count.pictures>100) fail(at+'の画像（1シート100枚まで）');
+      if(count.all>1000) fail(at+'の図形（1シート1000個まで。グループとその中の図形・画像も数える）');
+      // A connection names a shape or picture of the sheet and one of its connection sites.
+      if(links.length){const L=drawingLayout(s);for(const [where,link,own] of links){const f=L.get(link.id),kind=f&&drawingKind(f.item),n=f?sitesOf(f).length:0;
+        if(typeof link.id!=='string'||!f||kind==='group'||link.id===own) fail(where+'.id '+JSON.stringify(link.id)+'（つなぐ図形か画像の id。同じシートにあり、グループとコネクタ自身は除く）');
+        if(!n||!integer(link.site,0,n-1)) fail(where+'.site '+JSON.stringify(link.site)+'（'+(n?'0〜'+(n-1)+' の接続点の番号':'この図形には接続点がない')+'）');}}
     }
     if(!ids.has(w.activeSheet)) fail('activeSheet '+JSON.stringify(w.activeSheet)+'（最初に開くシートの id。'+[...ids].join(' / ')+' のどれか）');
     if(w.view){
@@ -525,17 +711,17 @@
   //   shapeBinds: the same for the text of shapes, and text links to deleted cells.
   function cautions(w) {
     const limits=[],unreadable=[],uncomputable=[],dependent=[],errors=[],textFormulas=[],svgShapes=[],svgBinds=[],shapeBinds=[],count=n=>n.toLocaleString('en-US');
-    for(const s of w.sheets)for(const p of s.shapes||[]){const at=s.name+'!'+p.id,names=p.textLink===undefined?textBindNames(p.text):[],bound=Object.keys(p.bind||{});
+    for(const s of w.sheets)eachDrawing(s,p=>{if(drawingKind(p)!=='shape')return;const at=s.name+'!'+p.id,names=p.textLink===undefined?textBindNames(p.text):[],bound=Object.keys(p.bind||{});
       for(const n of names)if(!bound.includes(n))shapeBinds.push(at+' の {{'+n+'}}（bind にないので、{{'+n+'}} のまま表示される）');
       for(const n of bound)if(!names.includes(n))shapeBinds.push(at+' の bind の '+n+'（'+(p.textLink===undefined?'text の中に {{'+n+'}} がない':'textLink があるので、text と bind は使われない')+'）');
       for(const [n,ref] of Object.entries(p.bind||{}))if(ref==='#REF!')shapeBinds.push(at+' の bind の '+n+'（結んだセルが削除されたので #REF! と表示される）');
-      if(p.textLink==='#REF!')shapeBinds.push(at+' の textLink（結んだセルが削除されたので #REF! と表示される）');}
-    for(const s of w.sheets)for(const p of s.images||[]){const v=w.assets?.[p.asset];if(!isSvg(v))continue;const box=svgInfo(v).viewBox;
+      if(p.textLink==='#REF!')shapeBinds.push(at+' の textLink（結んだセルが削除されたので #REF! と表示される）');});
+    for(const s of w.sheets)eachDrawing(s,p=>{if(drawingKind(p)!=='picture')return;const v=w.assets?.[p.asset];if(!isSvg(v))return;const box=svgInfo(v).viewBox;
       if(box&&Math.abs(p.w/p.h-box[2]/box[3])>box[2]/box[3]*0.02)svgShapes.push(s.name+'!'+p.id+'（w×h が '+p.w+'×'+p.h+'、viewBox の幅×高さが '+box[2]+'×'+box[3]+'）');
       const names=svgBindNames(v),bound=Object.keys(p.bind||{});
       for(const n of names)if(!bound.includes(n))svgBinds.push(s.name+'!'+p.id+' の {{'+n+'}}（bind にないので、{{'+n+'}} のまま表示される）');
       for(const n of bound)if(!names.includes(n))svgBinds.push(s.name+'!'+p.id+' の bind の '+n+'（SVG の文字の中に {{'+n+'}} がない）');
-      for(const [n,ref] of Object.entries(p.bind||{}))if(ref==='#REF!')svgBinds.push(s.name+'!'+p.id+' の bind の '+n+'（結んだセルが削除されたので #REF! と表示される）');}
+      for(const [n,ref] of Object.entries(p.bind||{}))if(ref==='#REF!')svgBinds.push(s.name+'!'+p.id+' の bind の '+n+'（結んだセルが削除されたので #REF! と表示される）');});
     const walk=(node,fn)=>{if(!node||typeof node!=='object')return;fn(node);for(const k of ['x','l','r'])walk(node[k],fn);if(node.args)for(const x of node.args)walk(x,fn);};
     const area=n=>range(n.b?n.a+':'+n.b:n.a);
     for(const s of w.sheets){
@@ -1011,5 +1197,7 @@
   return {SCHEMA,SIZE_LIMITS,FORMATS,MSO_FORMAT,BORDER_XL,DEFAULT,FONT_ALIAS,CHOICES,CELL_TYPES,FUNCTIONS,FIELDS,stateText,readStateText,selectionArea,splitsMerge,xlCss,excelWouldConvert,blockFormula,generalAlign,
     fontCharset,cssUnescape,parseDecls,parseRules,cssHex,formatFromMso,borderFromCss,styleFromDecls,valueFromDisplay,clone,esc,colName,addr,coord,rect,range,within,overlap,same,each,get,style,mergeAt,expanded,validate,expand,cautions,borderConflicts,width,height,infer,raw,isErr,calculate,evalFormula,display,css,mapRefs,sheetName,shiftFormula,rangeData,clipboard,markdown,parseTSV,paste,
     isSvg,pictureSrc,svgInfo,pictureProblem,findText,findMatcher,findCells,findNext,replaceText,replaceCell,mapSvgText,bindText,boundSvg,svgBindNames,
-    SHAPES:S,shapeStyleProblem,cellRefProblem,shapeText,textBindNames};
+    SHAPES:S,shapeStyleProblem,cellRefProblem,shapeText,textBindNames,
+    drawingKind,drawings,setDrawings,eachDrawing,drawingSize,drawingLayout,anchorAt,seenBox,boxInParent,findDrawing,placeDrawings,groupDrawings,ungroupDrawing,
+    removeDrawings,unlinkMissing,reorderDrawings,scaleDrawing,alignDrawings,sitesOf,siteOf,rerouteConnectors,fitConnectors,isQuarter};
 });

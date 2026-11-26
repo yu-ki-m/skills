@@ -197,68 +197,101 @@ const fillXml = v => v === 'none' ? '<a:noFill/>' : `<a:solidFill><a:srgbClr val
 // XML cannot hold the control characters other than the tab and line ends; they are left out of a shape's text.
 const runText = v => C.esc(v.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, ''));
 
+// The effects of a shape (図形の効果) as Excel writes them, in the order of the schema: glow, inner shadow, outer
+// shadow, reflection, soft edges. A shadow falls the same way however the shape is turned (rotWithShape="0", as
+// Excel's 影 gallery writes it); a reflection too.
+const angle = deg => Math.round((((deg % 360) + 360) % 360) * 60000);
+const colorWithAlpha = (color, transparency) => '<a:srgbClr val="' + hex(color) + '">' + (transparency ? '<a:alpha val="' + Math.round((1 - transparency) * 100000) + '"/>' : '') + '</a:srgbClr>';
+function effectsXml(st) {
+  const S = C.SHAPES, sh = S.shadowOf(st.shadow), pt = v => Math.round(v * 12700);
+  let out = '';
+  if (st.glow) out += '<a:glow rad="' + pt(st.glow.size) + '">' + colorWithAlpha(st.glow.color, st.glow.transparency ?? 0.6) + '</a:glow>';
+  if (sh && sh.kind === 'inner') out += '<a:innerShdw blurRad="' + pt(sh.blur) + '"' + (sh.distance ? ' dist="' + pt(sh.distance) + '"' : '') + (sh.angle ? ' dir="' + angle(sh.angle) + '"' : '') + '>' +
+    colorWithAlpha(sh.color, sh.transparency) + '</a:innerShdw>';
+  if (sh && sh.kind === 'outer') {
+    const scale = v => Math.round(v * 1000), sx = sh.sx !== 100 ? ' sx="' + scale(sh.sx) + '"' : '', sy = sh.sy !== 100 ? ' sy="' + scale(sh.sy) + '"' : '', kx = sh.kx ? ' kx="' + Math.round(sh.kx * 60000) + '"' : ''; // a skew is signed (-90° to 90°)
+    out += '<a:outerShdw blurRad="' + pt(sh.blur) + '"' + (sh.distance ? ' dist="' + pt(sh.distance) + '"' : '') + (sh.angle ? ' dir="' + angle(sh.angle) + '"' : '') + sx + sy + kx +
+      ' algn="' + sh.align + '" rotWithShape="0">' + colorWithAlpha(sh.color, sh.transparency) + '</a:outerShdw>';
+  }
+  if (st.reflection) {
+    const r = st.reflection;
+    out += '<a:reflection blurRad="' + pt(r.blur ?? 0) + '" stA="' + Math.round((1 - (r.transparency ?? 0.5)) * 100000) + '" endA="300" endPos="' + Math.round(r.size * 1000) + '"' +
+      (r.distance ? ' dist="' + pt(r.distance) + '"' : '') + ' dir="5400000" sy="-100000" algn="bl" rotWithShape="0"/>';
+  }
+  if (st.softEdge) out += '<a:softEdge rad="' + pt(st.softEdge) + '"/>';
+  return out ? '<a:effectLst>' + out + '</a:effectLst>' : '';
+}
+
 /**
- * A shape (core.js FIELDS.shape) as Excel writes one: an <xdr:sp> with its preset geometry, adjust values, fill, line
- * and text, or an <xdr:cxnSp> for a line. The look is written in full rather than by the theme's styles, so that the
- * file does not depend on the theme. A text link is Excel's textlink (=$A$1 in the formula bar), which Excel keeps up
- * to date, written with the text the cell shows now; a bind is written as the text its cells show now (and told).
- * A shape is anchored to the cell its box starts in, with its size (moved with the cells, not sized with them), as a
- * picture is. Excel anchors a shape turned between 45° and 135° (or 225° and 315°) by the box it covers when turned:
- * its box turned by 90° about the centre (measured: a 120 × 40 shape turned 90° is anchored as 40 × 120).
+ * The drawing objects of sheet s (core.js drawingLayout) as Excel writes them, from the back to the front: a shape is
+ * an <xdr:sp> with its preset geometry, adjust values, fill, line, effects and text, a line an <xdr:cxnSp> with the
+ * sites it connects to (stCxn, endCxn), a picture an <xdr:pic>, a group an <xdr:grpSp> with its objects, turned and
+ * flipped as a whole. The look is written in full rather than by the theme's styles, so that the file does not depend
+ * on the theme. A text link is Excel's textlink (=$A$1 in the formula bar), which Excel keeps up to date, written with
+ * the text the cell shows now; a bind is written as the text its cells show now (and told).
+ * An object at the top is anchored to the cell its box starts in, with its size (moved with the cells, not sized with
+ * them), as a picture is. Excel anchors an object turned between 45° and 135° (or 225° and 315°) by the box it covers
+ * when turned: its box turned by 90° about the centre (measured: a 120 × 40 shape turned 90° is anchored as 40 × 120).
+ * A group's own coordinates are those of the sheet (chOff, chExt as its box), so its objects have their places on
+ * the sheet as if the group were not turned.
  */
-function shapeXml(w, s, p, id, number, ctx) {
-  const S = C.SHAPES, st = S.look(p), emu = v => Math.round(v * EMU_PER_PX);
-  let left = p.x, top = p.y;
-  for (let c = 0; c < p.c; c++) left += C.width(s, c);
-  for (let r = 0; r < p.r; r++) top += C.height(s, r);
-  const rot = p.rot || 0, quarter = rot >= 45 && rot < 135 || rot >= 225 && rot < 315, aw = quarter ? p.h : p.w, ah = quarter ? p.w : p.h;
-  const at = anchorOf(s, {r: 0, c: 0, x: Math.max(0, left + p.w / 2 - aw / 2), y: Math.max(0, top + p.h / 2 - ah / 2)});
-  const xfrm = `<a:xfrm${rot ? ` rot="${Math.round(rot * 60000)}"` : ''}${p.flipH ? ' flipH="1"' : ''}${p.flipV ? ' flipV="1"' : ''}>` +
-    `<a:off x="${emu(left)}" y="${emu(top)}"/><a:ext cx="${emu(p.w)}" cy="${emu(p.h)}"/></a:xfrm>`;
-  const av = Object.entries(p.adj || {}).map(([n, v]) => `<a:gd name="${attr(n)}" fmla="val ${Math.round(v)}"/>`).join('');
-  const ends = ['headEnd', 'tailEnd'].map(k => st[k] !== 'none' ? `<a:${k} type="${st[k]}"/>` : '').join('');
-  const spPr = `<xdr:spPr>${xfrm}<a:prstGeom prst="${p.shape}"><a:avLst>${av}</a:avLst></a:prstGeom>${fillXml(st.fill)}` +
-    `<a:ln w="${Math.round(st.lineWidth * 12700)}">${fillXml(st.line)}<a:prstDash val="${st.lineDash}"/>${ends}</a:ln></xdr:spPr>`;
-  const name = attr((p.textbox ? 'テキスト ボックス' : S.nameOf(p.shape)) + ' ' + number);
-  const anchor = `<xdr:oneCellAnchor>${fromXml(at)}<xdr:ext cx="${emu(aw)}" cy="${emu(ah)}"/>`;
-  if (S.isLine(p.shape)) return anchor + `<xdr:cxnSp macro=""><xdr:nvCxnSpPr><xdr:cNvPr id="${id}" name="${name}"/><xdr:cNvCxnSpPr/></xdr:nvCxnSpPr>${spPr}</xdr:cxnSp><xdr:clientData/></xdr:oneCellAnchor>`;
-  // The text: a paragraph for each line, in the shape's font (by its Japanese name, as Excel writes it), size, colour
-  // and alignment. A linked text is one TxLink field.
-  const font = attr(JAPANESE_NAME[st.font] || st.font), shown = C.shapeText(w, s, p, ctx.values);
-  const props = `lang="ja-JP" altLang="en-US" sz="${Math.round(st.size * 100)}" b="${st.bold ? 1 : 0}" i="${st.italic ? 1 : 0}" u="${st.underline ? 'sng' : 'none'}" strike="${st.strike ? 'sngStrike' : 'noStrike'}"`;
-  // The end of each paragraph has the same font, so that Excel reads the text as one font (not as mixed).
-  const look = `<a:solidFill><a:srgbClr val="${hex(st.color)}"/></a:solidFill><a:latin typeface="${font}"/><a:ea typeface="${font}"/>`;
-  const rPr = `<a:rPr ${props}>${look}</a:rPr>`, end = `<a:endParaRPr ${props}>${look}</a:endParaRPr>`;
-  const pPr = `<a:pPr algn="${{left: 'l', center: 'ctr', right: 'r'}[st.align]}"/>`;
-  const linked = p.textLink !== undefined && p.textLink !== '#REF!';
-  const paragraphs = linked ? [`<a:p>${pPr}<a:fld id="{${guid(s.id + '|' + p.id)}}" type="TxLink">${rPr}<a:t>${runText(shown)}</a:t></a:fld>${end}</a:p>`]
-    : shown.split('\n').map(l => `<a:p>${pPr}${l ? `<a:r>${rPr}<a:t>${runText(l)}</a:t></a:r>` : ''}${end}</a:p>`);
-  const body = `<xdr:txBody><a:bodyPr vertOverflow="clip" horzOverflow="clip" wrap="square" rtlCol="0" anchor="${{top: 't', middle: 'ctr', bottom: 'b'}[st.valign]}"/><a:lstStyle/>${paragraphs.join('')}</xdr:txBody>`;
-  const textlink = linked ? p.textLink.replace(/^([A-Z]+)(\d+)$/, '$$$1$$$2') : '';
-  return anchor + `<xdr:sp macro="" textlink="${textlink}"><xdr:nvSpPr><xdr:cNvPr id="${id}" name="${name}"/><xdr:cNvSpPr${p.textbox ? ' txBox="1"' : ''}/></xdr:nvSpPr>` +
-    `${spPr}${body}</xdr:sp><xdr:clientData/></xdr:oneCellAnchor>`;
+function drawingXml(w, s, pictureRels, ctx) {
+  const S = C.SHAPES, L = C.drawingLayout(s), emu = v => Math.round(v * EMU_PER_PX), ids = new Map();
+  let n = 1;
+  C.eachDrawing(s, p => ids.set(p.id, ++n));
+  // The objects' names: the kind and a number, the object's place among all (as the page names them).
+  const name = p => attr((C.drawingKind(p) === 'group' ? 'グループ化' : C.drawingKind(p) === 'picture' ? '図' : p.textbox ? 'テキスト ボックス' : S.nameOf(p.shape)) + ' ' + (ids.get(p.id) - 1));
+  const xfrm = (p, x, y, wd, ht, group) => '<a:xfrm' + (p.rot ? ' rot="' + angle(p.rot) + '"' : '') + (p.flipH ? ' flipH="1"' : '') + (p.flipV ? ' flipV="1"' : '') + '>' +
+    '<a:off x="' + emu(x) + '" y="' + emu(y) + '"/><a:ext cx="' + emu(wd) + '" cy="' + emu(ht) + '"/>' +
+    (group ? '<a:chOff x="' + emu(x) + '" y="' + emu(y) + '"/><a:chExt cx="' + emu(wd) + '" cy="' + emu(ht) + '"/>' : '') + '</a:xfrm>';
+  // (x, y): the top left of the object's box in its group's coordinates, which are the sheet's.
+  const element = (p, x, y) => {
+    const f = L.get(p.id), kind = C.drawingKind(p), id = ids.get(p.id);
+    if (kind === 'group') return '<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id="' + id + '" name="' + name(p) + '"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr>' + xfrm(p, x, y, f.w, f.h, true) + '</xdr:grpSpPr>' +
+      p.group.map(c => { const g = L.get(c.id); return element(c, x + g.left, y + g.top); }).join('') + '</xdr:grpSp>';
+    if (kind === 'picture') {
+      const {rel, svgRel} = pictureRels.get(p.id), blip = svgRel ? '<a:blip r:embed="' + rel + '"><a:extLst><a:ext uri="' + SVG_BLIP + '"><asvg:svgBlip xmlns:asvg="' + SVG_BLIP_NS + '" r:embed="' + svgRel + '"/></a:ext></a:extLst></a:blip>' : '<a:blip r:embed="' + rel + '"/>';
+      return '<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="' + id + '" name="' + name(p) + '"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr>' +
+        '<xdr:blipFill>' + blip + '<a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr>' + xfrm(p, x, y, p.w, p.h) + '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>';
+    }
+    // Adjust values are written all or none: Excel does not open a file whose avLst names some of a shape's values and
+    // not the others (measured: wedgeRoundRectCallout with adj1 and adj2 but not adj3).
+    const st = S.look(p), all = S.adjustValues(p.shape, p.adj || {}), av = Object.keys(p.adj || {}).length ? S.adjustNames(p.shape).map(k => '<a:gd name="' + attr(k) + '" fmla="val ' + Math.round(all[k]) + '"/>').join('') : '';
+    const ends = ['headEnd', 'tailEnd'].map(k => st[k] !== 'none' ? '<a:' + k + ' type="' + st[k] + '"/>' : '').join('');
+    const spPr = '<xdr:spPr>' + xfrm(p, x, y, p.w, p.h) + '<a:prstGeom prst="' + p.shape + '"><a:avLst>' + av + '</a:avLst></a:prstGeom>' + fillXml(st.fill) +
+      '<a:ln w="' + Math.round(st.lineWidth * 12700) + '">' + fillXml(st.line) + '<a:prstDash val="' + st.lineDash + '"/>' + ends + '</a:ln>' + effectsXml(st) + '</xdr:spPr>';
+    if (S.isLine(p.shape)) {
+      const link = (k, tag) => p[k] && ids.has(p[k].id) ? '<a:' + tag + ' id="' + ids.get(p[k].id) + '" idx="' + p[k].site + '"/>' : '';
+      return '<xdr:cxnSp macro=""><xdr:nvCxnSpPr><xdr:cNvPr id="' + id + '" name="' + name(p) + '"/><xdr:cNvCxnSpPr>' + link('from', 'stCxn') + link('to', 'endCxn') + '</xdr:cNvCxnSpPr></xdr:nvCxnSpPr>' + spPr + '</xdr:cxnSp>';
+    }
+    // The text: a paragraph for each line, in the shape's font (by its Japanese name, as Excel writes it), size, colour
+    // and alignment. A linked text is one TxLink field.
+    const font = attr(JAPANESE_NAME[st.font] || st.font), shown = C.shapeText(w, s, p, ctx.values);
+    const props = 'lang="ja-JP" altLang="en-US" sz="' + Math.round(st.size * 100) + '" b="' + (st.bold ? 1 : 0) + '" i="' + (st.italic ? 1 : 0) + '" u="' + (st.underline ? 'sng' : 'none') + '" strike="' + (st.strike ? 'sngStrike' : 'noStrike') + '"';
+    // The end of each paragraph has the same font, so that Excel reads the text as one font (not as mixed).
+    const look = '<a:solidFill><a:srgbClr val="' + hex(st.color) + '"/></a:solidFill><a:latin typeface="' + font + '"/><a:ea typeface="' + font + '"/>';
+    const rPr = '<a:rPr ' + props + '>' + look + '</a:rPr>', endPr = '<a:endParaRPr ' + props + '>' + look + '</a:endParaRPr>';
+    const pPr = '<a:pPr algn="' + {left: 'l', center: 'ctr', right: 'r'}[st.align] + '"/>';
+    const linked = p.textLink !== undefined && p.textLink !== '#REF!';
+    const paragraphs = linked ? ['<a:p>' + pPr + '<a:fld id="{' + guid(s.id + '|' + p.id) + '}" type="TxLink">' + rPr + '<a:t>' + runText(shown) + '</a:t></a:fld>' + endPr + '</a:p>']
+      : shown.split('\n').map(l => '<a:p>' + pPr + (l ? '<a:r>' + rPr + '<a:t>' + runText(l) + '</a:t></a:r>' : '') + endPr + '</a:p>');
+    const body = '<xdr:txBody><a:bodyPr vertOverflow="clip" horzOverflow="clip" wrap="square" rtlCol="0" anchor="' + {top: 't', middle: 'ctr', bottom: 'b'}[st.valign] + '"/><a:lstStyle/>' + paragraphs.join('') + '</xdr:txBody>';
+    const textlink = linked ? p.textLink.replace(/^([A-Z]+)(\d+)$/, '$$$1$$$2') : '';
+    return '<xdr:sp macro="" textlink="' + textlink + '"><xdr:nvSpPr><xdr:cNvPr id="' + id + '" name="' + name(p) + '"/><xdr:cNvSpPr' + (p.textbox ? ' txBox="1"' : '') + '/></xdr:nvSpPr>' + spPr + body + '</xdr:sp>';
+  };
+  const anchors = C.drawings(s).map(p => {
+    const f = L.get(p.id), quarter = C.isQuarter(p.rot), aw = quarter ? f.h : f.w, ah = quarter ? f.w : f.h;
+    const at = anchorOf(s, {r: 0, c: 0, x: Math.max(0, f.left + f.w / 2 - aw / 2), y: Math.max(0, f.top + f.h / 2 - ah / 2)});
+    return '<xdr:oneCellAnchor>' + fromXml(at) + '<xdr:ext cx="' + emu(aw) + '" cy="' + emu(ah) + '"/>' + element(p, f.left, f.top) + '<xdr:clientData/></xdr:oneCellAnchor>';
+  });
+  return HEAD + '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="' + REL + '">' +
+    anchors.join('') + '</xdr:wsDr>';
 }
 /** A GUID made from a text: the same book gives the same file. */
 function guid(seed) {
   let h = crc32(Buffer.from(seed, 'utf8')), out = '';
   for (let i = 0; i < 4; i++) { h = (Math.imul(h ^ (h >>> 15), 2246822507) + 0x9e3779b9) >>> 0; out += h.toString(16).padStart(8, '0').toUpperCase(); }
-  return `${out.slice(0, 8)}-${out.slice(8, 12)}-${out.slice(12, 16)}-${out.slice(16, 20)}-${out.slice(20)}`;
-}
-
-function drawingXml(s, pictures, shapes = '') {
-  return HEAD + `<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="${REL}">` +
-    pictures.map(({picture: p, rel, svgRel}, i) => {
-      const at = anchorOf(s, p), cx = Math.round(p.w * EMU_PER_PX), cy = Math.round(p.h * EMU_PER_PX);
-      const blip = svgRel ? `<a:blip r:embed="${rel}"><a:extLst><a:ext uri="${SVG_BLIP}"><asvg:svgBlip xmlns:asvg="${SVG_BLIP_NS}" r:embed="${svgRel}"/></a:ext></a:extLst></a:blip>` : `<a:blip r:embed="${rel}"/>`;
-      let left = 0, top = 0;
-      for (let c = 0; c < at.col; c++) left += C.width(s, c);
-      for (let r = 0; r < at.row; r++) top += C.height(s, r);
-      const x = Math.round(left * EMU_PER_PX) + at.colOff, y = Math.round(top * EMU_PER_PX) + at.rowOff;
-      return `<xdr:oneCellAnchor><xdr:from><xdr:col>${at.col}</xdr:col><xdr:colOff>${at.colOff}</xdr:colOff><xdr:row>${at.row}</xdr:row><xdr:rowOff>${at.rowOff}</xdr:rowOff></xdr:from>` +
-        `<xdr:ext cx="${cx}" cy="${cy}"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${i + 2}" name="図 ${i + 1}"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr>` +
-        `<xdr:blipFill>${blip}<a:stretch><a:fillRect/></a:stretch></xdr:blipFill>` +
-        `<xdr:spPr><a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:oneCellAnchor>`;
-    }).join('') + shapes + '</xdr:wsDr>';
+  return out.slice(0, 8) + '-' + out.slice(8, 12) + '-' + out.slice(12, 16) + '-' + out.slice(16, 20) + '-' + out.slice(20);
 }
 
 const rels = list => HEAD + `<Relationships xmlns="${PACKAGE_REL}">` + list.map(([id, type, target, external]) =>
@@ -316,22 +349,23 @@ function sheetParts(w, s, index, ctx) {
       let rel = drawingRels.find(x => x[2] === target);
       if (!rel) drawingRels.push(rel = ['rId' + (drawingRels.length + 1), REL + '/image', target]);
       return rel[0];
-    }, pictures = (s.images || []).map(p => {
+    }, pictureRels = new Map(), boundShapes = [];
+    C.eachDrawing(s, p => {
+      const kind = C.drawingKind(p);
+      if (kind === 'shape' && p.textLink === undefined && p.bind && C.textBindNames(p.text).some(n => Object.hasOwn(p.bind, n))) boundShapes.push(p.id);
+      if (kind !== 'picture') return;
       // An SVG with a bind goes in with the values its cells show now: Excel has nothing that keeps it bound.
       const data = w.assets?.[p.asset], bound = p.bind && C.isSvg(data) ? C.boundSvg(w, s, p, data, ctx.values) : undefined;
       if (bound !== undefined) ctx.bound.push(p.id);
       const {file, svg} = ctx.media.file(p.asset, bound);
-      return {picture: p, rel: relOf(file), svgRel: svg ? relOf(svg) : null};
+      pictureRels.set(p.id, {rel: relOf(file), svgRel: svg ? relOf(svg) : null});
     });
     if (ctx.bound.length) ctx.warnings.push(`シート「${s.name}」の画像 ${ctx.bound.join('・')}：SVGの差し込み（bind）は、書き出した時点のセルの表示で書いた。Excelでは、セルを変えても図の文字は変わらない`);
     ctx.bound = [];
-    // Shapes are drawn over the pictures, as in the page; their ids and names go on from the pictures'.
-    const shapes = (s.shapes || []).map((p, i) => shapeXml(w, s, p, pictures.length + i + 2, pictures.length + i + 1, ctx)).join('');
-    const bound = (s.shapes || []).filter(p => p.textLink === undefined && p.bind && C.textBindNames(p.text).some(n => Object.hasOwn(p.bind, n))).map(p => p.id);
-    if (bound.length) ctx.warnings.push(`シート「${s.name}」の図形 ${bound.join('・')}：文字の差し込み（bind）は、書き出した時点のセルの表示で書いた。Excelでは、セルを変えても図形の文字は変わらない（textLink でセルに結び付けた文字は、Excelでも変わる）`);
+    if (boundShapes.length) ctx.warnings.push(`シート「${s.name}」の図形 ${boundShapes.join('・')}：文字の差し込み（bind）は、書き出した時点のセルの表示で書いた。Excelでは、セルを変えても図形の文字は変わらない（textLink でセルに結び付けた文字は、Excelでも変わる）`);
     const name = `xl/drawings/drawing${index + 1}.xml`, id = 'rId' + (relList.length + 1);
     relList.push([id, REL + '/drawing', `../drawings/drawing${index + 1}.xml`]);
-    parts.push([name, drawingXml(s, pictures, shapes), TYPE.drawing], [`xl/drawings/_rels/drawing${index + 1}.xml.rels`, rels(drawingRels)]);
+    parts.push([name, drawingXml(w, s, pictureRels, ctx), TYPE.drawing], [`xl/drawings/_rels/drawing${index + 1}.xml.rels`, rels(drawingRels)]);
     drawing = `<drawing r:id="${id}"/>`;
   }
   // Printing fits every column on one page width, with as many pages down as needed: Excel's 拡大縮小印刷 →
@@ -428,6 +462,8 @@ function zip(files) {
  */
 function toXlsx(w) {
   C.validate(w);
+  // Connectors written without their route (a book written by hand) are routed to what they connect, as the page shows them.
+  w = C.fitConnectors(C.clone(w));
   const styles = new Styles(), strings = new Strings(), media = new Media(w.assets), warnings = [];
   const ctx = {styles, strings, media, warnings, values: new Map(), bound: []};
   const sheetFiles = w.sheets.map((s, i) => sheetParts(w, s, i, ctx));

@@ -249,43 +249,54 @@ function readSheet(parts, path, name, styles, strings) {
   };
   const links = {};
   for (const h of kids(kid(xml, 'hyperlinks'), 'hyperlink')) links[h.attrs.ref] = rels[h.attrs['r:id']]?.target;
-  const pictures = [], shapes = [];
+  // The drawing: shapes and pictures at the top (as before), and every object in its order (drawings), groups with
+  // their objects (children), each with its xfrm, effects (effectLst) and, for a connector, its connections.
+  const pictures = [], shapes = [], drawings = [];
   const drawing = kid(xml, 'drawing');
   if (drawing) {
     const drawingPath = rels[drawing.attrs['r:id']].target, drawingRels = relationships(parts, drawingPath);
-    for (const anchor of kids(parseXml(parts.get(drawingPath).toString('utf8')))) {
-      const from = kid(anchor, 'from'), ext = kid(anchor, 'ext'), pic = kid(anchor, 'pic');
-      const num = (el, n) => +textOf(kid(el, n));
-      // A shape (<xdr:sp>) or a line (<xdr:cxnSp>): what Excel reads of it.
-      const sp = kid(anchor, 'sp') || kid(anchor, 'cxnSp');
-      if (sp) {
-        const spPr = kid(sp, 'spPr'), xfrm = kid(spPr, 'xfrm'), geom = kid(spPr, 'prstGeom'), ln = kid(spPr, 'ln'), body = kid(sp, 'txBody');
-        const fillOf = el => { const f = kids(el).find(c => /Fill$/.test(local(c.name))); return !f ? null : local(f.name) === 'noFill' ? 'none' : kid(f, 'srgbClr')?.attrs.val ?? local(f.name); };
-        const nv = kid(sp, 'nvSpPr') || kid(sp, 'nvCxnSpPr');
-        shapes.push({
-          kind: local(sp.name), anchor: local(anchor.name), name: kid(nv, 'cNvPr').attrs.name, id: kid(nv, 'cNvPr').attrs.id, txBox: kid(nv, 'cNvSpPr')?.attrs.txBox,
-          from: {col: num(from, 'col'), colOff: num(from, 'colOff'), row: num(from, 'row'), rowOff: num(from, 'rowOff')}, ext: ext ? {cx: +ext.attrs.cx, cy: +ext.attrs.cy} : null,
-          xfrm: {...xfrm.attrs, off: {...kid(xfrm, 'off').attrs}, ext: {...kid(xfrm, 'ext').attrs}}, prst: geom?.attrs.prst,
-          adj: Object.fromEntries(kids(kid(geom, 'avLst'), 'gd').map(g => [g.attrs.name, g.attrs.fmla])), fill: fillOf(spPr),
-          line: ln ? {w: ln.attrs.w, fill: fillOf(ln), dash: kid(ln, 'prstDash')?.attrs.val, head: kid(ln, 'headEnd')?.attrs.type, tail: kid(ln, 'tailEnd')?.attrs.type} : null,
-          textlink: sp.attrs.textlink, anchorText: kid(body, 'bodyPr')?.attrs.anchor,
-          paragraphs: kids(body, 'p').map(p => ({algn: kid(p, 'pPr')?.attrs.algn, runs: kids(p).filter(r => ['r', 'fld'].includes(local(r.name))).map(r => {
-            const rPr = kid(r, 'rPr');
-            return {kind: local(r.name), type: r.attrs.type, text: textOf(kid(r, 't')), ...rPr?.attrs, color: kid(kid(rPr, 'solidFill'), 'srgbClr')?.attrs.val, latin: kid(rPr, 'latin')?.attrs.typeface, ea: kid(rPr, 'ea')?.attrs.typeface};
-          })})),
-        });
-        continue;
+    const num = (el, n) => +textOf(kid(el, n));
+    const xfrmOf = xfrm => xfrm ? {...xfrm.attrs, off: {...kid(xfrm, 'off')?.attrs}, ext: {...kid(xfrm, 'ext')?.attrs}, ...(kid(xfrm, 'chOff') ? {chOff: {...kid(xfrm, 'chOff').attrs}, chExt: {...kid(xfrm, 'chExt').attrs}} : {})} : null;
+    const effectsOf = spPr => kids(kid(spPr, 'effectLst')).map(e => { const c = kids(e)[0]; return {name: local(e.name), ...e.attrs, color: c?.attrs.val, alpha: kid(c, 'alpha')?.attrs.val}; });
+    const parse = (el, anchor) => {
+      const kind = local(el.name), at = anchor ? {anchor: local(anchor.name), from: {col: num(kid(anchor, 'from'), 'col'), colOff: num(kid(anchor, 'from'), 'colOff'), row: num(kid(anchor, 'from'), 'row'), rowOff: num(kid(anchor, 'from'), 'rowOff')},
+        ext: kid(anchor, 'ext') ? {cx: +kid(anchor, 'ext').attrs.cx, cy: +kid(anchor, 'ext').attrs.cy} : null} : {};
+      if (kind === 'grpSp') {
+        const cNvPr = kid(kid(el, 'nvGrpSpPr'), 'cNvPr');
+        return {kind, ...at, name: cNvPr.attrs.name, id: cNvPr.attrs.id, xfrm: xfrmOf(kid(kid(el, 'grpSpPr'), 'xfrm')),
+          children: kids(el).filter(c => ['sp', 'cxnSp', 'pic', 'grpSp'].includes(local(c.name))).map(c => parse(c, null))};
       }
-      const blip = kid(kid(pic, 'blipFill'), 'blip'), media = drawingRels[blip.attrs['r:embed']].target;
-      // An SVG picture: the SVG is named in an extension of the blip (uri, and the svgBlip's r:embed).
-      const svgExt = kids(kid(blip, 'extLst'), 'ext').find(e => kid(e, 'svgBlip')), svgBlip = kid(svgExt, 'svgBlip');
-      const svgMedia = svgBlip ? drawingRels[svgBlip.attrs['r:embed']].target : null;
-      pictures.push({
-        anchor: local(anchor.name), editAs: anchor.attrs.editAs, name: kid(kid(pic, 'nvPicPr'), 'cNvPr').attrs.name,
-        from: {col: num(from, 'col'), colOff: num(from, 'colOff'), row: num(from, 'row'), rowOff: num(from, 'rowOff')},
-        ext: ext ? {cx: +ext.attrs.cx, cy: +ext.attrs.cy} : null, media, bytes: parts.get(media),
-        svg: svgBlip ? {uri: svgExt.attrs.uri, ns: svgBlip.attrs['xmlns:asvg'], media: svgMedia, text: parts.get(svgMedia)?.toString('utf8')} : null,
-      });
+      if (kind === 'pic') {
+        const pic = el, blip = kid(kid(pic, 'blipFill'), 'blip'), media = drawingRels[blip.attrs['r:embed']].target;
+        // An SVG picture: the SVG is named in an extension of the blip (uri, and the svgBlip's r:embed).
+        const svgExt = kids(kid(blip, 'extLst'), 'ext').find(e => kid(e, 'svgBlip')), svgBlip = kid(svgExt, 'svgBlip');
+        const svgMedia = svgBlip ? drawingRels[svgBlip.attrs['r:embed']].target : null, cNvPr = kid(kid(pic, 'nvPicPr'), 'cNvPr');
+        return {kind, ...at, editAs: anchor?.attrs.editAs, name: cNvPr.attrs.name, id: cNvPr.attrs.id, xfrm: xfrmOf(kid(kid(pic, 'spPr'), 'xfrm')), media, bytes: parts.get(media),
+          svg: svgBlip ? {uri: svgExt.attrs.uri, ns: svgBlip.attrs['xmlns:asvg'], media: svgMedia, text: parts.get(svgMedia)?.toString('utf8')} : null};
+      }
+      // A shape (<xdr:sp>) or a line (<xdr:cxnSp>): what Excel reads of it.
+      const sp = el, spPr = kid(sp, 'spPr'), xfrm = kid(spPr, 'xfrm'), geom = kid(spPr, 'prstGeom'), ln = kid(spPr, 'ln'), body = kid(sp, 'txBody');
+      const fillOf = e => { const f = kids(e).find(c => /Fill$/.test(local(c.name))); return !f ? null : local(f.name) === 'noFill' ? 'none' : kid(f, 'srgbClr')?.attrs.val ?? local(f.name); };
+      const nv = kid(sp, 'nvSpPr') || kid(sp, 'nvCxnSpPr'), cxn = kid(nv, 'cNvCxnSpPr'), link = tag => kid(cxn, tag) ? {id: kid(cxn, tag).attrs.id, idx: kid(cxn, tag).attrs.idx} : null;
+      return {
+        kind, ...at, name: kid(nv, 'cNvPr').attrs.name, id: kid(nv, 'cNvPr').attrs.id, txBox: kid(nv, 'cNvSpPr')?.attrs.txBox,
+        xfrm: xfrmOf(xfrm), prst: geom?.attrs.prst,
+        adj: Object.fromEntries(kids(kid(geom, 'avLst'), 'gd').map(g => [g.attrs.name, g.attrs.fmla])), fill: fillOf(spPr),
+        line: ln ? {w: ln.attrs.w, fill: fillOf(ln), dash: kid(ln, 'prstDash')?.attrs.val, head: kid(ln, 'headEnd')?.attrs.type, tail: kid(ln, 'tailEnd')?.attrs.type} : null,
+        effects: effectsOf(spPr), start: link('stCxn'), end: link('endCxn'),
+        textlink: sp.attrs.textlink, anchorText: kid(body, 'bodyPr')?.attrs.anchor,
+        paragraphs: kids(body, 'p').map(p => ({algn: kid(p, 'pPr')?.attrs.algn, runs: kids(p).filter(r => ['r', 'fld'].includes(local(r.name))).map(r => {
+          const rPr = kid(r, 'rPr');
+          return {kind: local(r.name), type: r.attrs.type, text: textOf(kid(r, 't')), ...rPr?.attrs, color: kid(kid(rPr, 'solidFill'), 'srgbClr')?.attrs.val, latin: kid(rPr, 'latin')?.attrs.typeface, ea: kid(rPr, 'ea')?.attrs.typeface};
+        })})),
+      };
+    };
+    for (const anchor of kids(parseXml(parts.get(drawingPath).toString('utf8')))) {
+      const el = kids(anchor).find(c => ['sp', 'cxnSp', 'pic', 'grpSp'].includes(local(c.name)));
+      if (!el) continue;
+      const obj = parse(el, anchor);
+      drawings.push(obj);
+      if (obj.kind === 'pic') pictures.push(obj); else if (obj.kind !== 'grpSp') shapes.push(obj);
     }
   }
   // Page setup, with the schema's defaults for what is not written (fitToWidth/Height 1, paperSize 1 = Letter).
@@ -297,7 +308,7 @@ function readSheet(parts, path, name, styles, strings) {
   const widthOf = c => cols.find(x => x.min <= c + 1 && c + 1 <= x.max)?.width;
   return {
     name, path, cells, rows, cols, widthOf, defaultRowHeight: format.defaultRowHeight === undefined ? undefined : +format.defaultRowHeight,
-    customDefaultHeight: format.customHeight === '1', merges: kids(kid(xml, 'mergeCells'), 'mergeCell').map(m => m.attrs.ref), view, links, pictures, shapes, print,
+    customDefaultHeight: format.customHeight === '1', merges: kids(kid(xml, 'mergeCells'), 'mergeCell').map(m => m.attrs.ref), view, links, pictures, shapes, drawings, print,
     dimension: kid(xml, 'dimension')?.attrs.ref, root: xml,
   };
 }

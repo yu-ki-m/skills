@@ -152,12 +152,33 @@ function Open-Xlsx($xl) {
   $shapes = @(foreach ($sh in $ws.Shapes) { if ($sh.Type -eq 1 -or $sh.Type -eq 9 -or $sh.Type -eq 17) { [ordered]@{ name = $sh.Name; type = $sh.Type
     left = $sh.Left; top = $sh.Top; width = $sh.Width; height = $sh.Height; rotation = $sh.Rotation; flipH = $sh.HorizontalFlip; flipV = $sh.VerticalFlip
     text = $(try { $sh.TextFrame2.TextRange.Text } catch { $null }) } } })
+  # Every picture and drawn shape in the order Excel draws them, those in groups too: Excel reports a grouped object
+  # where it is seen (turned with its group), with its own flips. A connector tells what it connects (name, 1-based site).
+  $objects = [System.Collections.ArrayList]::new()
+  function Add-Objects($list) {
+    foreach ($sh in $list) {
+      if ($sh.Type -eq 6) { Add-Objects @(for ($i = 1; $i -le $sh.GroupItems.Count; $i++) { $sh.GroupItems.Item($i) }); continue }
+      if (@(1, 9, 13, 17, 28) -notcontains $sh.Type) { continue }
+      $o = [ordered]@{ name = $sh.Name; type = $sh.Type; picture = ($sh.Type -eq 13 -or $sh.Type -eq 28); left = $sh.Left; top = $sh.Top; width = $sh.Width; height = $sh.Height
+        rotation = $sh.Rotation; flipH = $sh.HorizontalFlip; flipV = $sh.VerticalFlip; text = $(try { $sh.TextFrame2.TextRange.Text } catch { $null }) }
+      if ($sh.Connector) {
+        $cf = $sh.ConnectorFormat
+        if ($cf.BeginConnected) { $o.from = [ordered]@{ name = $cf.BeginConnectedShape.Name; site = $cf.BeginConnectionSite } }
+        if ($cf.EndConnected) { $o.to = [ordered]@{ name = $cf.EndConnectedShape.Name; site = $cf.EndConnectionSite } }
+      }
+      [void]$objects.Add($o)
+    }
+  }
+  Add-Objects @(foreach ($sh in $ws.Shapes) { $sh })
   # Reading the page setup asks the printer driver, which fails where no printer is installed; then it is left out.
   $page = try { $p = $ws.PageSetup; [ordered]@{ paperSize = $p.PaperSize; orientation = $p.Orientation; zoom = $p.Zoom; fitWide = $p.FitToPagesWide; fitTall = $p.FitToPagesTall } } catch { $null }
   $info = [ordered]@{ repairs = $repairs; activeSheet = $active; sheetNames = $names; page = $page; freeze = $win.FreezePanes; splitRow = $win.SplitRow
     splitColumn = $win.SplitColumn; gridlines = $win.DisplayGridlines; zoom = $win.Zoom
     colWidths = @(for ($c = 1; $c -le $Cols; $c++) { $ws.Columns.Item($c).Width }); rowHeights = @(for ($r = 1; $r -le $Rows; $r++) { $ws.Rows.Item($r).RowHeight })
-    pictures = $pictures; shapes = $shapes; activeCell = $xl.ActiveCell.Address(0, 0); selection = $xl.Selection.Address(0, 0) }
+    # Where Excel puts the columns and rows (Left, Top): it lays them out in whole screen pixels, so these may differ from
+    # the sums of the widths and heights above (at 125% display scaling a 16.5pt row is 16.2pt on the screen).
+    colLefts = @(for ($c = 1; $c -le $Cols; $c++) { $ws.Columns.Item($c).Left }); rowTops = @(for ($r = 1; $r -le $Rows; $r++) { $ws.Rows.Item($r).Top })
+    pictures = $pictures; shapes = $shapes; objects = @($objects); activeCell = $xl.ActiveCell.Address(0, 0); selection = $xl.Selection.Address(0, 0) }
   [IO.File]::WriteAllText("$Out.sheet.json", ($info | ConvertTo-Json -Depth 6), $enc)
   Save-Dump $xl $ws "$Out.xlsx.json"
 }

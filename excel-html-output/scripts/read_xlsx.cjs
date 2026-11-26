@@ -496,14 +496,14 @@ function readSheet(parts, book, info, index, report) {
 
   // The area: what has content decides the limit; cells that only carry a format may be cut at the limit.
   let lastRow = -1, lastCol = -1, styledRow = -1, styledCol = -1;
-  const {pictures, shapes} = readPictures(parts, book, rels, xml, name, report, notes);
+  const drawings = readDrawings(parts, book, rels, xml, name, report, notes);
   for (const [, cell] of cells) {
     const content = cell.formula || cell.value && !(cell.value.t === 's' && cell.value.v === '');
     if (content) { lastRow = Math.max(lastRow, cell.r); lastCol = Math.max(lastCol, cell.c); }
     else if (cell.xf) { styledRow = Math.max(styledRow, cell.r); styledCol = Math.max(styledCol, cell.c); }
   }
   for (const m of merges) { lastRow = Math.max(lastRow, m.r2); lastCol = Math.max(lastCol, m.c2); }
-  for (const p of [...pictures, ...shapes]) { lastRow = Math.max(lastRow, p.r); lastCol = Math.max(lastCol, p.c); }
+  for (const {at} of drawings) { lastRow = Math.max(lastRow, at.r); lastCol = Math.max(lastCol, at.c); }
   for (const a of links.keys()) { const [r, c] = C.coord(a); lastRow = Math.max(lastRow, r); lastCol = Math.max(lastCol, c); }
   if (lastRow >= LIMIT.rows || lastCol >= LIMIT.cols) return {tooLarge: {name, rows: lastRow + 1, cols: lastCol + 1}};
   const rows = Math.min(LIMIT.rows, Math.max(30, lastRow + 21, styledRow + 1, refRow + 1));
@@ -669,84 +669,224 @@ function readSheet(parts, book, info, index, report) {
   const sheet = {id: 's' + (index + 1), name, rows, cols, colWidths, rowHeights, merges: merges.filter(m => m.r2 < rows && m.c2 < cols), cells: out};
   if (freeze && (freeze.rows || freeze.cols)) sheet.freeze = freeze;
   if (view?.attrs.showGridLines === '0' || view?.attrs.showGridLines === 'false') sheet.gridlines = false;
-  if (pictures.length) sheet.images = pictures.filter(p => p.r < rows && p.c < cols);
-  // A text link outside the sheet as read (beyond the HTML's limits) shows the text Excel kept.
-  const kept = shapes.filter(p => p.r < rows && p.c < cols).map(p => {
-    const {linkedText, ...shape} = p;
-    if (shape.textLink && C.cellRefProblem({rows, cols}, shape.textLink)) { delete shape.textLink; if (linkedText) shape.text = linkedText; }
-    return shape;
-  });
-  for (const p of kept) {
-    if (!p.shift) continue;
-    let left = p.x + p.shift[0], top = p.y + p.shift[1];
-    for (let c = 0; c < p.c; c++) left += C.width(sheet, c);
-    for (let r = 0; r < p.r; r++) top += C.height(sheet, r);
-    left = Math.max(0, left); top = Math.max(0, top); p.c = 0; p.r = 0;
-    while (p.c < cols - 1 && left >= C.width(sheet, p.c)) left -= C.width(sheet, p.c++);
-    while (p.r < rows - 1 && top >= C.height(sheet, p.r)) top -= C.height(sheet, p.r++);
-    p.x = Math.round(Math.min(20000, left)); p.y = Math.round(Math.min(20000, top)); delete p.shift;
+  // The drawing objects at the top are anchored to their cells (those past the sheet as read are left out), with their
+  // places in the cells as Excel anchors them. A text link to a cell past the sheet shows the text Excel kept; a
+  // connection to an object left out is dropped.
+  const keep = p => {
+    if (C.drawingKind(p) === 'group') { p.group.forEach(keep); return; }
+    if (C.drawingKind(p) !== 'shape') return;
+    const {linkedText} = p;
+    delete p.linkedText;
+    if (p.textLink && C.cellRefProblem({rows, cols}, p.textLink)) { delete p.textLink; if (linkedText) p.text = linkedText; }
+  };
+  const placed = [];
+  for (const {item, at} of drawings) {
+    if (at.r >= rows || at.c >= cols) continue;
+    keep(item);
+    let left = at.x + at.dx, top = at.y + at.dy;
+    for (let c = 0; c < at.c; c++) left += C.width(sheet, c);
+    for (let r = 0; r < at.r; r++) top += C.height(sheet, r);
+    left = Math.max(0, left); top = Math.max(0, top);
+    let c = 0, r = 0;
+    while (c < cols - 1 && left >= C.width(sheet, c)) left -= C.width(sheet, c++);
+    while (r < rows - 1 && top >= C.height(sheet, r)) top -= C.height(sheet, r++);
+    Object.assign(item, {r, c, x: Math.round(Math.min(20000, left)), y: Math.round(Math.min(20000, top))});
+    placed.push(item);
   }
-  if (kept.length) sheet.shapes = kept;
+  C.setDrawings(sheet, placed);
+  C.unlinkMissing(sheet);
   return {sheet, notes, view: out2, tabSelected: view?.attrs.tabSelected === '1'};
 }
 
 /** The pictures and the shapes of a sheet's drawing: {pictures, shapes}. */
-function readPictures(parts, book, rels, xml, sheetName, report, notes) {
-  const drawing = kid(xml, 'drawing'), out = [], shapes = [], none = {pictures: out, shapes};
-  if (!drawing) return none;
+/**
+ * The drawing objects of a sheet's drawing part, in their order (from the back): pictures, shapes and groups, each
+ * from an anchor. A group's objects are read with their places in its box, its scale (ext / chExt) made part of them;
+ * a connector's connections (stCxn, endCxn) name objects by their ids in the drawing, which become the page's ids.
+ * Returns [{item, at}]: the object, and its anchor: the cell (r, c), the offset (x, y) in px, and the move (dx, dy)
+ * from the anchor's corner to the object's box.
+ */
+function readDrawings(parts, book, rels, xml, sheetName, report, notes) {
+  const drawing = kid(xml, 'drawing'), out = [];
+  if (!drawing) return out;
   const target = rels[drawing.attrs['r:id']]?.target;
-  if (!target || !parts.has(target)) return none;
-  const dxml = parseXml(parts.get(target).toString('utf8')), drels = relationships(parts, target);
-  const skipped = {format: 0, small: 0, large: 0}, svgFallback = {count: 0, reason: ''};
-  let other = 0;
+  if (!target || !parts.has(target)) return out;
+  const dxml = parseXml(parts.get(target).toString('utf8'));
+  const ctx = {parts, book, drels: relationships(parts, target), sheetName, report, notes, skipped: {format: 0, small: 0, large: 0}, svgFallback: {count: 0, reason: ''},
+    other: 0, ids: new Map(), count: {shape: 0, pic: 0, group: 0}, links: []};
   for (const item of kids(dxml)) {
     // A drawing written for several versions of Office is wrapped in mc:AlternateContent; the first choice is the one shown.
     const anchor = local(item.name) === 'AlternateContent' ? kids(kid(item, 'Choice') || kid(item, 'Fallback'))[0] : item;
-    const kind = anchor ? local(anchor.name) : '';
-    if (!/Anchor$/.test(kind)) continue;
-    const pic = kid(anchor, 'pic'), sp = kid(anchor, 'sp') || kid(anchor, 'cxnSp');
-    if (!pic && sp) { const shape = readShape(anchor, sp, book, sheetName, report); if (shape) shapes.push({id: 'shape-' + (shapes.length + 1), ...shape}); else other++; continue; }
-    if (!pic) { other++; continue; }
-    const blip = kid(kid(pic, 'blipFill'), 'blip'), media = drels[blip?.attrs['r:embed']]?.target;
-    const ext = (media || '').replace(/^.*\./, '').toLowerCase(), type = {png: 'png', jpg: 'jpeg', jpeg: 'jpeg', gif: 'gif', webp: 'webp'}[ext];
-    // An SVG picture (Office 2016 and later) names a PNG in its blip, for programs that cannot show SVG, and the SVG in
-    // an extension of the blip. The SVG is taken as its text when the page can show it (core.js svgInfo), else the PNG.
-    const svgMedia = drels[kids(kid(blip, 'extLst'), 'ext').map(e => kid(e, 'svgBlip')).find(Boolean)?.attrs['r:embed']]?.target;
-    let svg = null;
-    if (svgMedia && parts.has(svgMedia)) {
-      const textOfSvg = parts.get(svgMedia).toString('utf8').replace(/^﻿/, ''), problem = C.svgInfo(textOfSvg).problem;
-      if (!problem) svg = textOfSvg;
-      else if (media && parts.has(media) && type) { svgFallback.count++; svgFallback.reason ||= problem; }
-    }
-    if (!svg && (!media || !parts.has(media) || !type)) { skipped.format++; continue; }
-    const from = kid(anchor, 'from'), num = (el, n) => +textOf(kid(el, n)) || 0;
-    const xfrm = kid(kid(pic, 'spPr'), 'xfrm'), size = kid(xfrm, 'ext') || kid(anchor, 'ext');
+    if (!anchor || !/Anchor$/.test(local(anchor.name))) continue;
+    const el = kids(anchor).find(e => ['pic', 'sp', 'cxnSp', 'grpSp'].includes(local(e.name)));
+    if (!el) { ctx.other++; continue; }
+    const obj = readObject(el, ctx, kid(anchor, 'ext'), true);
+    if (!obj) continue;
+    const from = kid(anchor, 'from'), num = (e, n) => +textOf(kid(e, n)) || 0;
     let r = 0, c = 0, x = 0, y = 0;
     if (from) { c = num(from, 'col'); r = num(from, 'row'); x = num(from, 'colOff') / EMU_PER_PX; y = num(from, 'rowOff') / EMU_PER_PX; }
     else { const pos = kid(anchor, 'pos'); x = +(pos?.attrs.x || 0) / EMU_PER_PX; y = +(pos?.attrs.y || 0) / EMU_PER_PX; }
-    const w = size ? +size.attrs.cx / EMU_PER_PX : 0, h = size ? +size.attrs.cy / EMU_PER_PX : 0;
-    if (!(w >= 4 && h >= 4)) { skipped.small++; continue; }
-    const source = svg === null ? media : svgMedia;
-    let asset = book.mediaAssets.get(source);
-    if (!asset) {
-      const data = svg ?? 'data:image/' + type + ';base64,' + parts.get(media).toString('base64');
-      if (data.length > 15e6) { skipped.large++; continue; }
-      asset = 'img-' + (book.mediaAssets.size + 1);
-      book.mediaAssets.set(source, asset);
-      book.assets[asset] = data;
-    }
-    if (kid(kid(pic, 'blipFill'), 'srcRect') && Object.keys(kid(kid(pic, 'blipFill'), 'srcRect').attrs).length) report.add(sheetName, 'crop', '画像の切り抜きは移せないので、元の画像全体を表示した');
-    if (xfrm?.attrs.rot && +xfrm.attrs.rot) report.add(sheetName, 'rotate', '画像の回転は移せない');
-    out.push({id: 'pic-' + (out.length + 1), asset, r, c, x: Math.round(Math.min(20000, x)), y: Math.round(Math.min(20000, y)), w: Math.round(Math.min(10000, w)), h: Math.round(Math.min(10000, h))});
+    // An object turned by about a quarter is anchored by the box it covers when turned (xlsx.cjs drawingXml); its own
+    // box has the same centre.
+    const {w, h} = obj.box, q = C.isQuarter(obj.item.rot);
+    out.push({item: obj.item, at: {r, c, x, y, dx: (q ? (h - w) / 2 : 0) + obj.shift[0], dy: (q ? (w - h) / 2 : 0) + obj.shift[1]}});
   }
+  for (const [p, key, id, site] of ctx.links) { const to = ctx.ids.get(id); if (to) p[key] = {id: to, site}; }
+  const {skipped, svgFallback} = ctx;
   const lost = {format: n => `画像 ${n} 個は、HTMLで扱えない形式（EMF・BMPなど）なので移せなかった`, small: n => `幅か高さが4px未満の画像 ${n} 個は移せなかった`,
     large: n => `HTMLに入れられる大きさ（15MB）を超える画像 ${n} 個は移せなかった`};
   for (const [kind, n] of Object.entries(skipped)) if (n) report.add(sheetName, 'pictures-' + kind, lost[kind](n));
   if (svgFallback.count) report.add(sheetName, 'pictures-svg', `SVG の画像 ${svgFallback.count} 個は、HTMLで使えないもの（${svgFallback.reason}）を含むので、` +
     'Excelが一緒に保存していた代わりの画像（PNG）を移した。図の中身は同じだが、拡大すると粗くなる');
   if (skipped.format + skipped.small + skipped.large) notes.sheet.push({item: 'pictures', reason: '移せない画像'});
-  if (other) { report.add(sheetName, 'shapes', `グラフ・グループ化した図形・フリーフォームなど ${other} 個は移せない`); }
-  return {pictures: out, shapes};
+  if (ctx.other) report.add(sheetName, 'shapes', `グラフ・フリーフォーム・インクなど ${ctx.other} 個は移せない`);
+  return out;
+}
+/** w, h (px), rot and flips of an xfrm; ext: the anchor's size, for an object without its own. */
+function placeOf(xfrm, ext) {
+  const size = kid(xfrm, 'ext') || ext, w = size ? +size.attrs.cx / EMU_PER_PX : 0, h = size ? +size.attrs.cy / EMU_PER_PX : 0;
+  const out = {w: Math.round(Math.min(10000, Math.max(0, w)) * 100) / 100, h: Math.round(Math.min(10000, Math.max(0, h)) * 100) / 100};
+  const rot = ((Math.round(+(xfrm?.attrs.rot || 0) / 600) / 100 % 360) + 360) % 360;
+  if (rot) out.rot = rot;
+  if (xfrm?.attrs.flipH === '1') out.flipH = true;
+  if (xfrm?.attrs.flipV === '1') out.flipV = true;
+  return out;
+}
+/**
+ * One object of the drawing: {item, box: {w, h} of its box, shift: from its box's corner to its item's place (a group
+ * whose objects do not fill its box)}, or null for what the page does not have (counted, told by readDrawings).
+ */
+function readObject(el, ctx, anchorExt, top = false) {
+  const kind = local(el.name), nv = kids(el).find(e => /^nv/.test(local(e.name))), cNvPr = kid(nv, 'cNvPr');
+  let obj = null;
+  if (kind === 'grpSp') obj = readGroup(el, ctx);
+  else if (kind === 'pic') obj = readPicture(el, ctx, anchorExt, top);
+  else {
+    const item = readShape(el, ctx.book, ctx.sheetName, ctx.report);
+    if (item) {
+      if (!kid(kid(el, 'spPr'), 'xfrm') && anchorExt) Object.assign(item, {w: +anchorExt.attrs.cx / EMU_PER_PX, h: +anchorExt.attrs.cy / EMU_PER_PX});
+      // At the top, sizes are whole px, as the page gives them; in a group they keep their parts (its scale is made part of them).
+      const box = {w: item.w, h: item.h};
+      if (top) { item.w = Math.round(item.w); item.h = Math.round(item.h); }
+      obj = {item: {id: 'shape-' + (++ctx.count.shape), ...item}, box, shift: [0, 0]};
+      if (kind === 'cxnSp') for (const [tag, key] of [['stCxn', 'from'], ['endCxn', 'to']]) {
+        const link = kid(kid(nv, 'cNvCxnSpPr'), tag);
+        if (link) ctx.links.push([obj.item, key, link.attrs.id, +link.attrs.idx || 0]);
+      }
+    } else ctx.other++;
+  }
+  if (obj && cNvPr?.attrs.id) ctx.ids.set(cNvPr.attrs.id, obj.item.id);
+  return obj;
+}
+// A group: its objects with their places from its child coordinates (chOff), scaled by its size against them (ext /
+// chExt). A group with fewer than two objects the page can have is taken apart.
+function readGroup(el, ctx) {
+  const xfrm = kid(kid(el, 'grpSpPr'), 'xfrm'), off = kid(xfrm, 'off'), ext = kid(xfrm, 'ext'), chOff = kid(xfrm, 'chOff') || off, chExt = kid(xfrm, 'chExt') || ext;
+  const E = v => +(v || 0) / EMU_PER_PX, items = [], id = 'group-' + (++ctx.count.group);
+  for (const child of kids(el)) {
+    if (!['pic', 'sp', 'cxnSp', 'grpSp'].includes(local(child.name))) continue;
+    const obj = readObject(child, ctx);
+    if (!obj) continue;
+    const at = kid(kid(child, local(child.name) === 'grpSp' ? 'grpSpPr' : 'spPr'), 'xfrm'), o = kid(at, 'off');
+    obj.item.x = E(o?.attrs.x) - E(chOff?.attrs.x) + obj.shift[0];
+    obj.item.y = E(o?.attrs.y) - E(chOff?.attrs.y) + obj.shift[1];
+    items.push(obj.item);
+  }
+  if (!items.length) return null;
+  const place = placeOf(xfrm), sx = E(chExt?.attrs.cx) ? E(ext?.attrs.cx) / E(chExt.attrs.cx) : 1, sy = E(chExt?.attrs.cy) ? E(ext?.attrs.cy) / E(chExt.attrs.cy) : 1;
+  const g = {id, group: items};
+  for (const c of items) { if (sx !== 1 || sy !== 1) C.scaleDrawing(c, sx, sy, 0, 0); else { c.x = Math.round(c.x * 100) / 100; c.y = Math.round(c.y * 100) / 100; } }
+  if (items.length < 2) {
+    // One object: it takes the group's place, turned and flipped as it is seen.
+    const c = items[0], v = C.SHAPES.compose(place, c), z = C.drawingSize(c), [cx, cy] = C.SHAPES.mat.apply(C.SHAPES.mat.box(0, 0, place.w, place.h, place.rot || 0, !!place.flipH, !!place.flipV), c.x + z.w / 2, c.y + z.h / 2);
+    for (const k of ['rot', 'flipH', 'flipV']) delete c[k];
+    if (v.rot) c.rot = Math.round(v.rot * 100) / 100;
+    if (v.flipH) c.flipH = true;
+    if (v.flipV) c.flipV = true;
+    delete c.x; delete c.y;
+    return {item: c, box: {w: z.w, h: z.h}, shift: [cx - z.w / 2, cy - z.h / 2]};
+  }
+  for (const k of ['rot', 'flipH', 'flipV']) if (place[k]) g[k] = place[k];
+  const u = C.drawingSize(g);
+  return {item: g, box: {w: place.w, h: place.h}, shift: [u.l, u.t]};
+}
+// A picture: an SVG (Office 2016 and later) or a PNG, JPEG, GIF or WebP, with its turn and flips.
+function readPicture(pic, ctx, anchorExt, top) {
+  const {parts, book, drels, skipped, svgFallback} = ctx;
+  const blip = kid(kid(pic, 'blipFill'), 'blip'), media = drels[blip?.attrs['r:embed']]?.target;
+  const ext = (media || '').replace(/^.*\./, '').toLowerCase(), type = {png: 'png', jpg: 'jpeg', jpeg: 'jpeg', gif: 'gif', webp: 'webp'}[ext];
+  // An SVG picture names a PNG in its blip, for programs that cannot show SVG, and the SVG in an extension of the blip.
+  // The SVG is taken as its text when the page can show it (core.js svgInfo), else the PNG.
+  const svgMedia = drels[kids(kid(blip, 'extLst'), 'ext').map(e => kid(e, 'svgBlip')).find(Boolean)?.attrs['r:embed']]?.target;
+  let svg = null;
+  if (svgMedia && parts.has(svgMedia)) {
+    const textOfSvg = parts.get(svgMedia).toString('utf8').replace(/^﻿/, ''), problem = C.svgInfo(textOfSvg).problem;
+    if (!problem) svg = textOfSvg;
+    else if (media && parts.has(media) && type) { svgFallback.count++; svgFallback.reason ||= problem; }
+  }
+  if (!svg && (!media || !parts.has(media) || !type)) { skipped.format++; return null; }
+  const spPr = kid(pic, 'spPr'), place = placeOf(kid(spPr, 'xfrm'), anchorExt);
+  if (!(place.w >= 4 && place.h >= 4)) { skipped.small++; return null; }
+  const source = svg === null ? media : svgMedia;
+  let asset = book.mediaAssets.get(source);
+  if (!asset) {
+    const data = svg ?? 'data:image/' + type + ';base64,' + parts.get(media).toString('base64');
+    if (data.length > 15e6) { skipped.large++; return null; }
+    asset = 'img-' + (book.mediaAssets.size + 1);
+    book.mediaAssets.set(source, asset);
+    book.assets[asset] = data;
+  }
+  const crop = kid(kid(pic, 'blipFill'), 'srcRect');
+  if (crop && Object.keys(crop.attrs).length) ctx.report.add(ctx.sheetName, 'crop', '画像の切り抜きは移せないので、元の画像全体を表示した');
+  if (kid(spPr, 'effectLst')?.children?.length || kid(spPr, 'ln')) ctx.report.add(ctx.sheetName, 'picture-look', '画像の枠線と効果は移せない');
+  const item = {id: 'pic-' + (++ctx.count.pic), asset, w: top ? Math.round(place.w) : place.w, h: top ? Math.round(place.h) : place.h};
+  for (const k of ['rot', 'flipH', 'flipV']) if (place[k]) item[k] = place[k];
+  return {item, box: {w: place.w, h: place.h}, shift: [0, 0]};
+}
+
+// 図形の効果: a shadow (as the nearest of Excel's presets, with what differs from it), a glow, soft edges, a reflection,
+// from the shape's effectLst or else the theme's effect style its effectRef names. 3-D (面取り, 3-D 回転) is not read.
+function readEffects(spPr, style, book, notes) {
+  const ref = kid(style, 'effectRef'), idx = +(ref?.attrs.idx || 0);
+  const list = kid(spPr, 'effectLst') || (!kid(spPr, 'effectDag') && idx > 0 ? kid(book.effectStyles?.[idx - 1], 'effectLst') : null), out = {};
+  if (kid(spPr, 'scene3d') || kid(spPr, 'sp3d')?.children?.length || kid(book.effectStyles?.[idx - 1], 'sp3d')?.children?.length) notes.add('面取りと3-D 回転は移せない');
+  if (!list) return out;
+  const pt = v => Math.round(+(v || 0) / 12700 * 100) / 100, deg = v => (((+(v || 0) / 60000) % 360) + 360) % 360, placeholder = drawingColor(kids(ref)[0], book)?.slice(1);
+  const color = el => { const c = kids(el).find(x => /Clr$/.test(local(x.name))), hex = drawingColor(c, book, placeholder), alpha = kid(c, 'alpha');
+    return hex ? {color: hex.toLowerCase(), transparency: alpha ? Math.round((1 - +alpha.attrs.val / 100000) * 100) / 100 : 0} : null; };
+  for (const e of kids(list)) {
+    const k = local(e.name), a = e.attrs;
+    if (k === 'outerShdw' || k === 'innerShdw') {
+      const c = color(e) || {color: '#000000', transparency: 0}, inner = k === 'innerShdw', sx = +(a.sx ?? 100000) / 1000, sy = +(a.sy ?? 100000) / 1000, kx = +(a.kx || 0) / 60000;
+      out.shadow = nearestShadow({inner, blur: pt(a.blurRad), distance: pt(a.dist), angle: deg(a.dir), sx, sy, kx, ...c}, notes);
+    } else if (k === 'glow') { const c = color(e); if (c && +a.rad > 0) out.glow = {color: c.color, size: Math.min(150, Math.max(0.5, pt(a.rad))), transparency: c.transparency}; }
+    else if (k === 'softEdge') { if (+a.rad > 0) out.softEdge = Math.min(100, Math.max(0.5, pt(a.rad))); }
+    else if (k === 'reflection') out.reflection = {transparency: Math.round((1 - +(a.stA ?? 100000) / 100000) * 100) / 100, size: Math.min(100, Math.max(1, +(a.endPos ?? 100000) / 1000)), distance: Math.min(100, pt(a.dist)), blur: Math.min(100, pt(a.blurRad))};
+    else notes.add('効果「' + k + '」は移せない');
+  }
+  return out;
+}
+// The preset of Excel's 影 gallery nearest a shadow read (kind, perspective or not, then direction), with the values
+// that differ from the preset's.
+function nearestShadow(v, notes) {
+  const S = C.SHAPES, perspective = !v.inner && (Math.abs(v.sy - v.sx) > 1 || Math.abs(v.kx) > 0.01), turn = (a, b) => Math.min(Math.abs(a - b), 360 - Math.abs(a - b));
+  let best = null, cost = Infinity;
+  for (const name of Object.keys(S.SHADOWS)) {
+    const p = S.shadowOf(name);
+    if ((p.kind === 'inner') !== v.inner || /^perspective/.test(name) !== perspective) continue;
+    const c = (p.distance && v.distance ? turn(p.angle, v.angle) / 45 : 0) + (!p.distance !== !v.distance ? 8 : 0) +
+      (perspective ? (Math.sign(p.sy) !== Math.sign(v.sy) ? 4 : 0) + (Math.sign(p.kx) !== Math.sign(v.kx) ? 2 : 0) + turn(p.angle, v.angle) / 90 : 0);
+    if (c < cost) { cost = c; best = name; }
+  }
+  const p = S.shadowOf(best), out = {preset: best}, near = (a, b) => Math.abs(a - b) < 0.011;
+  if (v.color !== p.color) out.color = v.color;
+  if (!near(v.transparency, p.transparency)) out.transparency = Math.min(1, Math.max(0, v.transparency));
+  if (!perspective && !near(v.sx, p.sx)) out.size = Math.min(200, Math.max(1, v.sx));
+  if (!near(v.blur, p.blur)) out.blur = Math.min(100, v.blur);
+  if (v.distance && !near(v.angle, p.angle)) out.angle = Math.round(v.angle * 10) / 10 % 360;
+  if (!near(v.distance, p.distance)) out.distance = Math.min(200, v.distance);
+  if (perspective && (!near(v.sy, p.sy) || !near(v.kx, p.kx))) notes.add('透視投影の影は、近い形の影にした');
+  return Object.keys(out).length > 1 ? out : best;
 }
 
 // Shapes. A colour of DrawingML: srgbClr, a theme colour (schemeClr), a system colour, with the changes written in it
@@ -791,26 +931,15 @@ function shapeFill(spPr, style, book, notes) {
   return !ref || +ref.attrs.idx === 0 ? 'none' : drawingColor(kids(ref)[0], book);
 }
 const SHAPE_ALIGN = {l: 'left', ctr: 'center', r: 'right', just: 'left', dist: 'center'}, SHAPE_ANCHOR = {t: 'top', ctr: 'middle', b: 'bottom', just: 'top', dist: 'middle'};
-/** A shape of the drawing (<xdr:sp> or <xdr:cxnSp>) as a shape of the page, or null when it has no preset form. */
-function readShape(anchor, sp, book, sheetName, report) {
+/** A shape of the drawing (<xdr:sp> or <xdr:cxnSp>) as a shape of the page (its place set by the caller), or null when it has no preset form. */
+function readShape(sp, book, sheetName, report) {
   const S = C.SHAPES, spPr = kid(sp, 'spPr'), geom = kid(spPr, 'prstGeom'), type = geom?.attrs.prst;
   if (!S.has(type)) return null;
   const notes = {add: m => report.add(sheetName, 'shape:' + m, '図形の' + m)};
-  const xfrm = kid(spPr, 'xfrm'), size = kid(xfrm, 'ext') || kid(anchor, 'ext'), from = kid(anchor, 'from'), num = (el, n) => +textOf(kid(el, n)) || 0;
-  const w = Math.min(10000, Math.max(0, size ? +size.attrs.cx / EMU_PER_PX : 0)), h = Math.min(10000, Math.max(0, size ? +size.attrs.cy / EMU_PER_PX : 0));
-  const rot = ((Math.round(+(xfrm?.attrs.rot || 0) / 60000) % 360) + 360) % 360;
-  let r = 0, c = 0, x = 0, y = 0;
-  if (from) { c = num(from, 'col'); r = num(from, 'row'); x = num(from, 'colOff') / EMU_PER_PX; y = num(from, 'rowOff') / EMU_PER_PX; }
-  else { const pos = kid(anchor, 'pos'); x = +(pos?.attrs.x || 0) / EMU_PER_PX; y = +(pos?.attrs.y || 0) / EMU_PER_PX; }
-  const out = {shape: type, r, c, x: Math.round(Math.min(20000, x)), y: Math.round(Math.min(20000, y)), w: Math.round(w), h: Math.round(h)};
-  // A shape turned by about a quarter is anchored by the box it covers when turned (xlsx.cjs shapeXml); its own box has
-  // the same centre. It is moved there once the sizes of the columns and rows are known (readSheet).
-  if (rot >= 45 && rot < 135 || rot >= 225 && rot < 315) out.shift = [(h - w) / 2, (w - h) / 2];
-  if (rot) out.rot = rot;
-  if (xfrm?.attrs.flipH === '1') out.flipH = true;
-  if (xfrm?.attrs.flipV === '1') out.flipV = true;
-  const names = S.adjustNames(type), adj = {};
-  for (const gd of kids(kid(geom, 'avLst'), 'gd')) { const m = /^val\s+(-?\d+)$/.exec(gd.attrs.fmla || ''); if (m && names.includes(gd.attrs.name)) adj[gd.attrs.name] = +m[1]; }
+  const out = {shape: type, ...placeOf(kid(spPr, 'xfrm'))};
+  // Only the values that differ from the shape's defaults are kept (Excel writes all of them once one is changed).
+  const names = S.adjustNames(type), defaults = S.adjustValues(type, {}), adj = {};
+  for (const gd of kids(kid(geom, 'avLst'), 'gd')) { const m = /^val\s+(-?\d+)$/.exec(gd.attrs.fmla || ''); if (m && names.includes(gd.attrs.name) && +m[1] !== defaults[gd.attrs.name]) adj[gd.attrs.name] = +m[1]; }
   if (Object.keys(adj).length) out.adj = adj;
   if (kid(kid(sp, 'nvSpPr'), 'cNvSpPr')?.attrs.txBox === '1') out.textbox = true;
   // The look: the shape's own fill, line and text, else what its style (the theme) gives.
@@ -821,6 +950,7 @@ function readShape(anchor, sp, book, sheetName, report) {
     : lnIdx ? drawingColor(kids(lnRef)[0], book) : 'none';
   const width = ln?.attrs.w !== undefined ? +ln.attrs.w : lnIdx ? (book.lineWidths[lnIdx - 1] ?? 12700) : 12700;
   look.lineWidth = Math.min(100, Math.max(0.25, Math.round(width / 12700 * 100) / 100));
+  Object.assign(look, readEffects(spPr, style, book, notes));
   const dash = kid(ln, 'prstDash')?.attrs.val;
   if (dash && C.SHAPES.DASHES[dash] !== undefined) look.lineDash = dash; else if (dash) notes.add('線の種類「' + dash + '」は移せないので、実線にした');
   for (const k of ['headEnd', 'tailEnd']) { const t = kid(ln, k)?.attrs.type; if (t && S.ENDS.includes(t)) look[k] = t; }
@@ -881,6 +1011,7 @@ function fromXlsx(buffer, {name = 'book.xlsx'} = {}) {
     const elements = kid(parseXml(parts.get(themePath).toString('utf8')), 'themeElements'), scheme = kid(elements, 'clrScheme');
     const widths = kids(kid(kid(elements, 'fmtScheme'), 'lnStyleLst'), 'ln').map(l => +l.attrs.w);
     if (widths.length && widths.every(v => v >= 0)) book.lineWidths = widths;
+    book.effectStyles = kids(kid(kid(elements, 'fmtScheme'), 'effectStyleLst'), 'effectStyle');
     const get = n => { const el = kids(kid(scheme, n))[0]; return el ? (local(el.name) === 'sysClr' ? SYSTEM_COLOR[el.attrs.val] || el.attrs.lastClr : el.attrs.val) : null; };
     const colors = ['lt1', 'dk1', 'lt2', 'dk2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6', 'hlink', 'folHlink'].map(get);
     book.theme = colors.map((c, i) => c && /^[0-9A-Fa-f]{6}$/.test(c) ? c.toUpperCase() : OFFICE_THEME[i]);

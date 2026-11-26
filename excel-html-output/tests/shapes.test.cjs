@@ -93,11 +93,12 @@ test('ブックの図形は、名前・位置・大きさ・回転・調整・�
   const ok = {id: 'a', shape: 'roundRect', r: 1, c: 1, x: 4, y: 5, w: 120, h: 60, rot: 30, flipH: true, adj: {adj: 30000}, text: '合計', s: {fill: '#ff0000', lineDash: 'dash', size: 14}};
   C.validate(make([ok]));
   const bad = [[{shape: 'square'}, /shape "square"/], [{r: 20}, /r・c/], [{w: -1}, /w・h/], [{rot: 360}, /rot/], [{adj: {adj9: 1}}, /adj\.adj9（この図形の調整は adj/],
-    [{s: {lineDash: 'dots'}}, /lineDash "dots"/], [{s: {fill: 'red'}}, /fill "red"/], [{s: {shadow: true}}, /未対応の項目 sheets\[0\]\.shapes\[0\]\.s\.shadow/],
+    [{s: {lineDash: 'dots'}}, /lineDash "dots"/], [{s: {fill: 'red'}}, /fill "red"/], [{s: {shadow: true}}, /s\.shadow true（影のプリセットの名前/],
+    [{s: {bevel: 'circle'}}, /未対応の項目 sheets\[0\]\.shapes\[0\]\.s\.bevel/],
     [{textLink: 'K1'}, /textLink "K1"/], [{shape: 'line', adj: undefined, text: 'x'}, /線 "line" には文字を書けない/], [{bind: {'1x': 'A1'}}, /bind の名前/], [{flipV: 'yes'}, /flipV/]];
   for (const [patch, message] of bad) assert.throws(() => C.validate(make([{...ok, ...patch}])), message, JSON.stringify(patch));
   assert.throws(() => C.validate({...make([ok]), sheets: [{...make([ok]).sheets[0], images: [{id: 'a', asset: 'x', r: 0, c: 0, x: 0, y: 0, w: 10, h: 10}]}], assets: {x: 'data:image/png;base64,iVBORw0KGgo='}}),
-    /id（空でない文字。同じシートの画像・図形と重ならない）/, '画像と図形の id は重ならない');
+    /id（空でない文字。同じシートの画像・図形・グループと重ならない）/, '画像と図形の id は重ならない');
 });
 
 test('図形の文字は、セルへのリンクならそのセルの表示、差し込みなら {{名前}} にセルの表示を入れる', () => {

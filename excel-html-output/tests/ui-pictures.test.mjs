@@ -95,7 +95,8 @@ test('選んだ画像の Ctrl+C は画像だけをコピーし、Ctrl+X は画�
   assert.equal(await x.status(), '画像を切り取りました');
 });
 
-test('矢印キーや Esc で画像の選択を外し、セルの選択に戻る', async t => {
+// Excel と同じく、選んだ画像は矢印キーで 1px ずつ動き、Esc で選択を外してセルの選択に戻る。
+test('選んだ画像は矢印キーで 1px ずつ動き、Esc で画像の選択を外してセルの選択に戻る', async t => {
   const x = await env.open(t, book);
   await pastePicture(x, 'C5');
   assert.equal(await x.evaluate(() => document.getElementById('selection').style.visibility), 'hidden', '画像を選んでいる間はセルの選択枠を隠す');
@@ -104,9 +105,14 @@ test('矢印キーや Esc で画像の選択を外し、セルの選択に戻る
   assert.equal(await x.evaluate(() => document.getElementById('selection').style.visibility), '');
   await x.click('#pictures .picture');
   assert.equal((await pictures(x))[0].picked, true, 'クリックで選び直せる');
+  const before = (await pictures(x))[0];
   await x.press('ArrowDown');
-  assert.equal((await pictures(x))[0].picked, false);
-  assert.equal(await x.nameBox(), 'C6');
+  await x.press('ArrowRight');
+  const after = (await pictures(x))[0];
+  assert.deepEqual([after.picked, after.left - before.left, after.top - before.top], [true, 1, 1], '矢印キーでは画像が動き、選んだまま');
+  assert.equal(await x.nameBox(), '図 1');
+  await x.press('Escape');
+  assert.equal(await x.nameBox(), 'C5', 'Esc でセルの選択に戻る');
 });
 
 test('クリップボードに表や文字があれば、画像が一緒でもセルとして貼る（Excelやウェブの表のコピー）', async t => {
@@ -188,6 +194,7 @@ test('SVGのファイルをコピーして Ctrl+V で貼ると、SVGの文字の
     await x.clickCell(addr);
     await x.pasteFile({content: svg});
     await x.waitFor(n => document.querySelectorAll('#pictures .picture').length === n, {message: '画像の表示'}, {C5: 1, C12: 2, C20: 3}[addr]);
+    assert.match(await x.status(), /画像を貼り付けました/);
     await x.press('Escape');
   }
   const {state, sheet} = await x.state();
@@ -195,7 +202,6 @@ test('SVGのファイルをコピーして Ctrl+V で貼ると、SVGの文字の
   assert.deepEqual(images.map(p => [p.w, p.h]), [[200, 50], [300, 60], [1000, 250]],
     'width が 200 なら高さは viewBox の形から 50（height は使わない）。width がなければ viewBox の大きさ。1000×1000 に収まるよう縮める');
   assert.deepEqual(images.map(p => state.workbook.assets[p.asset]), [sized, bare, large], 'data URL にせず、SVGの文字のまま持つ');
-  assert.match(await x.status(), /画像を貼り付けました/);
 });
 
 test('スクリプトやSVGの外への参照を含むSVG、XMLとして読めないSVGは貼り付けず、理由を知らせる', async t => {
