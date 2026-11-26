@@ -264,9 +264,14 @@ function sheetParts(w, s, index, ctx) {
       if (!rel) drawingRels.push(rel = ['rId' + (drawingRels.length + 1), REL + '/image', target]);
       return rel[0];
     }, pictures = s.images.map(p => {
-      const {file, svg} = ctx.media.file(p.asset);
+      // An SVG with a bind goes in with the values its cells show now: Excel has nothing that keeps it bound.
+      const data = w.assets?.[p.asset], bound = p.bind && C.isSvg(data) ? C.boundSvg(w, s, p, data, ctx.values) : undefined;
+      if (bound !== undefined) ctx.bound.push(p.id);
+      const {file, svg} = ctx.media.file(p.asset, bound);
       return {picture: p, rel: relOf(file), svgRel: svg ? relOf(svg) : null};
     });
+    if (ctx.bound.length) ctx.warnings.push(`シート「${s.name}」の画像 ${ctx.bound.join('・')}：SVGの差し込み（bind）は、書き出した時点のセルの表示で書いた。Excelでは、セルを変えても図の文字は変わらない`);
+    ctx.bound = [];
     const name = `xl/drawings/drawing${index + 1}.xml`, id = 'rId' + (relList.length + 1);
     relList.push([id, REL + '/drawing', `../drawings/drawing${index + 1}.xml`]);
     parts.push([name, drawingXml(s, pictures), TYPE.drawing], [`xl/drawings/_rels/drawing${index + 1}.xml.rels`, rels(drawingRels)]);
@@ -304,19 +309,21 @@ class Media {
     this.parts.push([`xl/media/${name}`, bytes]);
     return name;
   }
-  file(asset) {
-    if (!this.files.has(asset)) {
-      const data = this.assets[asset] || '';
+  // bound: the SVG with the values of its bind put in (one file for each such text, as pictures may show other values).
+  file(asset, bound) {
+    const key = bound === undefined ? asset : 'bound\u0000' + bound;
+    if (!this.files.has(key)) {
+      const data = bound ?? this.assets[asset] ?? '';
       if (C.isSvg(data)) {
         this.fallback ??= this.add('png', transparentPng());
-        this.files.set(asset, {file: this.fallback, svg: this.add('svg', Buffer.from(data, 'utf8'))});
+        this.files.set(key, {file: this.fallback, svg: this.add('svg', Buffer.from(data, 'utf8'))});
       } else {
         const m = /^data:image\/(png|jpeg|gif|webp);base64,(.*)$/.exec(data);
         if (!m) throw Error('画像の中身がありません: ' + asset);
-        this.files.set(asset, {file: this.add(m[1], Buffer.from(m[2], 'base64')), svg: null});
+        this.files.set(key, {file: this.add(m[1], Buffer.from(m[2], 'base64')), svg: null});
       }
     }
-    return this.files.get(asset);
+    return this.files.get(key);
   }
 }
 
@@ -365,7 +372,7 @@ function zip(files) {
 function toXlsx(w) {
   C.validate(w);
   const styles = new Styles(), strings = new Strings(), media = new Media(w.assets), warnings = [];
-  const ctx = {styles, strings, media, warnings, values: new Map()};
+  const ctx = {styles, strings, media, warnings, values: new Map(), bound: []};
   const sheetFiles = w.sheets.map((s, i) => sheetParts(w, s, i, ctx));
   const n = w.sheets.length, active = Math.max(0, w.sheets.findIndex(s => s.id === w.activeSheet));
   const workbook = HEAD + `<workbook xmlns="${MAIN}" xmlns:r="${REL}"><bookViews><workbookView${active ? ` activeTab="${active}"` : ''}/></bookViews><sheets>` +

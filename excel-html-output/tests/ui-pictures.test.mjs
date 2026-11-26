@@ -235,3 +235,39 @@ test('SVGの画像を選んで Ctrl+C を押すと、シート上の大きさ（
   assert.deepEqual(png.color, [33, 115, 70, 255], 'SVGの塗り（#217346）が描かれている');
   assert.equal(await x.status(), '画像をコピーしました');
 });
+
+// SVGの差し込み（bind）：SVG の文字の {{名前}} に、画像の bind で結んだ同じシートのセルの表示を入れて描く。bind を書くのは AI だけ。
+const boundSvgText = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 40"><text x="4" y="24" font-size="14">合計 {{total}} 分</text></svg>';
+/** The text the first picture's SVG shows (the SVG of its <img>, with the values put in). */
+const pictureText = x => x.evaluate(() => {
+  const src = document.querySelector('#pictures .picture img').src, svg = decodeURIComponent(src.slice(src.indexOf(',') + 1));
+  return svg.match(/<text[^>]*>([^<]*)<\/text>/)[1];
+});
+const boundBook = () => { const b = svgBook(boundSvgText, {w: 160, h: 40, bind: {total: 'E10'}}); b.sheets[0].cells.E10 = {t: 'n', v: 85}; return b; };
+
+test('bind で結んだセルの表示が SVG の {{名前}} に入り、セルを直すと図の文字も変わり、元に戻すと戻る。SVG そのものは {{名前}} のまま', async t => {
+  const x = await env.open(t, boundBook());
+  assert.equal(await pictureText(x), '合計 85 分');
+  await x.enter('E10', '90');
+  assert.equal(await pictureText(x), '合計 90 分', 'セルを直すと、図の中の数も変わる');
+  await x.press('Control+z');
+  assert.equal(await pictureText(x), '合計 85 分');
+  const {state, sheet} = await x.state();
+  assert.equal(state.workbook.assets.flow, boundSvgText, '「AIに渡す」には、{{total}} のままの SVG');
+  assert.deepEqual(sheet('main').images[0].bind, {total: 'E10'});
+});
+
+test('行を挿入すると bind の番地も数式と同じくずれ、結んだセルの行を削除すると #REF! と表示する', async t => {
+  const x = await env.open(t, boundBook());
+  await x.clickCell('A3');
+  await x.action('insert-row');
+  assert.deepEqual((await x.state()).sheet('main').images[0].bind, {total: 'E11'}, 'E10 は E11 に');
+  assert.equal(await pictureText(x), '合計 85 分', '番地がずれても同じセルを表示する');
+  await x.clickCell('A11');
+  await x.action('delete-row');
+  await x.answer('ok');
+  assert.deepEqual((await x.state()).sheet('main').images[0].bind, {total: '#REF!'});
+  assert.equal(await pictureText(x), '合計 #REF! 分');
+  await x.press('Control+z');
+  assert.equal(await pictureText(x), '合計 85 分', '元に戻すと、結び付きも戻る');
+});

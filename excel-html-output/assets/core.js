@@ -29,7 +29,7 @@
   const FIELDS={book:['schema','id','revision','title','activeSheet','defaultStyle','view','assets','sheets'],
     sheet:['id','name','rows','cols','cells','merges','colWidths','rowHeights','freeze','gridlines','images','defaultStyle'],
     cell:['t','v','f','s','link'],view:['zoom','active','selection','scrollTop','scrollLeft'],freeze:['rows','cols'],
-    range:['r1','c1','r2','c2'],image:['id','asset','r','c','x','y','w','h']};
+    range:['r1','c1','r2','c2'],image:['id','asset','r','c','x','y','w','h','bind']};
   const clone = value => JSON.parse(JSON.stringify(value));
   // A key of the object itself: toString or constructor, which every object has, are not style keys.
   const own = (o,k) => Object.prototype.hasOwnProperty.call(o,k);
@@ -172,6 +172,36 @@
     if(!root)return fail('<svg> がない');
     return out;
   }
+  // A text of an SVG with fn applied to each run of text between its tags (not to tags and their attributes, comments,
+  // CDATA, processing instructions, or what a <style> holds). A checked SVG (svgInfo) only.
+  function mapSvgText(svg,fn){
+    let out='',i=0,style=false;
+    while(i<svg.length){
+      const lt=svg.indexOf('<',i),text=svg.slice(i,lt<0?svg.length:lt);out+=style?text:fn(text);if(lt<0)break;i=lt;
+      let end;
+      if(svg.startsWith('<!--',i))end=svg.indexOf('-->',i+4)+3;
+      else if(svg.startsWith('<![CDATA[',i))end=svg.indexOf(']]>',i+9)+3;
+      else if(svg.startsWith('<?',i))end=svg.indexOf('?>',i+2)+2;
+      else{let j=i+1,q='';for(;j<svg.length;j++){const ch=svg[j];if(q){if(ch===q)q='';}else if(ch==='"'||ch==="'")q=ch;else if(ch==='>')break;}end=j+1;
+        const m=/^<(\/?)(?:[A-Za-z_][-\w.]*:)?style[\s/>]/.exec(svg.slice(i,i+40));if(m)style=!m[1]&&svg[j-1]!=='/';}
+      if(end<=i){out+=svg.slice(i);break;}
+      out+=svg.slice(i,end);i=end;
+    }
+    return out;
+  }
+  // A picture of an SVG can show values of cells: {{name}} in the text of the SVG stands for what the cell bound to name
+  // shows (the picture's bind: {"total": "E10"}, a cell of the same sheet), formatted as in the cell. The SVG itself does
+  // not change: the values are put in when it is drawn, so that one SVG can serve pictures bound to other cells, undo
+  // keeps working, and the state text keeps the {{name}}. A bound cell deleted with its row or column is "#REF!".
+  // Only text is filled in, not attributes or styles. Only Claude writes a bind (in the book); the page offers no way to.
+  const BIND_NAME=/^[A-Za-z_][A-Za-z0-9_]*$/,BIND=/\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
+  function bindText(w,s,ref,cache=new Map()){if(ref==='#REF!')return '#REF!';const [r,c]=coord(ref);return display(calculate(w,s,r,c,new Set(),cache),style(w,s,get(s,r,c)).numFmt);}
+  function boundSvg(w,s,p,svg,cache=new Map()){
+    if(!p.bind||!isSvg(svg))return svg;
+    return mapSvgText(svg,t=>t.replace(BIND,(m,name)=>own(p.bind,name)?esc(bindText(w,s,p.bind[name],cache)):m));
+  }
+  // The {{name}} written in the text of an SVG (svgBindNames), to tell names that have no bind and binds no name uses.
+  function svgBindNames(svg){const names=new Set();mapSvgText(svg,t=>{for(const m of t.matchAll(BIND))names.add(m[1]);return t;});return [...names];}
   // What is wrong with the data of a picture ('' when nothing): a png / jpeg / gif / webp data URL, or the text of an SVG.
   function pictureProblem(v){
     if(typeof v!=='string'||!v)return 'png / jpeg / gif / webp の data URL か、SVG の文字';
@@ -265,6 +295,13 @@
           seen.add(p.id);
           fields('image',p,at+'images['+pi+'].');
           if(!assetsDetached&&!(w.assets&&Object.prototype.hasOwnProperty.call(w.assets,p.asset))) fail('画像の中身がありません '+p.id);
+          if(p.bind!==undefined){const where=at+'images['+pi+'].bind';
+            if(!p.bind||typeof p.bind!=='object'||Array.isArray(p.bind))fail(where+'（{"名前": "番地"} のオブジェクト）');
+            for(const [name,ref] of Object.entries(p.bind)){
+              if(!BIND_NAME.test(name))fail(where+' の名前 '+JSON.stringify(name)+'（英字か _ で始まる英数字と _。SVG の中では {{'+'名前}} と書く）');
+              if(ref==='#REF!')continue;let rc=null;try{rc=coord(ref);}catch(e){}
+              if(typeof ref!=='string'||!rc||ref!==addr(...rc)||rc[0]>=s.rows||rc[1]>=s.cols)fail(where+'.'+name+' '+JSON.stringify(ref)+'（同じシートのセルの番地。例 "E10"。シートは'+s.rows+'行・'+s.cols+'列）');}
+            if(!assetsDetached&&!isSvg(w.assets[p.asset]))fail(where+'（bind は SVG の画像にだけ書ける）');}
         }
       }
     }
@@ -425,11 +462,16 @@
   //   errors: the other #NAME? and #REF! formulas (INDEX beyond its range, =#REF!), errors in Excel too;
   //   textFormulas: formulas in cells formatted as text, which become text once edited;
   //   svgShapes: SVG pictures shown in a box of another shape than their viewBox: the browser keeps the shape and leaves
-  //     margins (preserveAspectRatio), while Excel stretches the picture to the box (desktop Excel 16.0).
+  //     margins (preserveAspectRatio), while Excel stretches the picture to the box (desktop Excel 16.0);
+  //   svgBinds: {{name}} in an SVG without a bind of the picture, binds no {{name}} uses, and bound cells deleted.
   function cautions(w) {
-    const limits=[],unreadable=[],uncomputable=[],dependent=[],errors=[],textFormulas=[],svgShapes=[],count=n=>n.toLocaleString('en-US');
+    const limits=[],unreadable=[],uncomputable=[],dependent=[],errors=[],textFormulas=[],svgShapes=[],svgBinds=[],count=n=>n.toLocaleString('en-US');
     for(const s of w.sheets)for(const p of s.images||[]){const v=w.assets?.[p.asset];if(!isSvg(v))continue;const box=svgInfo(v).viewBox;
-      if(box&&Math.abs(p.w/p.h-box[2]/box[3])>box[2]/box[3]*0.02)svgShapes.push(s.name+'!'+p.id+'（w×h が '+p.w+'×'+p.h+'、viewBox の幅×高さが '+box[2]+'×'+box[3]+'）');}
+      if(box&&Math.abs(p.w/p.h-box[2]/box[3])>box[2]/box[3]*0.02)svgShapes.push(s.name+'!'+p.id+'（w×h が '+p.w+'×'+p.h+'、viewBox の幅×高さが '+box[2]+'×'+box[3]+'）');
+      const names=svgBindNames(v),bound=Object.keys(p.bind||{});
+      for(const n of names)if(!bound.includes(n))svgBinds.push(s.name+'!'+p.id+' の {{'+n+'}}（bind にないので、{{'+n+'}} のまま表示される）');
+      for(const n of bound)if(!names.includes(n))svgBinds.push(s.name+'!'+p.id+' の bind の '+n+'（SVG の文字の中に {{'+n+'}} がない）');
+      for(const [n,ref] of Object.entries(p.bind||{}))if(ref==='#REF!')svgBinds.push(s.name+'!'+p.id+' の bind の '+n+'（結んだセルが削除されたので #REF! と表示される）');}
     const walk=(node,fn)=>{if(!node||typeof node!=='object')return;fn(node);for(const k of ['x','l','r'])walk(node[k],fn);if(node.args)for(const x of node.args)walk(x,fn);};
     const area=n=>range(n.b?n.a+':'+n.b:n.a);
     for(const s of w.sheets){
@@ -461,7 +503,7 @@
         else if(v==='#NAME?'||v==='#REF!') (refs.some(n=>readsError(n,v))?dependent:errors).push(at+' '+v);
       }
     }
-    return {limits,unreadable,uncomputable,dependent,errors,textFormulas,svgShapes};
+    return {limits,unreadable,uncomputable,dependent,errors,textFormulas,svgShapes,svgBinds};
   }
   // Excel's Find (検索), as measured on desktop Excel 2021 with Range.Find and FindNext, which 「次を検索」 uses.
   // The text of a cell it looks in (lookIn): 'formulas' (検索対象「数式」, the default) is the text of Excel's formula
@@ -904,5 +946,5 @@
   }
   return {SCHEMA,SIZE_LIMITS,FORMATS,MSO_FORMAT,BORDER_XL,DEFAULT,FONT_ALIAS,CHOICES,CELL_TYPES,FUNCTIONS,FIELDS,stateText,readStateText,selectionArea,splitsMerge,xlCss,excelWouldConvert,blockFormula,generalAlign,
     fontCharset,cssUnescape,parseDecls,parseRules,cssHex,formatFromMso,borderFromCss,styleFromDecls,valueFromDisplay,clone,esc,colName,addr,coord,rect,range,within,overlap,same,each,get,style,mergeAt,expanded,validate,expand,cautions,borderConflicts,width,height,infer,raw,isErr,calculate,evalFormula,display,css,mapRefs,sheetName,shiftFormula,rangeData,clipboard,markdown,parseTSV,paste,
-    isSvg,pictureSrc,svgInfo,pictureProblem,findText,findMatcher,findCells,findNext,replaceText,replaceCell};
+    isSvg,pictureSrc,svgInfo,pictureProblem,findText,findMatcher,findCells,findNext,replaceText,replaceCell,mapSvgText,bindText,boundSvg,svgBindNames};
 });

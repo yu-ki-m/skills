@@ -150,6 +150,7 @@ test('validate refuses fields the book does not have, at every level, and says w
 test('validate accepts a book that uses every listed field',()=>{const w=pictureBook(),s=w.sheets[0];
   Object.assign(w,{defaultStyle:{size:10},view:{zoom:110,active:[1,1],selection:{r1:1,c1:1,r2:2,c2:2},scrollTop:0,scrollLeft:0}});
   Object.assign(s,{gridlines:false,defaultStyle:{fill:'#fff2cc'},cells:{A1:{t:'s',v:'x',s:{bold:true},link:'https://example.com/'},A2:{t:'n',v:1},A3:{t:'b',v:true},B1:{t:'f',f:'=A2'}}});
+  w.assets.a='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text>{{v}}</text></svg>';s.images[0].bind={v:'A2'};
   const used={book:w,sheet:s,cell:{...s.cells.A1,...s.cells.B1},view:w.view,freeze:s.freeze,range:s.merges[0],image:s.images[0]};
   assert.deepEqual(Object.keys(C.FIELDS).sort(),Object.keys(used).sort());
   for(const [kind,list] of Object.entries(C.FIELDS))assert.deepEqual(Object.keys(used[kind]).sort(),[...list].sort(),kind+': the book uses every field');
@@ -491,4 +492,27 @@ test('a replaced cell is its formula bar text typed in again: numbers, dates and
   assert.deepEqual(at({t:'f',f:'=SUM(1,2)'},')',''),{invalid:true},'読めない式になる置換はしない（Excelもセルを変えない）');
   assert.deepEqual(at({t:'s',v:'ab'},'a','=1+1'),{invalid:true});
   assert.equal(at({t:'s',v:'abc'},'x','y'),null);
+});
+// SVGの差し込み：SVG の文字の中の {{名前}} を、画像の bind で結んだ同じシートのセルの表示に置き換えて描く。SVG そのものは変えない。
+test('an SVG picture with a bind shows what its cells show in place of {{name}}, in text only, escaped',()=>{
+  const svg=`<svg ${SVG_NS} viewBox="0 0 200 60"><title>合計 {{total}}</title><style>.a{fill:#c00} /* {{total}} */</style>`+
+    `<text class="a" aria-label="{{total}}">合計 {{ total }} 分（{{who}}・{{none}}）</text><!-- {{total}} --></svg>`;
+  const w=make();w.assets={g:svg};const s=w.sheets[0];
+  s.cells={E2:{t:'n',v:85000,s:{numFmt:'#,##0'}},B2:{t:'s',v:'佐藤 <リーダー> & \'A\''},E3:{t:'f',f:'=E2/1000'}};
+  s.images=[{id:'p',asset:'g',r:0,c:0,x:0,y:0,w:200,h:60,bind:{total:'E2',who:'B2',per:'E3',gone:'#REF!'}}];
+  assert.doesNotThrow(()=>C.validate(w));
+  const out=C.boundSvg(w,s,s.images[0],svg);
+  assert.equal(out,`<svg ${SVG_NS} viewBox="0 0 200 60"><title>合計 85,000</title><style>.a{fill:#c00} /* {{total}} */</style>`+
+    `<text class="a" aria-label="{{total}}">合計 85,000 分（佐藤 &lt;リーダー&gt; &amp; &#39;A&#39;・{{none}}）</text><!-- {{total}} --></svg>`,
+    'セルの表示（表示形式つき）を文字の所にだけ入れ、属性・スタイル・コメントは変えない。bind にない名前はそのまま');
+  assert.equal(C.svgInfo(out).problem,'','差し込んだ後も正しいSVG');
+  assert.deepEqual(C.svgBindNames(svg),['total','who','none']);
+  assert.equal(C.bindText(w,s,'#REF!'),'#REF!');
+  assert.deepEqual(C.cautions(w).svgBinds,['Sheet1!p の {{none}}（bind にないので、{{none}} のまま表示される）','Sheet1!p の bind の per（SVG の文字の中に {{per}} がない）',
+    'Sheet1!p の bind の gone（SVG の文字の中に {{gone}} がない）','Sheet1!p の bind の gone（結んだセルが削除されたので #REF! と表示される）']);
+  for(const [bind,message] of [[{total:'e2'},/bind\.total "e2"（同じシートのセルの番地/],[{total:'Z99'},/bind\.total "Z99"/],[{'1x':'A1'},/bind の名前 "1x"/],[[],/bind（\{"名前": "番地"\} のオブジェクト）/]]){
+    const v=C.clone(w);v.sheets[0].images[0].bind=bind;assert.throws(()=>C.validate(v),message,JSON.stringify(bind));}
+  const png=C.clone(w);png.assets.g='data:image/png;base64,iVBORw0KGgo=';
+  assert.throws(()=>C.validate(png),/bind は SVG の画像にだけ書ける/);
+  assert.doesNotThrow(()=>C.validate(png,{assetsDetached:true}),'編集中（画像の中身を外に持つ間）は、中身の種類までは調べない');
 });

@@ -270,3 +270,18 @@ test('SVGの画像のブックは、SVGの文字のままHTMLに入れ、使え�
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stderr, /^注意: SVGの画像の縦横の比が、SVGの viewBox の比と違います: Sheet1!flow-pic（w×h が 200×200、viewBox の幅×高さが 200×100）。.*w と h の比を viewBox の幅と高さの比に合わせてください。$/m);
 });
+
+test('SVGの差し込み（bind）が同じシートのセルを指していなければ止まり、bind のない {{名前}} と使われない bind は注意で知らせる', () => {
+  const folder = newFolder('svg-bind'), json = join(folder, 'b.json');
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 40"><text x="4" y="24">合計 {{total}}（{{who}}）</text></svg>';
+  const book = bind => blankBook({assets: {g: svg}, sheet: {cells: {E2: {t: 'n', v: 85}}, images: [{id: 'fig', asset: 'g', r: 3, c: 1, x: 0, y: 0, w: 200, h: 40, bind}]}});
+  writeFileSync(json, JSON.stringify(book({total: 'Z99'})), 'utf8');
+  let result = runBuild(['--input', json, '--output', join(folder, 'bad.html')]);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /ブック形式エラー: sheets\[0\]\.images\[0\]\.bind\.total "Z99"（同じシートのセルの番地。例 "E10"。シートは30行・12列）/);
+  writeFileSync(json, JSON.stringify(book({total: 'E2', unused: 'A1'})), 'utf8');
+  result = runBuild(['--input', json, '--output', join(folder, 'b.html')]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /^注意: SVGの画像の差し込み（\{\{名前\}\} と bind）に、結び付いていない所があります: Sheet1!fig の \{\{who\}\}（bind にないので、\{\{who\}\} のまま表示される）、Sheet1!fig の bind の unused（SVG の文字の中に \{\{unused\}\} がない）。/m);
+  assert.deepEqual(embeddedBook(join(folder, 'b.html')).sheets[0].images[0].bind, {total: 'E2', unused: 'A1'}, 'bind はそのまま埋め込む');
+});

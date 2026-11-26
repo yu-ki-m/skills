@@ -292,6 +292,14 @@ const SAMPLES = [
       assert.deepEqual({anchor: p.anchor, from: p.from, ext: p.ext, bytes: p.bytes.toString('base64')},
         {anchor: 'oneCellAnchor', from: {col: 2, colOff: 10 * EMU, row: 5, rowOff: 6 * EMU}, ext: {cx: 90 * EMU, cy: 40 * EMU}, bytes: PNG.split(',')[1]}); },
     back: w => { assert.deepEqual(w.sheets[0].images, [{id: 'pic-1', asset: 'img-1', r: 5, c: 2, x: 10, y: 6, w: 90, h: 40}]); assert.equal(w.assets['img-1'], PNG); }},
+  // A bind keeps the text of an SVG bound to cells in the page. Excel has nothing like it: the SVG goes in with what the
+  // cells show when the file is written (and that is told), and the picture read back is an SVG without a bind.
+  {name: 'SVGの差し込み（bind。書き出した時点のセルの表示で書く）', covers: ['image.bind'],
+    book: () => bookOf({E2: {t: 'n', v: 85000, s: {numFmt: '#,##0'}}}, {assets: {g: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><text>合計 {{total}}</text></svg>'},
+      sheet: {images: [{id: 'p', asset: 'g', r: 3, c: 1, x: 0, y: 0, w: 120, h: 40, bind: {total: 'E2'}}]}}),
+    warnings: ['シート「Sheet1」の画像 p：SVGの差し込み（bind）は、書き出した時点のセルの表示で書いた。Excelでは、セルを変えても図の文字は変わらない'],
+    excel: x => assert.equal(x.sheets[0].pictures[0].svg.text, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><text>合計 85,000</text></svg>'),
+    back: w => { const [p] = w.sheets[0].images; assert.equal(p.bind, undefined); assert.equal(w.assets[p.asset], '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><text>合計 85,000</text></svg>'); }},
   {name: '倍率', covers: ['book.view', 'view.zoom'],
     book: () => bookOf({A1: {t: 's', v: 'x'}}, {view: {zoom: 120}}),
     excel: x => assert.equal(x.sheets[0].view.zoomScale, 120),
@@ -321,7 +329,7 @@ for (const sample of SAMPLES) {
     const w = sample.book();
     Core.validate(w);
     const {bytes, warnings} = toXlsx(w);
-    assert.deepEqual(warnings, [], '書き出しの知らせ');
+    assert.deepEqual(warnings, sample.warnings || [], '書き出しの知らせ（移せない所は、その知らせだけ）');
     sample.excel(readXlsx(bytes), w);
     const read = fromXlsx(bytes);
     assert.deepEqual(read.warnings, [], '読み込みの知らせ');
