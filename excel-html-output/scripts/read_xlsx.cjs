@@ -496,14 +496,14 @@ function readSheet(parts, book, info, index, report) {
 
   // The area: what has content decides the limit; cells that only carry a format may be cut at the limit.
   let lastRow = -1, lastCol = -1, styledRow = -1, styledCol = -1;
-  const pictures = readPictures(parts, book, rels, xml, name, report, notes);
+  const {pictures, shapes} = readPictures(parts, book, rels, xml, name, report, notes);
   for (const [, cell] of cells) {
     const content = cell.formula || cell.value && !(cell.value.t === 's' && cell.value.v === '');
     if (content) { lastRow = Math.max(lastRow, cell.r); lastCol = Math.max(lastCol, cell.c); }
     else if (cell.xf) { styledRow = Math.max(styledRow, cell.r); styledCol = Math.max(styledCol, cell.c); }
   }
   for (const m of merges) { lastRow = Math.max(lastRow, m.r2); lastCol = Math.max(lastCol, m.c2); }
-  for (const p of pictures) { lastRow = Math.max(lastRow, p.r); lastCol = Math.max(lastCol, p.c); }
+  for (const p of [...pictures, ...shapes]) { lastRow = Math.max(lastRow, p.r); lastCol = Math.max(lastCol, p.c); }
   for (const a of links.keys()) { const [r, c] = C.coord(a); lastRow = Math.max(lastRow, r); lastCol = Math.max(lastCol, c); }
   if (lastRow >= LIMIT.rows || lastCol >= LIMIT.cols) return {tooLarge: {name, rows: lastRow + 1, cols: lastCol + 1}};
   const rows = Math.min(LIMIT.rows, Math.max(30, lastRow + 21, styledRow + 1, refRow + 1));
@@ -670,14 +670,32 @@ function readSheet(parts, book, info, index, report) {
   if (freeze && (freeze.rows || freeze.cols)) sheet.freeze = freeze;
   if (view?.attrs.showGridLines === '0' || view?.attrs.showGridLines === 'false') sheet.gridlines = false;
   if (pictures.length) sheet.images = pictures.filter(p => p.r < rows && p.c < cols);
+  // A text link outside the sheet as read (beyond the HTML's limits) shows the text Excel kept.
+  const kept = shapes.filter(p => p.r < rows && p.c < cols).map(p => {
+    const {linkedText, ...shape} = p;
+    if (shape.textLink && C.cellRefProblem({rows, cols}, shape.textLink)) { delete shape.textLink; if (linkedText) shape.text = linkedText; }
+    return shape;
+  });
+  for (const p of kept) {
+    if (!p.shift) continue;
+    let left = p.x + p.shift[0], top = p.y + p.shift[1];
+    for (let c = 0; c < p.c; c++) left += C.width(sheet, c);
+    for (let r = 0; r < p.r; r++) top += C.height(sheet, r);
+    left = Math.max(0, left); top = Math.max(0, top); p.c = 0; p.r = 0;
+    while (p.c < cols - 1 && left >= C.width(sheet, p.c)) left -= C.width(sheet, p.c++);
+    while (p.r < rows - 1 && top >= C.height(sheet, p.r)) top -= C.height(sheet, p.r++);
+    p.x = Math.round(Math.min(20000, left)); p.y = Math.round(Math.min(20000, top)); delete p.shift;
+  }
+  if (kept.length) sheet.shapes = kept;
   return {sheet, notes, view: out2, tabSelected: view?.attrs.tabSelected === '1'};
 }
 
+/** The pictures and the shapes of a sheet's drawing: {pictures, shapes}. */
 function readPictures(parts, book, rels, xml, sheetName, report, notes) {
-  const drawing = kid(xml, 'drawing'), out = [];
-  if (!drawing) return out;
+  const drawing = kid(xml, 'drawing'), out = [], shapes = [], none = {pictures: out, shapes};
+  if (!drawing) return none;
   const target = rels[drawing.attrs['r:id']]?.target;
-  if (!target || !parts.has(target)) return out;
+  if (!target || !parts.has(target)) return none;
   const dxml = parseXml(parts.get(target).toString('utf8')), drels = relationships(parts, target);
   const skipped = {format: 0, small: 0, large: 0}, svgFallback = {count: 0, reason: ''};
   let other = 0;
@@ -686,7 +704,8 @@ function readPictures(parts, book, rels, xml, sheetName, report, notes) {
     const anchor = local(item.name) === 'AlternateContent' ? kids(kid(item, 'Choice') || kid(item, 'Fallback'))[0] : item;
     const kind = anchor ? local(anchor.name) : '';
     if (!/Anchor$/.test(kind)) continue;
-    const pic = kid(anchor, 'pic');
+    const pic = kid(anchor, 'pic'), sp = kid(anchor, 'sp') || kid(anchor, 'cxnSp');
+    if (!pic && sp) { const shape = readShape(anchor, sp, book, sheetName, report); if (shape) shapes.push({id: 'shape-' + (shapes.length + 1), ...shape}); else other++; continue; }
     if (!pic) { other++; continue; }
     const blip = kid(kid(pic, 'blipFill'), 'blip'), media = drels[blip?.attrs['r:embed']]?.target;
     const ext = (media || '').replace(/^.*\./, '').toLowerCase(), type = {png: 'png', jpg: 'jpeg', jpeg: 'jpeg', gif: 'gif', webp: 'webp'}[ext];
@@ -726,7 +745,118 @@ function readPictures(parts, book, rels, xml, sheetName, report, notes) {
   if (svgFallback.count) report.add(sheetName, 'pictures-svg', `SVG の画像 ${svgFallback.count} 個は、HTMLで使えないもの（${svgFallback.reason}）を含むので、` +
     'Excelが一緒に保存していた代わりの画像（PNG）を移した。図の中身は同じだが、拡大すると粗くなる');
   if (skipped.format + skipped.small + skipped.large) notes.sheet.push({item: 'pictures', reason: '移せない画像'});
-  if (other) { report.add(sheetName, 'shapes', `図形・グラフなど ${other} 個は移せない`); }
+  if (other) { report.add(sheetName, 'shapes', `グラフ・グループ化した図形・フリーフォームなど ${other} 個は移せない`); }
+  return {pictures: out, shapes};
+}
+
+// Shapes. A colour of DrawingML: srgbClr, a theme colour (schemeClr), a system colour, with the changes written in it
+// (lumMod and lumOff in HSL, as theme colours' lighter and darker shades are written; shade and tint in linear RGB, as
+// Excel draws them: accent1 #4472C4 with shade 15% is the #172C51 of a new shape's line, measured).
+const SCHEME = {lt1: 0, bg1: 0, dk1: 1, tx1: 1, lt2: 2, bg2: 2, dk2: 3, tx2: 3, accent1: 4, accent2: 5, accent3: 6, accent4: 7, accent5: 8, accent6: 9, hlink: 10, folHlink: 11};
+const PRESET_COLOR = {black: '000000', white: 'FFFFFF', red: 'FF0000', green: '008000', blue: '0000FF', yellow: 'FFFF00', gray: '808080', orange: 'FFA500'};
+function drawingColor(el, book, placeholder) {
+  if (!el) return null;
+  const kind = local(el.name), a = el.attrs;
+  let hex = kind === 'srgbClr' ? a.val : kind === 'schemeClr' ? (a.val === 'phClr' ? placeholder : book.theme[SCHEME[a.val]]) : kind === 'sysClr' ? SYSTEM_COLOR[a.val] || a.lastClr
+    : kind === 'prstClr' ? PRESET_COLOR[a.val] : kind === 'scrgbClr' ? [a.r, a.g, a.b].map(v => Math.round(255 * Math.min(1, Math.max(0, +v / 100000)) ** (1 / 2.2)).toString(16).padStart(2, '0')).join('') : null;
+  if (!hex || !/^[0-9A-Fa-f]{6}$/.test(hex)) return null;
+  let [r, g, b] = [0, 2, 4].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+  const lin = v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4, srgb = v => v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055;
+  for (const m of kids(el)) {
+    const v = +m.attrs.val / 100000, name = local(m.name);
+    if (name === 'shade') [r, g, b] = [r, g, b].map(x => srgb(lin(x) * v));
+    else if (name === 'tint') [r, g, b] = [r, g, b].map(x => srgb(lin(x) * v + (1 - v)));
+    else if (name === 'lumMod' || name === 'lumOff') {
+      const max = Math.max(r, g, b), min = Math.min(r, g, b);
+      let l = (max + min) / 2, s = max === min ? 0 : l > 0.5 ? (max - min) / (2 - max - min) : (max - min) / (max + min), h = 0;
+      if (max !== min) h = max === r ? (g - b) / (max - min) + (g < b ? 6 : 0) : max === g ? (b - r) / (max - min) + 2 : (r - g) / (max - min) + 4;
+      l = Math.min(1, Math.max(0, name === 'lumMod' ? l * v : l + v));
+      const q = l < 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q, hue = t => { t = (t % 6 + 6) % 6; return t < 1 ? p + (q - p) * t : t < 3 ? q : t < 4 ? p + (q - p) * (4 - t) : p; };
+      [r, g, b] = s === 0 ? [l, l, l] : [hue(h + 2), hue(h), hue(h - 2)];
+    }
+  }
+  return '#' + [r, g, b].map(x => Math.round(Math.min(1, Math.max(0, x)) * 255).toString(16).padStart(2, '0')).join('');
+}
+// The fill of spPr (or of the style's fillRef when spPr has none): 'none', a colour, or null when it is none of those.
+function shapeFill(spPr, style, book, notes) {
+  for (const el of kids(spPr)) {
+    const kind = local(el.name);
+    if (kind === 'noFill') return 'none';
+    if (kind === 'solidFill') return drawingColor(kids(el)[0], book);
+    if (kind === 'gradFill') { notes.add('グラデーションの塗りつぶしは、最初の色にした'); return drawingColor(kids(kid(kid(el, 'gsLst'), 'gs'))[0], book); }
+    if (kind === 'pattFill') { notes.add('パターンの塗りつぶしは、前景の色にした'); return drawingColor(kids(kid(el, 'fgClr'))[0], book); }
+    if (kind === 'blipFill' || kind === 'grpFill') { notes.add('図やグループの塗りつぶしは移せないので、塗りつぶしなしにした'); return 'none'; }
+  }
+  const ref = kid(style, 'fillRef');
+  return !ref || +ref.attrs.idx === 0 ? 'none' : drawingColor(kids(ref)[0], book);
+}
+const SHAPE_ALIGN = {l: 'left', ctr: 'center', r: 'right', just: 'left', dist: 'center'}, SHAPE_ANCHOR = {t: 'top', ctr: 'middle', b: 'bottom', just: 'top', dist: 'middle'};
+/** A shape of the drawing (<xdr:sp> or <xdr:cxnSp>) as a shape of the page, or null when it has no preset form. */
+function readShape(anchor, sp, book, sheetName, report) {
+  const S = C.SHAPES, spPr = kid(sp, 'spPr'), geom = kid(spPr, 'prstGeom'), type = geom?.attrs.prst;
+  if (!S.has(type)) return null;
+  const notes = {add: m => report.add(sheetName, 'shape:' + m, '図形の' + m)};
+  const xfrm = kid(spPr, 'xfrm'), size = kid(xfrm, 'ext') || kid(anchor, 'ext'), from = kid(anchor, 'from'), num = (el, n) => +textOf(kid(el, n)) || 0;
+  const w = Math.min(10000, Math.max(0, size ? +size.attrs.cx / EMU_PER_PX : 0)), h = Math.min(10000, Math.max(0, size ? +size.attrs.cy / EMU_PER_PX : 0));
+  const rot = ((Math.round(+(xfrm?.attrs.rot || 0) / 60000) % 360) + 360) % 360;
+  let r = 0, c = 0, x = 0, y = 0;
+  if (from) { c = num(from, 'col'); r = num(from, 'row'); x = num(from, 'colOff') / EMU_PER_PX; y = num(from, 'rowOff') / EMU_PER_PX; }
+  else { const pos = kid(anchor, 'pos'); x = +(pos?.attrs.x || 0) / EMU_PER_PX; y = +(pos?.attrs.y || 0) / EMU_PER_PX; }
+  const out = {shape: type, r, c, x: Math.round(Math.min(20000, x)), y: Math.round(Math.min(20000, y)), w: Math.round(w), h: Math.round(h)};
+  // A shape turned by about a quarter is anchored by the box it covers when turned (xlsx.cjs shapeXml); its own box has
+  // the same centre. It is moved there once the sizes of the columns and rows are known (readSheet).
+  if (rot >= 45 && rot < 135 || rot >= 225 && rot < 315) out.shift = [(h - w) / 2, (w - h) / 2];
+  if (rot) out.rot = rot;
+  if (xfrm?.attrs.flipH === '1') out.flipH = true;
+  if (xfrm?.attrs.flipV === '1') out.flipV = true;
+  const names = S.adjustNames(type), adj = {};
+  for (const gd of kids(kid(geom, 'avLst'), 'gd')) { const m = /^val\s+(-?\d+)$/.exec(gd.attrs.fmla || ''); if (m && names.includes(gd.attrs.name)) adj[gd.attrs.name] = +m[1]; }
+  if (Object.keys(adj).length) out.adj = adj;
+  if (kid(kid(sp, 'nvSpPr'), 'cNvSpPr')?.attrs.txBox === '1') out.textbox = true;
+  // The look: the shape's own fill, line and text, else what its style (the theme) gives.
+  const style = kid(sp, 'style'), look = {};
+  look.fill = shapeFill(spPr, style, book, notes);
+  const ln = kid(spPr, 'ln'), lnRef = kid(style, 'lnRef'), lnIdx = +(lnRef?.attrs.idx || 0), lineFill = kids(ln).find(el => /Fill$/.test(local(el.name)));
+  look.line = lineFill ? (local(lineFill.name) === 'noFill' ? 'none' : local(lineFill.name) === 'solidFill' ? drawingColor(kids(lineFill)[0], book) : drawingColor(kids(kid(kid(lineFill, 'gsLst'), 'gs'))[0], book))
+    : lnIdx ? drawingColor(kids(lnRef)[0], book) : 'none';
+  const width = ln?.attrs.w !== undefined ? +ln.attrs.w : lnIdx ? (book.lineWidths[lnIdx - 1] ?? 12700) : 12700;
+  look.lineWidth = Math.min(100, Math.max(0.25, Math.round(width / 12700 * 100) / 100));
+  const dash = kid(ln, 'prstDash')?.attrs.val;
+  if (dash && C.SHAPES.DASHES[dash] !== undefined) look.lineDash = dash; else if (dash) notes.add('線の種類「' + dash + '」は移せないので、実線にした');
+  for (const k of ['headEnd', 'tailEnd']) { const t = kid(ln, k)?.attrs.type; if (t && S.ENDS.includes(t)) look[k] = t; }
+  // The text: its paragraphs, each the text of its runs and fields, in the font of the first run.
+  const body = kid(sp, 'txBody');
+  if (body && !S.isLine(type)) {
+    const lines = kids(body, 'p').map(p => kids(p).map(el => ['r', 'fld'].includes(local(el.name)) ? textOf(kid(el, 't')) : local(el.name) === 'br' ? '\n' : '').join(''));
+    while (lines.length && lines[lines.length - 1] === '') lines.pop();
+    const text = lines.join('\n');
+    if (text) out.text = text.slice(0, 32767);
+    const firstP = kids(body, 'p')[0], run = kids(body, 'p').flatMap(p => kids(p).filter(el => ['r', 'fld'].includes(local(el.name))))[0];
+    const rPr = kid(run, 'rPr') || kid(firstP, 'endParaRPr'), fontRef = kid(style, 'fontRef');
+    const align = SHAPE_ALIGN[kid(firstP, 'pPr')?.attrs.algn], valign = SHAPE_ANCHOR[kid(body, 'bodyPr')?.attrs.anchor];
+    if (align) look.align = align;
+    look.valign = valign || 'top';
+    if (rPr?.attrs.sz) look.size = Math.min(400, Math.max(1, +rPr.attrs.sz / 100));
+    if (rPr?.attrs.b !== undefined) look.bold = rPr.attrs.b === '1' || rPr.attrs.b === 'true';
+    if (rPr?.attrs.i !== undefined) look.italic = rPr.attrs.i === '1' || rPr.attrs.i === 'true';
+    if (rPr?.attrs.u !== undefined) look.underline = rPr.attrs.u !== 'none';
+    if (rPr?.attrs.strike !== undefined) look.strike = rPr.attrs.strike !== 'noStrike';
+    const color = drawingColor(kids(kid(rPr, 'solidFill'))[0], book) || drawingColor(kids(fontRef)[0], book);
+    if (color) look.color = color;
+    const face = kid(rPr, 'ea')?.attrs.typeface || kid(rPr, 'latin')?.attrs.typeface;
+    if (face && !face.startsWith('+')) look.font = C.FONT_ALIAS[face] || face;
+    const link = /^(?:(?:'((?:[^']|'')+)'|([^!]+))!)?\$?([A-Z]{1,3})\$?(\d+)$/i.exec(sp.attrs.textlink || '');
+    if (link) {
+      const sheetOf = link[1] !== undefined ? link[1].replace(/''/g, "'") : link[2];
+      // The text Excel kept is put back if the cell is outside the sheet as read (readSheet).
+      if (sheetOf === undefined || sheetOf === sheetName) { out.textLink = (link[3] + link[4]).toUpperCase(); if (out.text) out.linkedText = out.text; delete out.text; }
+      else notes.add('文字の、ほかのシートのセルへのリンクは移せないので、その時点の文字にした');
+    }
+  }
+  // Only what differs from the look of a new shape of this kind is kept, as the page writes it.
+  const base = S.look(out), s = {};
+  for (const [k, v] of Object.entries(look)) if (v !== null && v !== undefined && !C.shapeStyleProblem(k, v) && v !== base[k]) s[k] = v;
+  if (Object.keys(s).length) out.s = s;
   return out;
 }
 
@@ -744,10 +874,13 @@ function fromXlsx(buffer, {name = 'book.xlsx'} = {}) {
   if (!mainPath || !parts.has(mainPath)) throw Error('xlsx の中にブックがありません。');
   const wbXml = parseXml(parts.get(mainPath).toString('utf8')), rels = relationships(parts, mainPath);
   const byType = type => Object.values(rels).find(r => r.type === type)?.target;
-  const book = {palette: [...PALETTE], theme: [...OFFICE_THEME], assets: {}, mediaAssets: new Map(), date1904: ['1', 'true'].includes(kid(wbXml, 'workbookPr')?.attrs.date1904)};
+  // lineWidths: the widths (EMU) of the theme's three line styles, which a shape's lnRef idx 1 to 3 names (Office theme).
+  const book = {palette: [...PALETTE], theme: [...OFFICE_THEME], lineWidths: [6350, 12700, 19050], assets: {}, mediaAssets: new Map(), date1904: ['1', 'true'].includes(kid(wbXml, 'workbookPr')?.attrs.date1904)};
   const themePath = byType('theme');
   if (themePath && parts.has(themePath)) {
-    const scheme = kid(kid(parseXml(parts.get(themePath).toString('utf8')), 'themeElements'), 'clrScheme');
+    const elements = kid(parseXml(parts.get(themePath).toString('utf8')), 'themeElements'), scheme = kid(elements, 'clrScheme');
+    const widths = kids(kid(kid(elements, 'fmtScheme'), 'lnStyleLst'), 'ln').map(l => +l.attrs.w);
+    if (widths.length && widths.every(v => v >= 0)) book.lineWidths = widths;
     const get = n => { const el = kids(kid(scheme, n))[0]; return el ? (local(el.name) === 'sysClr' ? SYSTEM_COLOR[el.attrs.val] || el.attrs.lastClr : el.attrs.val) : null; };
     const colors = ['lt1', 'dk1', 'lt2', 'dk2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6', 'hlink', 'folHlink'].map(get);
     book.theme = colors.map((c, i) => c && /^[0-9A-Fa-f]{6}$/.test(c) ? c.toUpperCase() : OFFICE_THEME[i]);

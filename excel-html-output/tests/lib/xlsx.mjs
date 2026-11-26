@@ -1,5 +1,5 @@
 // Reads an .xlsx file the way the tests look at it: the zip parts (each part's CRC is checked), and for each sheet its
-// cells with resolved styles, column widths, row heights, merges, view, links and pictures.
+// cells with resolved styles, column widths, row heights, merges, view, links, pictures and shapes.
 // Only Node.js built-ins are used. It reads what scripts/xlsx.cjs writes; it is not a general xlsx reader.
 // It also makes small hand-written .xlsx files (miniXlsx) for the tests of scripts/read_xlsx.cjs.
 import {crc32, inflateRawSync} from 'node:zlib';
@@ -249,13 +249,33 @@ function readSheet(parts, path, name, styles, strings) {
   };
   const links = {};
   for (const h of kids(kid(xml, 'hyperlinks'), 'hyperlink')) links[h.attrs.ref] = rels[h.attrs['r:id']]?.target;
-  const pictures = [];
+  const pictures = [], shapes = [];
   const drawing = kid(xml, 'drawing');
   if (drawing) {
     const drawingPath = rels[drawing.attrs['r:id']].target, drawingRels = relationships(parts, drawingPath);
     for (const anchor of kids(parseXml(parts.get(drawingPath).toString('utf8')))) {
       const from = kid(anchor, 'from'), ext = kid(anchor, 'ext'), pic = kid(anchor, 'pic');
       const num = (el, n) => +textOf(kid(el, n));
+      // A shape (<xdr:sp>) or a line (<xdr:cxnSp>): what Excel reads of it.
+      const sp = kid(anchor, 'sp') || kid(anchor, 'cxnSp');
+      if (sp) {
+        const spPr = kid(sp, 'spPr'), xfrm = kid(spPr, 'xfrm'), geom = kid(spPr, 'prstGeom'), ln = kid(spPr, 'ln'), body = kid(sp, 'txBody');
+        const fillOf = el => { const f = kids(el).find(c => /Fill$/.test(local(c.name))); return !f ? null : local(f.name) === 'noFill' ? 'none' : kid(f, 'srgbClr')?.attrs.val ?? local(f.name); };
+        const nv = kid(sp, 'nvSpPr') || kid(sp, 'nvCxnSpPr');
+        shapes.push({
+          kind: local(sp.name), anchor: local(anchor.name), name: kid(nv, 'cNvPr').attrs.name, id: kid(nv, 'cNvPr').attrs.id, txBox: kid(nv, 'cNvSpPr')?.attrs.txBox,
+          from: {col: num(from, 'col'), colOff: num(from, 'colOff'), row: num(from, 'row'), rowOff: num(from, 'rowOff')}, ext: ext ? {cx: +ext.attrs.cx, cy: +ext.attrs.cy} : null,
+          xfrm: {...xfrm.attrs, off: {...kid(xfrm, 'off').attrs}, ext: {...kid(xfrm, 'ext').attrs}}, prst: geom?.attrs.prst,
+          adj: Object.fromEntries(kids(kid(geom, 'avLst'), 'gd').map(g => [g.attrs.name, g.attrs.fmla])), fill: fillOf(spPr),
+          line: ln ? {w: ln.attrs.w, fill: fillOf(ln), dash: kid(ln, 'prstDash')?.attrs.val, head: kid(ln, 'headEnd')?.attrs.type, tail: kid(ln, 'tailEnd')?.attrs.type} : null,
+          textlink: sp.attrs.textlink, anchorText: kid(body, 'bodyPr')?.attrs.anchor,
+          paragraphs: kids(body, 'p').map(p => ({algn: kid(p, 'pPr')?.attrs.algn, runs: kids(p).filter(r => ['r', 'fld'].includes(local(r.name))).map(r => {
+            const rPr = kid(r, 'rPr');
+            return {kind: local(r.name), type: r.attrs.type, text: textOf(kid(r, 't')), ...rPr?.attrs, color: kid(kid(rPr, 'solidFill'), 'srgbClr')?.attrs.val, latin: kid(rPr, 'latin')?.attrs.typeface, ea: kid(rPr, 'ea')?.attrs.typeface};
+          })})),
+        });
+        continue;
+      }
       const blip = kid(kid(pic, 'blipFill'), 'blip'), media = drawingRels[blip.attrs['r:embed']].target;
       // An SVG picture: the SVG is named in an extension of the blip (uri, and the svgBlip's r:embed).
       const svgExt = kids(kid(blip, 'extLst'), 'ext').find(e => kid(e, 'svgBlip')), svgBlip = kid(svgExt, 'svgBlip');
@@ -277,7 +297,7 @@ function readSheet(parts, path, name, styles, strings) {
   const widthOf = c => cols.find(x => x.min <= c + 1 && c + 1 <= x.max)?.width;
   return {
     name, path, cells, rows, cols, widthOf, defaultRowHeight: format.defaultRowHeight === undefined ? undefined : +format.defaultRowHeight,
-    customDefaultHeight: format.customHeight === '1', merges: kids(kid(xml, 'mergeCells'), 'mergeCell').map(m => m.attrs.ref), view, links, pictures, print,
+    customDefaultHeight: format.customHeight === '1', merges: kids(kid(xml, 'mergeCells'), 'mergeCell').map(m => m.attrs.ref), view, links, pictures, shapes, print,
     dimension: kid(xml, 'dimension')?.attrs.ref, root: xml,
   };
 }

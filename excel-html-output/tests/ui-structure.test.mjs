@@ -421,7 +421,8 @@ test('ズームのボタンとスライダーで50%〜200%に拡大・縮小し�
 
 test('リボンと右クリックメニューのボタンは、どれを押してもエラーにならない（動かないボタンを作らない）', async t => {
   const x = await env.open(t, book);
-  const ribbon = await x.evaluate(() => [...new Set([...document.querySelectorAll('.ribbon [data-action]')].map(b => b.dataset.action))]);
+  // 図形の書式 is there only while a shape is chosen; its buttons are pressed in ui-shapes.test.mjs.
+  const ribbon = await x.evaluate(() => [...new Set([...document.querySelectorAll('.ribbon:not(#ribbon-shape) [data-action]')].map(b => b.dataset.action))]);
   const menu = await x.evaluate(() => [...document.querySelectorAll('#context-menu [data-action]')].map(b => b.dataset.action));
   assert.ok(ribbon.length >= 10 && menu.length >= 5, `ボタンが見つかっている: リボン ${ribbon.length}、メニュー ${menu.length}`);
   const settle = async () => {
@@ -431,7 +432,8 @@ test('リボンと右クリックメニューのボタンは、どれを押し�
       else await x.evaluate(id => document.getElementById(id).close(), dialog.id);
     }
   };
-  for (const action of ribbon) { await x.clickCell('B4'); await x.action(action); await settle(); }
+  // テキスト ボックス starts drawing one: Esc stops it, as in Excel, before the next button.
+  for (const action of ribbon) { await x.clickCell('B4'); await x.action(action); await settle(); await x.press('Escape'); }
   for (const action of menu) { await x.contextAction('B4', action); await settle(); }
   await x.click('[data-tab="help"]');
   await x.click('#help-open');

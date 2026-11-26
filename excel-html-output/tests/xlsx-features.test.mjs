@@ -300,6 +300,70 @@ const SAMPLES = [
     warnings: ['シート「Sheet1」の画像 p：SVGの差し込み（bind）は、書き出した時点のセルの表示で書いた。Excelでは、セルを変えても図の文字は変わらない'],
     excel: x => assert.equal(x.sheets[0].pictures[0].svg.text, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><text>合計 85,000</text></svg>'),
     back: w => { const [p] = w.sheets[0].images; assert.equal(p.bind, undefined); assert.equal(w.assets[p.asset], '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><text>合計 85,000</text></svg>'); }},
+  // Shapes go to Excel as Excel's own shapes (scripts/xlsx.cjs shapeXml): the same preset form, adjust values, turn,
+  // flips, fill, line and text, anchored to their cell with their size, as pictures are.
+  {name: '図形（形・位置・大きさ・調整・回転・反転）', covers: ['sheet.shapes', 'shape.id', 'shape.shape', 'shape.r', 'shape.c', 'shape.x', 'shape.y', 'shape.w', 'shape.h', 'shape.rot', 'shape.flipH', 'shape.flipV', 'shape.adj'],
+    book: () => bookOf({}, {sheet: {shapes: [{id: 'a', shape: 'roundRect', r: 2, c: 1, x: 10, y: 4, w: 120, h: 60, rot: 30, flipH: true, adj: {adj: 30000}},
+      {id: 'b', shape: 'rightArrow', r: 6, c: 2, x: 0, y: 0, w: 90, h: 40, flipV: true}]}}),
+    excel: x => { const [a, b] = x.sheets[0].shapes;
+      assert.deepEqual({kind: a.kind, anchor: a.anchor, name: a.name, from: a.from, ext: a.ext, rot: a.xfrm.rot, flipH: a.xfrm.flipH, prst: a.prst, adj: a.adj},
+        {kind: 'sp', anchor: 'oneCellAnchor', name: '四角形: 角を丸くする 1', from: {col: 1, colOff: 10 * EMU, row: 2, rowOff: 4 * EMU}, ext: {cx: 120 * EMU, cy: 60 * EMU},
+          rot: String(30 * 60000), flipH: '1', prst: 'roundRect', adj: {adj: 'val 30000'}});
+      assert.deepEqual({name: b.name, prst: b.prst, flipV: b.xfrm.flipV, adj: b.adj, fill: b.fill, line: b.line}, {name: '矢印: 右 2', prst: 'rightArrow', flipV: '1', adj: {},
+        fill: '4472C4', line: {w: '12700', fill: '172C51', dash: 'solid', head: undefined, tail: undefined}}, '新しい図形の色（Excelの既定と同じ）'); },
+    back: w => assert.deepEqual(w.sheets[0].shapes, [{id: 'shape-1', shape: 'roundRect', r: 2, c: 1, x: 10, y: 4, w: 120, h: 60, rot: 30, flipH: true, adj: {adj: 30000}},
+      {id: 'shape-2', shape: 'rightArrow', r: 6, c: 2, x: 0, y: 0, w: 90, h: 40, flipV: true}])},
+  // Excel anchors a shape turned by about a quarter by the box it covers when turned (measured: a 120 × 40 shape turned
+  // 90° is anchored as 40 × 120 about the same centre). Read back, the shape is where it was.
+  {name: '90°回した図形（Excelは回した後の箱で置く）', covers: ['shape.rot'],
+    book: () => bookOf({}, {sheet: {shapes: [{id: 'q', shape: 'rect', r: 2, c: 1, x: 10, y: 4, w: 120, h: 40, rot: 90}]}}),
+    excel: x => { const [q] = x.sheets[0].shapes;
+      assert.deepEqual({from: q.from, ext: q.ext, rot: q.xfrm.rot, off: q.xfrm.off, size: q.xfrm.ext},
+        {from: {col: 1, colOff: 50 * EMU, row: 0, rowOff: 8 * EMU}, ext: {cx: 40 * EMU, cy: 120 * EMU}, rot: String(90 * 60000),
+          off: {x: String(106 * EMU), y: String(48 * EMU)}, size: {cx: String(120 * EMU), cy: String(40 * EMU)}}); },
+    back: w => assert.deepEqual(w.sheets[0].shapes, [{id: 'shape-1', shape: 'rect', r: 2, c: 1, x: 10, y: 4, w: 120, h: 40, rot: 90}])},
+  {name: '図形の文字とテキスト ボックス', covers: ['shape.text', 'shape.textbox'],
+    book: () => bookOf({}, {sheet: {shapes: [{id: 't', shape: 'rect', textbox: true, r: 1, c: 1, x: 0, y: 0, w: 160, h: 60, text: '一行目\n\n三行目'}]}}),
+    excel: x => { const [t] = x.sheets[0].shapes;
+      assert.equal(t.txBox, '1');
+      assert.deepEqual(t.paragraphs.map(p => p.runs.map(r => r.text).join('')), ['一行目', '', '三行目']);
+      assert.deepEqual({fill: t.fill, line: t.line.fill, w: t.line.w, color: t.paragraphs[0].runs[0].color, font: t.paragraphs[0].runs[0].ea, sz: t.paragraphs[0].runs[0].sz},
+        {fill: 'FFFFFF', line: 'BCBCBC', w: '9525', color: '000000', font: '游ゴシック', sz: '1100'}, 'テキスト ボックスの色（Excelの既定と同じ）'); },
+    back: w => assert.deepEqual(w.sheets[0].shapes, [{id: 'shape-1', shape: 'rect', r: 1, c: 1, x: 0, y: 0, w: 160, h: 60, textbox: true, text: '一行目\n\n三行目'}])},
+  // A text link is Excel's own (=$B$2 in the formula bar): Excel keeps the shape's text the cell's display.
+  {name: '図形の文字のセルへのリンク（textLink。Excelのテキストのリンク）', covers: ['shape.textLink'],
+    book: () => bookOf({B2: {t: 'n', v: 1234.5, s: {numFmt: '#,##0.00'}}}, {sheet: {shapes: [{id: 'l', shape: 'rect', r: 4, c: 1, x: 0, y: 0, w: 120, h: 40, textLink: 'B2', s: {color: '#000000'}}]}}),
+    excel: x => { const [l] = x.sheets[0].shapes;
+      assert.equal(l.textlink, '$B$2');
+      assert.deepEqual(l.paragraphs.map(p => p.runs.map(r => [r.kind, r.type, r.text])), [[['fld', 'TxLink', '1,234.50']]]); },
+    back: w => { assert.deepEqual(w.sheets[0].shapes, [{id: 'shape-1', shape: 'rect', r: 4, c: 1, x: 0, y: 0, w: 120, h: 40, textLink: 'B2', s: {color: '#000000'}}]); sameCells(w, bookOf({B2: {t: 'n', v: 1234.5, s: {numFmt: '#,##0.00'}}})); }},
+  // A bind has nothing like it in Excel: the text goes in with what the cells show when the file is written (and that
+  // is told), and the shape read back has that text.
+  {name: '図形の文字の差し込み（bind。書き出した時点のセルの表示で書く）', covers: ['shape.bind'],
+    book: () => bookOf({E2: {t: 'n', v: 85000, s: {numFmt: '#,##0'}}}, {sheet: {shapes: [{id: 'g', shape: 'roundRect', r: 3, c: 1, x: 0, y: 0, w: 120, h: 40, text: '合計 {{total}}', bind: {total: 'E2'}}]}}),
+    warnings: ['シート「Sheet1」の図形 g：文字の差し込み（bind）は、書き出した時点のセルの表示で書いた。Excelでは、セルを変えても図形の文字は変わらない（textLink でセルに結び付けた文字は、Excelでも変わる）'],
+    excel: x => assert.deepEqual(x.sheets[0].shapes[0].paragraphs.map(p => p.runs.map(r => r.text).join('')), ['合計 85,000']),
+    back: w => assert.deepEqual(w.sheets[0].shapes, [{id: 'shape-1', shape: 'roundRect', r: 3, c: 1, x: 0, y: 0, w: 120, h: 40, text: '合計 85,000'}])},
+  {name: '図形の塗りつぶしと枠線と矢印', covers: ['shape.s', 'shapeStyle.fill', 'shapeStyle.line', 'shapeStyle.lineWidth', 'shapeStyle.lineDash', 'shapeStyle.headEnd', 'shapeStyle.tailEnd'],
+    book: () => bookOf({}, {sheet: {shapes: [{id: 'e', shape: 'ellipse', r: 1, c: 1, x: 0, y: 0, w: 80, h: 50, s: {fill: '#ff0000', line: '#00b050', lineWidth: 2.25, lineDash: 'dash'}},
+      {id: 'n', shape: 'rect', r: 1, c: 3, x: 0, y: 0, w: 80, h: 50, s: {fill: 'none', line: 'none'}},
+      {id: 'k', shape: 'straightConnector1', r: 5, c: 1, x: 0, y: 0, w: 100, h: 0, s: {line: '#000000', lineWidth: 1, headEnd: 'oval', tailEnd: 'stealth'}}]}}),
+    excel: x => { const [e, n, k] = x.sheets[0].shapes;
+      assert.deepEqual([e.fill, e.line], ['FF0000', {w: String(2.25 * 12700), fill: '00B050', dash: 'dash', head: undefined, tail: undefined}]);
+      assert.deepEqual([n.fill, n.line.fill], ['none', 'none']);
+      assert.deepEqual([k.kind, k.prst, k.line], ['cxnSp', 'straightConnector1', {w: '12700', fill: '000000', dash: 'solid', head: 'oval', tail: 'stealth'}]); },
+    back: w => assert.deepEqual(w.sheets[0].shapes.map(p => p.s), [{fill: '#ff0000', line: '#00b050', lineWidth: 2.25, lineDash: 'dash'}, {fill: 'none', line: 'none'},
+      {line: '#000000', lineWidth: 1, headEnd: 'oval', tailEnd: 'stealth'}])},
+  {name: '図形の文字の書式', covers: ['shapeStyle.font', 'shapeStyle.size', 'shapeStyle.bold', 'shapeStyle.italic', 'shapeStyle.underline', 'shapeStyle.strike', 'shapeStyle.color', 'shapeStyle.align', 'shapeStyle.valign'],
+    book: () => bookOf({}, {sheet: {shapes: [{id: 'a', shape: 'rect', r: 1, c: 1, x: 0, y: 0, w: 120, h: 60, text: '書式',
+      s: {font: 'Meiryo', size: 14, bold: true, italic: true, underline: true, strike: true, color: '#ff0000', align: 'center', valign: 'middle'}},
+      {id: 'b', shape: 'rect', r: 1, c: 4, x: 0, y: 0, w: 120, h: 60, text: '右下', s: {align: 'right', valign: 'bottom'}}]}}),
+    excel: x => { const [a, b] = x.sheets[0].shapes, run = a.paragraphs[0].runs[0];
+      assert.deepEqual({sz: run.sz, b: run.b, i: run.i, u: run.u, strike: run.strike, color: run.color, ea: run.ea, latin: run.latin, algn: a.paragraphs[0].algn, anchor: a.anchorText},
+        {sz: '1400', b: '1', i: '1', u: 'sng', strike: 'sngStrike', color: 'FF0000', ea: 'メイリオ', latin: 'メイリオ', algn: 'ctr', anchor: 'ctr'});
+      assert.deepEqual([b.paragraphs[0].algn, b.anchorText], ['r', 'b']); },
+    back: w => assert.deepEqual(w.sheets[0].shapes.map(p => p.s), [{font: 'Meiryo', size: 14, bold: true, italic: true, underline: true, strike: true, color: '#ff0000', align: 'center', valign: 'middle'},
+      {align: 'right', valign: 'bottom'}])},
   {name: '倍率', covers: ['book.view', 'view.zoom'],
     book: () => bookOf({A1: {t: 's', v: 'x'}}, {view: {zoom: 120}}),
     excel: x => assert.equal(x.sheets[0].view.zoomScale, 120),

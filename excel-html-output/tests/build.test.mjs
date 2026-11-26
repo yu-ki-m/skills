@@ -29,7 +29,7 @@ test('ブックJSONから、データを埋め込んだ単一のHTMLを作り、
 
 test('セルの文字や題名は、埋め込み先のスクリプトやHTMLを壊さない', () => {
   const book = blankBook({title: '<b>題名</b> & "x"', sheet: {cells: {
-    A1: {t: 's', v: '</script><script>alert(1)</script>'}, A2: {t: 's', v: '/*__APP__*/ /*__CORE__*/ /*__TOON__*/ __TITLE__'}, A3: {t: 's', v: '行区切り 段落区切り '},
+    A1: {t: 's', v: '</script><script>alert(1)</script>'}, A2: {t: 's', v: '/*__APP__*/ /*__CORE__*/ /*__TOON__*/ /*__SHAPES__*/ /*__SHAPE_DEFS__*/ __TITLE__'}, A3: {t: 's', v: '行区切り 段落区切り '},
   }}});
   const html = buildBook(book, dir, 'escape.html');
   const source = readFileSync(html, 'utf8');
@@ -37,7 +37,7 @@ test('セルの文字や題名は、埋め込み先のスクリプトやHTMLを�
   assert.ok(!source.includes('</script><script>alert(1)'), '値の </script> で埋め込みが終わらない');
   const cells = embeddedBook(html).sheets[0].cells;
   assert.equal(cells.A1.v, '</script><script>alert(1)</script>');
-  assert.equal(cells.A2.v, '/*__APP__*/ /*__CORE__*/ /*__TOON__*/ __TITLE__', '置換の印に似た文字は置き換えない');
+  assert.equal(cells.A2.v, '/*__APP__*/ /*__CORE__*/ /*__TOON__*/ /*__SHAPES__*/ /*__SHAPE_DEFS__*/ __TITLE__', '置換の印に似た文字は置き換えない');
   assert.equal(cells.A3.v, '行区切り 段落区切り ');
   assert.equal(source.split('window.ExcelHTMLCore,$=').length, 2, 'app.js は1回だけ埋め込む');
 });

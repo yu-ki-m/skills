@@ -257,7 +257,9 @@ test('SVGの画像のブックは、SVGの文字のままHTMLに入れ、使え�
   assert.equal(result.status, 0, result.stderr);
   assert.doesNotMatch(result.stderr, /注意/);
   assert.equal(embeddedBook(html).assets.flow, svg, 'data URL にせず、SVGの文字のまま入れる');
-  assert.doesNotMatch(readFileSync(html, 'utf8'), /<svg xmlns/, 'HTMLの中では < を \u003c にしたJSONの文字として入る');
+  // Only the embedded data is looked at: the page's own scripts (shapes.js) write SVG text too.
+  const data = /<script id="workbook-data" type="application\/json">([\s\S]*?)<\/script>/.exec(readFileSync(html, 'utf8'))[1];
+  assert.doesNotMatch(data, /<svg xmlns/, 'HTMLの中では < を \u003c にしたJSONの文字として入る');
 
   writeFileSync(json, JSON.stringify(blankBook({assets: {flow: svg.replace('<title>', '<script>alert(1)</script><title>')}, sheet: {images: [image]}})), 'utf8');
   result = runBuild(['--input', json, '--output', join(folder, 'bad.html')]);

@@ -1,8 +1,9 @@
-/* Excel HTML Output — original implementation, no runtime dependencies. Formulas are read and computed by formulas.js. */
+/* Excel HTML Output — original implementation, no runtime dependencies. Formulas are read and computed by formulas.js,
+ * the forms of Excel's shapes by shapes.js. */
 (function(root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./toon.js'), require('./formulas.js'));
-  else root.ExcelHTMLCore = factory(root.ExcelHTMLToon, root.ExcelHTMLFormulas);
-})(typeof globalThis !== 'undefined' ? globalThis : this, function(TOON, F) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./toon.js'), require('./formulas.js'), require('./shapes.js'));
+  else root.ExcelHTMLCore = factory(root.ExcelHTMLToon, root.ExcelHTMLFormulas, root.ExcelHTMLShapes);
+})(typeof globalThis !== 'undefined' ? globalThis : this, function(TOON, F, S) {
   'use strict';
   const SCHEMA = 'excel-html-workbook/v1';
   // Column widths and row heights as [smallest, largest], in CSS pixels. The largest are Excel's: the widest column
@@ -27,9 +28,11 @@
   // The functions the formulas compute (formulas.js): a function taken out of this list is #NAME?.
   const FUNCTIONS=F.FUNCTIONS;
   const FIELDS={book:['schema','id','revision','title','activeSheet','defaultStyle','view','assets','sheets'],
-    sheet:['id','name','rows','cols','cells','merges','colWidths','rowHeights','freeze','gridlines','images','defaultStyle'],
+    sheet:['id','name','rows','cols','cells','merges','colWidths','rowHeights','freeze','gridlines','images','shapes','defaultStyle'],
     cell:['t','v','f','s','link'],view:['zoom','active','selection','scrollTop','scrollLeft'],freeze:['rows','cols'],
-    range:['r1','c1','r2','c2'],image:['id','asset','r','c','x','y','w','h','bind']};
+    range:['r1','c1','r2','c2'],image:['id','asset','r','c','x','y','w','h','bind'],
+    shape:['id','shape','r','c','x','y','w','h','rot','flipH','flipV','adj','textbox','text','textLink','bind','s'],
+    shapeStyle:['fill','line','lineWidth','lineDash','headEnd','tailEnd','font','size','bold','italic','underline','strike','color','align','valign']};
   const clone = value => JSON.parse(JSON.stringify(value));
   // A key of the object itself: toString or constructor, which every object has, are not style keys.
   const own = (o,k) => Object.prototype.hasOwnProperty.call(o,k);
@@ -200,6 +203,13 @@
     if(!p.bind||!isSvg(svg))return svg;
     return mapSvgText(svg,t=>t.replace(BIND,(m,name)=>own(p.bind,name)?esc(bindText(w,s,p.bind[name],cache)):m));
   }
+  // The text shape p of sheet s shows: the display of the cell it is linked to (textLink, Excel's =A1 in the formula bar,
+  // #REF! once the cell is deleted), else its text with each {{name}} of its bind filled in (bind as for pictures).
+  function shapeText(w,s,p,cache=new Map()){
+    if(p.textLink!==undefined)return bindText(w,s,p.textLink,cache);
+    const text=p.text??'';return p.bind?text.replace(BIND,(m,name)=>own(p.bind,name)?bindText(w,s,p.bind[name],cache):m):text;
+  }
+  const textBindNames=text=>[...new Set([...String(text??'').matchAll(BIND)].map(m=>m[1]))];
   // The {{name}} written in the text of an SVG (svgBindNames), to tell names that have no bind and binds no name uses.
   function svgBindNames(svg){const names=new Set();mapSvgText(svg,t=>{for(const m of t.matchAll(BIND))names.add(m[1]);return t;});return [...names];}
   // What is wrong with the data of a picture ('' when nothing): a png / jpeg / gif / webp data URL, or the text of an SVG.
@@ -227,6 +237,23 @@
       'none か、線と色（例 1px solid #808080）。線は '+Object.keys(BORDER_XL).join(' / ')+'、色は #rrggbb';
     return typeof v==='boolean'?'':'true / false';
   }
+  // What a value of a shape's look (its s) has to be, or '' when it is one. lineWidth is in pt, as Excel gives it; size
+  // is the text's font size in pt. The arrowheads are those of Excel's 矢印 menu, the dashes those of its 実線/点線.
+  const SHAPE_CHOICES={lineDash:Object.keys(S.DASHES),headEnd:S.ENDS,tailEnd:S.ENDS,align:['left','center','right'],valign:['top','middle','bottom']};
+  function shapeStyleProblem(k,v){
+    const hex=x=>typeof x==='string'&&/^#[\da-f]{6}$/i.test(x);
+    if(k==='fill'||k==='line') return v==='none'||hex(v)?'':'#rrggbb の6桁の色か none';
+    if(k==='color') return hex(v)?'':'#rrggbb の6桁の色';
+    if(k==='lineWidth') return Number.isFinite(v)&&v>=0.25&&v<=100?'':'0.25〜100 の数（pt）';
+    if(k==='size') return Number.isFinite(v)&&v>=1&&v<=400?'':'1〜400 の数（pt）';
+    if(k==='font') return styleProblem('font',v);
+    if(own(SHAPE_CHOICES,k)) return SHAPE_CHOICES[k].includes(v)?'':SHAPE_CHOICES[k].join(' / ');
+    return typeof v==='boolean'?'':'true / false';
+  }
+  // A reference to a cell of sheet s, as a bind or a text link holds one: an address ("E10", without $) inside the
+  // sheet, or #REF! once the cell has been deleted. Returns what is wrong, or ''.
+  function cellRefProblem(s,ref){if(ref==='#REF!')return '';let rc=null;try{rc=coord(ref);}catch(e){}
+    return typeof ref==='string'&&rc&&ref===addr(...rc)&&rc[0]<s.rows&&rc[1]<s.cols?'':'同じシートのセルの番地。例 "E10"。シートは'+s.rows+'行・'+s.cols+'列';}
   // assetsDetached: the editor keeps picture bytes outside the book while editing, so references are not checked then.
   function validate(w,{assetsDetached=false}={}) {
     const fail=m=>{throw Error('ブック形式エラー: '+m);};
@@ -287,9 +314,10 @@
         (crossRows(crossing)?'行（'+s.freeze.rows+'行）':'列（'+s.freeze.cols+'列）')+'の境目をまたぐ）');
       if(s.freeze) fields('freeze',s.freeze,at+'freeze.');
       if(s.gridlines!==undefined&&typeof s.gridlines!=='boolean') fail('gridlines（true / false）');
+      // A picture and a shape are chosen by their ids, so no two of a sheet have the same.
+      const seen=new Set();
       if(s.images!==undefined){
         if(!Array.isArray(s.images)||s.images.length>100) fail('images（1シート100枚まで）');
-        const seen=new Set();
         for(const [pi,p] of s.images.entries()){
           if(!p||typeof p.id!=='string'||!p.id||seen.has(p.id)||typeof p.asset!=='string'||!p.asset||!integer(p.r,0,s.rows-1)||!integer(p.c,0,s.cols-1)||![p.x,p.y].every(v=>Number.isFinite(v)&&v>=0&&v<=20000)||![p.w,p.h].every(v=>Number.isFinite(v)&&v>=4&&v<=10000)) fail('画像 '+(p&&p.id||''));
           seen.add(p.id);
@@ -299,9 +327,39 @@
             if(!p.bind||typeof p.bind!=='object'||Array.isArray(p.bind))fail(where+'（{"名前": "番地"} のオブジェクト）');
             for(const [name,ref] of Object.entries(p.bind)){
               if(!BIND_NAME.test(name))fail(where+' の名前 '+JSON.stringify(name)+'（英字か _ で始まる英数字と _。SVG の中では {{'+'名前}} と書く）');
-              if(ref==='#REF!')continue;let rc=null;try{rc=coord(ref);}catch(e){}
-              if(typeof ref!=='string'||!rc||ref!==addr(...rc)||rc[0]>=s.rows||rc[1]>=s.cols)fail(where+'.'+name+' '+JSON.stringify(ref)+'（同じシートのセルの番地。例 "E10"。シートは'+s.rows+'行・'+s.cols+'列）');}
+              const problem=cellRefProblem(s,ref);if(problem)fail(where+'.'+name+' '+JSON.stringify(ref)+'（'+problem+'）');}
             if(!assetsDetached&&!isSvg(w.assets[p.asset]))fail(where+'（bind は SVG の画像にだけ書ける）');}
+        }
+      }
+      if(s.shapes!==undefined){
+        if(!Array.isArray(s.shapes)||s.shapes.length>1000) fail(at+'shapes（図形の配列。1シート1000個まで）');
+        for(const [i,p] of s.shapes.entries()){const where=at+'shapes['+i+']';
+          if(!p||typeof p!=='object'||Array.isArray(p)) fail(where+'（図形のオブジェクト）');
+          fields('shape',p,where+'.');
+          if(typeof p.id!=='string'||!p.id||seen.has(p.id)) fail(where+'.id（空でない文字。同じシートの画像・図形と重ならない）');
+          seen.add(p.id);
+          if(!S.has(p.shape)) fail(where+'.shape '+JSON.stringify(p.shape)+'（Excel の図形の名前。例 "rect" "roundRect" "ellipse" "rightArrow" "wedgeRectCallout"）');
+          if(!integer(p.r,0,s.rows-1)||!integer(p.c,0,s.cols-1)) fail(where+' の r・c（左上を置くセルの行と列。0 から数える）');
+          if(![p.x,p.y].every(v=>Number.isFinite(v)&&v>=0&&v<=20000)) fail(where+' の x・y（そのセルの左上からの位置。0〜20000 px）');
+          if(![p.w,p.h].every(v=>Number.isFinite(v)&&v>=0&&v<=10000)) fail(where+' の w・h（幅と高さ。0〜10000 px）');
+          if(p.rot!==undefined&&!(Number.isFinite(p.rot)&&p.rot>=0&&p.rot<360)) fail(where+'.rot（右回りの角度。0 以上 360 未満）');
+          for(const k of ['flipH','flipV','textbox'])if(p[k]!==undefined&&typeof p[k]!=='boolean') fail(where+'.'+k+'（true / false）');
+          if(p.adj!==undefined){const names=S.adjustNames(p.shape);
+            if(!p.adj||typeof p.adj!=='object'||Array.isArray(p.adj)) fail(where+'.adj（{"adj": 25000} のような、調整の名前と値のオブジェクト）');
+            for(const [n,v] of Object.entries(p.adj))if(!names.includes(n)||!Number.isFinite(v)||Math.abs(v)>1e7)
+              fail(where+'.adj.'+n+'（'+(names.length?'この図形の調整は '+names.join(' / ')+'。値は数':'この図形には調整がない')+'）');}
+          if(p.text!==undefined&&(typeof p.text!=='string'||p.text.length>32767)) fail(where+'.text（図形の文字。32,767文字まで）');
+          if(p.textLink!==undefined){const problem=cellRefProblem(s,p.textLink);if(problem)fail(where+'.textLink '+JSON.stringify(p.textLink)+'（'+problem+'）');}
+          if((p.text!==undefined||p.textLink!==undefined)&&S.isLine(p.shape)) fail(where+'（線 "'+p.shape+'" には文字を書けない）');
+          if(p.bind!==undefined){const bw=where+'.bind';
+            if(!p.bind||typeof p.bind!=='object'||Array.isArray(p.bind))fail(bw+'（{"名前": "番地"} のオブジェクト）');
+            for(const [name,ref] of Object.entries(p.bind)){
+              if(!BIND_NAME.test(name))fail(bw+' の名前 '+JSON.stringify(name)+'（英字か _ で始まる英数字と _。text の中では {{'+'名前}} と書く）');
+              const problem=cellRefProblem(s,ref);if(problem)fail(bw+'.'+name+' '+JSON.stringify(ref)+'（'+problem+'）');}}
+          if(p.s!==undefined){
+            if(!p.s||typeof p.s!=='object'||Array.isArray(p.s)) fail(where+'.s（図形の見た目のオブジェクト）');
+            fields('shapeStyle',p.s,where+'.s.');
+            for(const [k,v] of Object.entries(p.s)){const problem=shapeStyleProblem(k,v);if(problem)fail(where+'.s.'+k+' '+JSON.stringify(v)+'（'+problem+'）');}}
         }
       }
     }
@@ -463,9 +521,15 @@
   //   textFormulas: formulas in cells formatted as text, which become text once edited;
   //   svgShapes: SVG pictures shown in a box of another shape than their viewBox: the browser keeps the shape and leaves
   //     margins (preserveAspectRatio), while Excel stretches the picture to the box (desktop Excel 16.0);
-  //   svgBinds: {{name}} in an SVG without a bind of the picture, binds no {{name}} uses, and bound cells deleted.
+  //   svgBinds: {{name}} in an SVG without a bind of the picture, binds no {{name}} uses, and bound cells deleted;
+  //   shapeBinds: the same for the text of shapes, and text links to deleted cells.
   function cautions(w) {
-    const limits=[],unreadable=[],uncomputable=[],dependent=[],errors=[],textFormulas=[],svgShapes=[],svgBinds=[],count=n=>n.toLocaleString('en-US');
+    const limits=[],unreadable=[],uncomputable=[],dependent=[],errors=[],textFormulas=[],svgShapes=[],svgBinds=[],shapeBinds=[],count=n=>n.toLocaleString('en-US');
+    for(const s of w.sheets)for(const p of s.shapes||[]){const at=s.name+'!'+p.id,names=p.textLink===undefined?textBindNames(p.text):[],bound=Object.keys(p.bind||{});
+      for(const n of names)if(!bound.includes(n))shapeBinds.push(at+' の {{'+n+'}}（bind にないので、{{'+n+'}} のまま表示される）');
+      for(const n of bound)if(!names.includes(n))shapeBinds.push(at+' の bind の '+n+'（'+(p.textLink===undefined?'text の中に {{'+n+'}} がない':'textLink があるので、text と bind は使われない')+'）');
+      for(const [n,ref] of Object.entries(p.bind||{}))if(ref==='#REF!')shapeBinds.push(at+' の bind の '+n+'（結んだセルが削除されたので #REF! と表示される）');
+      if(p.textLink==='#REF!')shapeBinds.push(at+' の textLink（結んだセルが削除されたので #REF! と表示される）');}
     for(const s of w.sheets)for(const p of s.images||[]){const v=w.assets?.[p.asset];if(!isSvg(v))continue;const box=svgInfo(v).viewBox;
       if(box&&Math.abs(p.w/p.h-box[2]/box[3])>box[2]/box[3]*0.02)svgShapes.push(s.name+'!'+p.id+'（w×h が '+p.w+'×'+p.h+'、viewBox の幅×高さが '+box[2]+'×'+box[3]+'）');
       const names=svgBindNames(v),bound=Object.keys(p.bind||{});
@@ -503,7 +567,7 @@
         else if(v==='#NAME?'||v==='#REF!') (refs.some(n=>readsError(n,v))?dependent:errors).push(at+' '+v);
       }
     }
-    return {limits,unreadable,uncomputable,dependent,errors,textFormulas,svgShapes,svgBinds};
+    return {limits,unreadable,uncomputable,dependent,errors,textFormulas,svgShapes,svgBinds,shapeBinds};
   }
   // Excel's Find (検索), as measured on desktop Excel 2021 with Range.Find and FindNext, which 「次を検索」 uses.
   // The text of a cell it looks in (lookIn): 'formulas' (検索対象「数式」, the default) is the text of Excel's formula
@@ -946,5 +1010,6 @@
   }
   return {SCHEMA,SIZE_LIMITS,FORMATS,MSO_FORMAT,BORDER_XL,DEFAULT,FONT_ALIAS,CHOICES,CELL_TYPES,FUNCTIONS,FIELDS,stateText,readStateText,selectionArea,splitsMerge,xlCss,excelWouldConvert,blockFormula,generalAlign,
     fontCharset,cssUnescape,parseDecls,parseRules,cssHex,formatFromMso,borderFromCss,styleFromDecls,valueFromDisplay,clone,esc,colName,addr,coord,rect,range,within,overlap,same,each,get,style,mergeAt,expanded,validate,expand,cautions,borderConflicts,width,height,infer,raw,isErr,calculate,evalFormula,display,css,mapRefs,sheetName,shiftFormula,rangeData,clipboard,markdown,parseTSV,paste,
-    isSvg,pictureSrc,svgInfo,pictureProblem,findText,findMatcher,findCells,findNext,replaceText,replaceCell,mapSvgText,bindText,boundSvg,svgBindNames};
+    isSvg,pictureSrc,svgInfo,pictureProblem,findText,findMatcher,findCells,findNext,replaceText,replaceCell,mapSvgText,bindText,boundSvg,svgBindNames,
+    SHAPES:S,shapeStyleProblem,cellRefProblem,shapeText,textBindNames};
 });

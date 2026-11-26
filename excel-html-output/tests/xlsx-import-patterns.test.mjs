@@ -360,7 +360,7 @@ test('条件付き書式・入力規則・フィルター・テーブル・シ�
   for (const name of ['隠し', 'とても隠し']) assert.ok(result.warnings.includes(`シート「${name}」：Excelでは非表示のシートだが、HTMLでは表示した`), name);
 });
 
-test('画像は、セルからのずれで置いた画像・絶対位置の画像・JPEG・GIFを移し、同じ画像は1つにまとめ、移せない画像・図形・グラフ・切り抜き・回転は知らせる', () => {
+test('画像は、セルからのずれで置いた画像・絶対位置の画像・JPEG・GIFを移し、同じ画像は1つにまとめ、移せない画像・形のない図形・グラフ・切り抜き・回転は知らせる', () => {
   const XDR = 'xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ' +
     'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"', EMU = 9525;
   const from = (col, colOff, row, rowOff) => `<xdr:from><xdr:col>${col}</xdr:col><xdr:colOff>${colOff * EMU}</xdr:colOff><xdr:row>${row}</xdr:row><xdr:rowOff>${rowOff * EMU}</xdr:rowOff></xdr:from>`;
@@ -389,7 +389,7 @@ test('画像は、セルからのずれで置いた画像・絶対位置の画�
   assert.deepEqual(w.assets, {'img-1': 'data:image/png;base64,' + media.png.toString('base64'), 'img-2': 'data:image/jpeg;base64,' + media.jpg.toString('base64'),
     'img-3': 'data:image/gif;base64,' + media.gif.toString('base64')});
   for (const text of ['画像の切り抜きは移せないので、元の画像全体を表示した', '画像の回転は移せない', '画像 1 個は、HTMLで扱えない形式（EMF・BMPなど）なので移せなかった',
-    '幅か高さが4px未満の画像 1 個は移せなかった', '図形・グラフなど 2 個は移せない']) assert.ok(result.warnings.includes('シート「S」：' + text), text);
+    '幅か高さが4px未満の画像 1 個は移せなかった', 'グラフ・グループ化した図形・フリーフォームなど 2 個は移せない']) assert.ok(result.warnings.includes('シート「S」：' + text), text);
   assert.ok(result.notes.S.sheet.some(n => n.item === 'pictures'));
 });
 
@@ -418,7 +418,24 @@ test('SVGの画像は、画像の拡張部分（svgBlip）にあるSVGを文字�
     'Excelが一緒に保存していた代わりの画像（PNG）を移した。図の中身は同じだが、拡大すると粗くなる'), result.warnings.join('\n'));
 });
 
-test('互換のための書き方（mc:AlternateContent）で包んだ図形も移せないことを知らせ、包まれた画像は1つ目の選択肢を移す', () => {
+test('図形の文字のリンクは、同じシートのセルなら結び付きのまま、ほかのシートやHTMLの範囲の外のセルならExcelが保存していた文字で移し、テーマの色は読み解く', () => {
+  const XDR = 'xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"';
+  const shape = (col, textlink, text, extra = '') => `<xdr:oneCellAnchor><xdr:from><xdr:col>${col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>` +
+    `<xdr:ext cx="952500" cy="381000"/><xdr:sp macro="" textlink="${textlink}"><xdr:nvSpPr><xdr:cNvPr id="${col + 2}" name="四角形 ${col}"/><xdr:cNvSpPr/></xdr:nvSpPr>` +
+    `<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="381000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${extra}</xdr:spPr>` +
+    `<xdr:txBody><a:bodyPr/><a:lstStyle/><a:p><a:fld id="{00000000-0000-0000-0000-000000000001}" type="TxLink"><a:rPr lang="ja-JP"/><a:t>${text}</a:t></a:fld></a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:oneCellAnchor>`;
+  // accent2 (#ED7D31) with lumMod 75000 is Excel's 「オレンジ、アクセント 2、黒 + 基本色 25%」 (#C55A11); accent1 with lumMod 20000 and lumOff 80000 is
+  // 「青、アクセント 1、白 + 基本色 80%」 (#DAE3F3).
+  const colours = '<a:solidFill><a:schemeClr val="accent2"><a:lumMod val="75000"/></a:schemeClr></a:solidFill><a:ln w="19050"><a:solidFill><a:schemeClr val="accent1"><a:lumMod val="20000"/><a:lumOff val="80000"/></a:schemeClr></a:solidFill></a:ln>';
+  const result = fromXlsx(handXlsx({sheets: [{name: 'S', xml: '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>値</t></is></c></row></sheetData><drawing r:id="rId1"/>', rels: [['rId1', 'drawing', '../drawings/drawing1.xml']]}], parts: {
+    'xl/drawings/drawing1.xml': `<xdr:wsDr ${XDR}>${shape(1, '$A$1', '値')}${shape(3, 'Other!$B$2', '別のシート')}${shape(5, '$A$900', '範囲の外', colours)}</xdr:wsDr>`}}));
+  const shapes = result.workbook.sheets[0].shapes;
+  assert.deepEqual(shapes.map(p => [p.textLink, p.text]), [['A1', undefined], [undefined, '別のシート'], [undefined, '範囲の外']]);
+  assert.deepEqual(shapes[2].s, {fill: '#c55a11', line: '#dae3f3', lineWidth: 1.5}, 'テーマの色を、明るさの変化（lumMod・lumOff）ごと読む');
+  assert.ok(result.warnings.includes('シート「S」：図形の文字の、ほかのシートのセルへのリンクは移せないので、その時点の文字にした'), result.warnings.join('\n'));
+});
+
+test('互換のための書き方（mc:AlternateContent）で包んだ、形（prstGeom）のない図形も移せないことを知らせ、包まれた画像は1つ目の選択肢を移す', () => {
   const XDR = 'xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" ' +
     'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"';
   const anchor = (col, body) => `<xdr:oneCellAnchor><xdr:from><xdr:col>${col}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>` +
@@ -430,7 +447,7 @@ test('互換のための書き方（mc:AlternateContent）で包んだ図形も�
     'xl/drawings/drawing1.xml': `<xdr:wsDr ${XDR}>${wrap(anchor(1, shape), anchor(1, shape))}${wrap(anchor(3, pic), anchor(5, pic))}</xdr:wsDr>`,
     'xl/drawings/_rels/drawing1.xml.rels': relsXml([['rId1', 'image', '../media/image1.png']]), 'xl/media/image1.png': Buffer.from('png のかわり')}}));
   assert.deepEqual(result.workbook.sheets[0].images.map(p => [p.r, p.c, p.w]), [[0, 3, 20]], '包まれた画像は、1つ目の選択肢（mc:Choice）の位置に1つ');
-  assert.ok(result.warnings.includes('シート「S」：図形・グラフなど 1 個は移せない'));
+  assert.ok(result.warnings.includes('シート「S」：グラフ・グループ化した図形・フリーフォームなど 1 個は移せない'));
 });
 
 test('行やセルの番地（r）のない書き方、絶対パスで書いた部品の参照先、数値文字参照も読む', () => {

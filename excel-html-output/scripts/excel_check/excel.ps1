@@ -147,12 +147,17 @@ function Open-Xlsx($xl) {
   # shape is a shape too.
   $pictures = @(foreach ($sh in $ws.Shapes) { if ($sh.Type -eq 13 -or $sh.Type -eq 28) { [ordered]@{ name = $sh.Name; type = $sh.Type; topLeft = $sh.TopLeftCell.Address(0, 0)
     left = $sh.Left; top = $sh.Top; width = $sh.Width; height = $sh.Height; placement = $sh.Placement } } })
+  # Drawn shapes (msoAutoShape 1, msoLine 9, msoTextBox 17; a line or connector Excel draws is an AutoShape too), in the
+  # order they are drawn. Left, top, width and height are of the shape before it is turned.
+  $shapes = @(foreach ($sh in $ws.Shapes) { if ($sh.Type -eq 1 -or $sh.Type -eq 9 -or $sh.Type -eq 17) { [ordered]@{ name = $sh.Name; type = $sh.Type
+    left = $sh.Left; top = $sh.Top; width = $sh.Width; height = $sh.Height; rotation = $sh.Rotation; flipH = $sh.HorizontalFlip; flipV = $sh.VerticalFlip
+    text = $(try { $sh.TextFrame2.TextRange.Text } catch { $null }) } } })
   # Reading the page setup asks the printer driver, which fails where no printer is installed; then it is left out.
   $page = try { $p = $ws.PageSetup; [ordered]@{ paperSize = $p.PaperSize; orientation = $p.Orientation; zoom = $p.Zoom; fitWide = $p.FitToPagesWide; fitTall = $p.FitToPagesTall } } catch { $null }
   $info = [ordered]@{ repairs = $repairs; activeSheet = $active; sheetNames = $names; page = $page; freeze = $win.FreezePanes; splitRow = $win.SplitRow
     splitColumn = $win.SplitColumn; gridlines = $win.DisplayGridlines; zoom = $win.Zoom
     colWidths = @(for ($c = 1; $c -le $Cols; $c++) { $ws.Columns.Item($c).Width }); rowHeights = @(for ($r = 1; $r -le $Rows; $r++) { $ws.Rows.Item($r).RowHeight })
-    pictures = $pictures; activeCell = $xl.ActiveCell.Address(0, 0); selection = $xl.Selection.Address(0, 0) }
+    pictures = $pictures; shapes = $shapes; activeCell = $xl.ActiveCell.Address(0, 0); selection = $xl.Selection.Address(0, 0) }
   [IO.File]::WriteAllText("$Out.sheet.json", ($info | ConvertTo-Json -Depth 6), $enc)
   Save-Dump $xl $ws "$Out.xlsx.json"
 }

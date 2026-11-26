@@ -151,7 +151,9 @@ test('validate accepts a book that uses every listed field',()=>{const w=picture
   Object.assign(w,{defaultStyle:{size:10},view:{zoom:110,active:[1,1],selection:{r1:1,c1:1,r2:2,c2:2},scrollTop:0,scrollLeft:0}});
   Object.assign(s,{gridlines:false,defaultStyle:{fill:'#fff2cc'},cells:{A1:{t:'s',v:'x',s:{bold:true},link:'https://example.com/'},A2:{t:'n',v:1},A3:{t:'b',v:true},B1:{t:'f',f:'=A2'}}});
   w.assets.a='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text>{{v}}</text></svg>';s.images[0].bind={v:'A2'};
-  const used={book:w,sheet:s,cell:{...s.cells.A1,...s.cells.B1},view:w.view,freeze:s.freeze,range:s.merges[0],image:s.images[0]};
+  s.shapes=[{id:'sh',shape:'roundRect',r:1,c:1,x:2,y:3,w:120,h:60,rot:15,flipH:true,flipV:false,adj:{adj:20000},textbox:false,text:'{{v}} 件',textLink:'A2',bind:{v:'A2'},
+    s:{fill:'none',line:'#c00000',lineWidth:2,lineDash:'dash',headEnd:'none',tailEnd:'triangle',font:'Meiryo',size:12,bold:true,italic:false,underline:false,strike:false,color:'#000000',align:'center',valign:'middle'}}];
+  const used={book:w,sheet:s,cell:{...s.cells.A1,...s.cells.B1},view:w.view,freeze:s.freeze,range:s.merges[0],image:s.images[0],shape:s.shapes[0],shapeStyle:s.shapes[0].s};
   assert.deepEqual(Object.keys(C.FIELDS).sort(),Object.keys(used).sort());
   for(const [kind,list] of Object.entries(C.FIELDS))assert.deepEqual(Object.keys(used[kind]).sort(),[...list].sort(),kind+': the book uses every field');
   assert.doesNotThrow(()=>C.validate(w));
@@ -307,9 +309,11 @@ test('a number format shows what toLocaleString shows with the same options, and
   const values=[0,1,-1,0.5,-0.5,1.005,2.675,0.125,0.0005,-0.0049,1234.5,-1234.5,999999.995,12345678.9,-98765.4321,1e15,-1e15,1e21,1.23e-7,Number.MAX_SAFE_INTEGER,Number.MIN_VALUE];
   for(let i=0;i<300;i++)values.push((Math.sin(i)*10**(i%12))*(i%3?1:-1));
   for(const fmt of ['0','0.00','#,##0','#,##0.00','0%','0.00%','¥#,##0'])for(const v of values)assert.equal(C.display(v,fmt),old(v,fmt),fmt+' '+v);
-  const start=performance.now();for(let i=0;i<20000;i++)C.display(i*1.25,i%2?'#,##0':'0.00%');
-  const ms=performance.now()-start;
-  assert.ok(ms<250,'表示形式の書式化2万回に '+ms.toFixed(0)+'ms かかった（セルの多い表で、入力のたびに描き直す時間が延びる）');
+  // The fastest of 20 runs of 1000 calls, not the time of one run of 20000: the test files run at once, so a run also
+  // counts the time it waits for a CPU. A formatter prepared on every call (about 30µs) is too slow in every run.
+  const runs=[];for(let n=0;n<20;n++){const start=performance.now();for(let i=n*1000;i<(n+1)*1000;i++)C.display(i*1.25,i%2?'#,##0':'0.00%');runs.push(performance.now()-start);}
+  const ms=Math.min(...runs)*20;
+  assert.ok(ms<250,'表示形式の書式化が、いちばん速い回でも2万回あたり '+ms.toFixed(0)+'ms かかる（セルの多い表で、入力のたびに描き直す時間が延びる）');
 });
 test('copying a formula moves its cell references only: not the name of a function with digits (LOG10), a sheet name or a text',()=>{
   assert.equal(C.shiftFormula('=LOG10(A1)+SUM(A1:B2)',1,1),'=LOG10(B2)+SUM(B2:C3)','LOG10( は番地 LOG10 ではない');

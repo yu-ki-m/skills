@@ -84,7 +84,8 @@ def prepare(workbook, expand=False):
     by core.js (expand) and the expanded book is returned; any other book is returned as it was given.
     found holds conflicts (cell edges given two different lines, which Excel cannot keep: core.js borderConflicts, with
     the sheet name), notes (core.js expand: texts that read as numbers or dates) and what core.js cautions finds
-    (limits, unreadable, uncomputable, dependent, errors, textFormulas, svgShapes, svgBinds). findings makes sentences of it.
+    (limits, unreadable, uncomputable, dependent, errors, textFormulas, svgShapes, svgBinds, shapeBinds). findings makes
+    sentences of it.
     """
     body = ("const w=JSON.parse(s),notes=[],x=" + ("C.expand(w,n=>notes.push(n))" if expand else "w") + ";C.validate(x);"
             "const conflicts=[];for(const sh of x.sheets)for(const k of C.borderConflicts(x,sh))conflicts.push({sheet:sh.name,...k});"
@@ -131,6 +132,9 @@ def findings(found, own, xlsx=False, kept=False):
     if found["svgBinds"]:
         notes.append("SVGの画像の差し込み（{{名前}} と bind）に、結び付いていない所があります: " + listed(found["svgBinds"]) + "。" +
                      ("SVG の {{名前}} と画像の bind の名前をそろえ、bind には同じシートのセルの番地を書いてください。" if own else ""))
+    if found["shapeBinds"]:
+        notes.append("図形の文字の差し込み（{{名前}} と bind、textLink）に、結び付いていない所があります: " + listed(found["shapeBinds"]) + "。" +
+                     ("図形の text の {{名前}} と bind の名前をそろえ、bind と textLink には同じシートのセルの番地を書いてください。" if own else ""))
     if found["conflicts"]:
         stop.append(conflict_message(found["conflicts"], own, kept))
     return problems, notes
@@ -379,6 +383,8 @@ def build(workbook):
         "/*__STYLE__*/": (ROOT / "assets" / "style.css").read_text(encoding="utf-8"),
         "/*__TOON__*/": (ROOT / "assets" / "toon.js").read_text(encoding="utf-8"),
         "/*__FORMULAS__*/": (ROOT / "assets" / "formulas.js").read_text(encoding="utf-8"),
+        "/*__SHAPE_DEFS__*/": (ROOT / "assets" / "shape-defs.js").read_text(encoding="utf-8"),
+        "/*__SHAPES__*/": (ROOT / "assets" / "shapes.js").read_text(encoding="utf-8"),
         "/*__CORE__*/": (ROOT / "assets" / "core.js").read_text(encoding="utf-8"),
         "/*__APP__*/": (ROOT / "assets" / "app.js").read_text(encoding="utf-8"),
         "/*__DATA__*/": data,

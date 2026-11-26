@@ -122,6 +122,25 @@ def check_sheet(workbook, sheet, info, source_notes=None):
         got_page = {k: page.get(k) for k in want_page}
         if got_page != want_page:
             differ('印刷の設定（A4縦、すべての列を1ページに印刷）', want_page, got_page)
+    # Shapes, in the order they are drawn: where they are and how large before they are turned, the turn, the flips, and
+    # their own text (a text shown from cells, by textLink or bind, is what the cells show, which this does not compute).
+    drawn, shapes = as_list(info.get('shapes')), sheet.get('shapes') or []
+    if len(drawn) != len(shapes):
+        differ('図形の数', len(shapes), len(drawn))
+    for i, (shape, got) in enumerate(zip(shapes, drawn)):
+        r, c, x, y = anchor(sheet, shape)
+        left = sum(widths[k] if k < len(widths) else width_px(sheet, k) * 0.75 for k in range(c)) + x * 0.75
+        top = sum(heights[k] if k < len(heights) else height_px(sheet, k) * 0.75 for k in range(r)) + y * 0.75
+        want = {'左': left, '上': top, '幅': shape['w'] * 0.75, '高さ': shape['h'] * 0.75, '回転': shape.get('rot', 0),
+                '左右反転': bool(shape.get('flipH')), '上下反転': bool(shape.get('flipV'))}
+        have = {'左': got['left'], '上': got['top'], '幅': got['width'], '高さ': got['height'], '回転': got['rotation'],
+                '左右反転': got['flipH'] != 0, '上下反転': got['flipV'] != 0}
+        if 'textLink' not in shape and not shape.get('bind'):
+            want['文字'], have['文字'] = shape.get('text', ''), (got.get('text') or '').replace('\r\n', '\n').replace('\r', '\n')
+        tolerance = {'左': POSITION_TOLERANCE, '上': POSITION_TOLERANCE, '幅': SIZE_TOLERANCE, '高さ': SIZE_TOLERANCE, '回転': 0.5}
+        bad = [k for k in want if (abs(want[k] - have[k]) > tolerance[k] if k in tolerance else want[k] != have[k])]
+        if bad:
+            differ(f'図形 {i + 1}（{shape["id"]}）の' + '・'.join(bad), want, have)
     pictures, images = as_list(info['pictures']), sheet.get('images') or []
     if 'pictures' in reasons:
         if len(pictures) != len(images):

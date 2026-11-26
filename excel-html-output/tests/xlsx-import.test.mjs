@@ -196,6 +196,43 @@ test('Excelに挿入して保存したSVGの画像は、ExcelのSVGの文字の�
   assert.deepEqual(warnings, []);
 });
 
+// tests/fixtures/excel-shapes.xlsx は、デスクトップ版Excel 16.0（ビルド20326）に図形を挿入させて保存した見本である（作り方は
+// tests/fixtures/make-excel-shapes.ps1）。Excelは、自分の既定の見た目をテーマの色の参照（lnRef・fillRef・fontRef）で書き、
+// 変えた所だけを図形自身の色や線で書く。90°回した図形は、回した後の箱で置く。
+test('Excelで挿入して保存した図形は、形・位置・大きさ・回転・反転・調整・色・線・矢印・文字・セルへのリンクごと図形として移す', () => {
+  const {workbook: w, warnings} = fromXlsx(readFileSync(join(SKILL_ROOT, 'tests', 'fixtures', 'excel-shapes.xlsx')), {name: 'excel-shapes.xlsx'});
+  const s = w.sheets[0], at = p => { let x = p.x, y = p.y; for (let c = 0; c < p.c; c++) x += Core.width(s, c); for (let r = 0; r < p.r; r++) y += Core.height(s, r); return [x, y]; };
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(s.shapes.map(({id, r, c, x, y, ...p}) => p), [
+    {shape: 'rect', w: 128, h: 64, text: 'テキスト'},
+    {shape: 'roundRect', w: 160, h: 80, rot: 330, flipH: true, adj: {adj: 30000}},
+    {shape: 'rightArrow', w: 200, h: 80, text: '一行目\n二行目', s: {fill: '#ff0000', lineWidth: 2, lineDash: 'dash', align: 'center', valign: 'middle', size: 14, bold: true}},
+    {shape: 'line', w: 133, h: 80, s: {tailEnd: 'triangle'}},
+    {shape: 'bentConnector3', w: 107, h: 80},
+    {shape: 'rect', w: 160, h: 53, textbox: true, text: 'テキスト ボックス'},
+    {shape: 'rect', w: 160, h: 53, textLink: 'A1', s: {color: '#000000'}},
+    {shape: 'rect', w: 160, h: 53, textLink: 'B1', s: {color: '#000000'}},
+    {shape: 'rect', w: 160, h: 53, rot: 90},
+    {shape: 'ellipse', w: 80, h: 53, s: {fill: 'none', line: 'none'}},
+  ], 'Excelの既定の見た目（テーマの色）は、HTMLの新しい図形の見た目と同じなので書かない。リンクした文字はセルの書式（黒）');
+  // Excel placed them at 48pt (64px) from the left, and 30pt (40px) and so on from the top; its columns are 72px wide
+  // here as the page reads them (Excel's 70.4px at the display scaling the file was saved with), and its rows 25px.
+  assert.deepEqual(at(s.shapes[0]), [64, 41]);
+  assert.deepEqual(at(s.shapes[8]), [66, 414], '90°回した図形は、回した後の箱の中心に戻す');
+  assert.equal(Core.shapeText(w, s, s.shapes[7]), '1,234.50', 'リンクした文字はセルの表示');
+});
+
+test('図形は、書き出して読み込み直しても、同じ形・位置・大きさ・見た目・文字に戻る', () => {
+  const shapes = [{id: 'a', shape: 'wedgeRoundRectCallout', r: 2, c: 1, x: 6, y: 3, w: 160, h: 60, rot: 12, flipV: true, adj: {adj1: -20000, adj2: 70000}, text: '確認\nお願いします',
+    s: {fill: '#fff2cc', line: '#bf9000', lineWidth: 1.5, color: '#000000', align: 'center', valign: 'middle', bold: true}},
+  {id: 'b', shape: 'bentConnector3', r: 8, c: 0, x: 0, y: 0, w: 120, h: 50, flipH: true, adj: {adj1: 30000}, s: {tailEnd: 'arrow', lineDash: 'sysDot'}},
+  {id: 'c', shape: 'rect', textbox: true, r: 12, c: 3, x: 0, y: 0, w: 200, h: 0, rot: 270}];
+  const book = blankBook({sheet: {shapes}});
+  Core.validate(book);
+  const back = fromXlsx(toXlsx(book).bytes).workbook.sheets[0].shapes;
+  assert.deepEqual(back.map(({id, ...p}) => p), shapes.map(({id, ...p}) => p));
+});
+
 test('SVGの画像は、書き出して読み込み直しても、同じSVGの文字と、同じ位置・大きさに戻る', () => {
   const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60"><rect width="120" height="60" rx="8" fill="#e2efda" stroke="#217346"/><text x="60" y="36" text-anchor="middle">検査 &amp; 出荷</text></svg>';
   const book = blankBook({assets: {flow: svg}, sheet: {images: [{id: 'a', asset: 'flow', r: 2, c: 1, x: 6, y: 3, w: 240, h: 120}, {id: 'b', asset: 'flow', r: 9, c: 0, x: 0, y: 0, w: 60, h: 30}]}});

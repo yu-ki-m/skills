@@ -336,6 +336,96 @@ SVGの文字の中に `{{名前}}` と書き、画像の `bind` で名前をセ�
 - 画像を選んだ Ctrl+C（PNG）とxlsxの書き出しには、その時点の表示の文字で入る。
   Excelには結び付きを持たせる仕組みがないので、Excelでセルを変えても図の文字は変わらない。
 
+## 図形
+
+図形は、Excelの「挿入」→「図形」の図形として、シートの `shapes` に置く。
+形はExcelと同じ定義（ECMA-376 の図形の定義、187種類）で描かれ、`shape` には、Excelのファイルでの形の名前を書く。
+ユーザーは、Excelと同じ操作で、図形を動かし、大きさや色を変え、文字を書き換えられる。
+xlsxにしても、Excelの図形のまま渡る。
+
+```json
+"shapes": [
+  {"id": "step1", "shape": "roundRect", "r": 2, "c": 4, "x": 0, "y": 4, "w": 120, "h": 48, "text": "受付", "s": {"align": "center", "valign": "middle"}},
+  {"id": "arrow1", "shape": "rightArrow", "r": 2, "c": 6, "x": 0, "y": 14, "w": 48, "h": 28},
+  {"id": "total", "shape": "wedgeRectCallout", "r": 6, "c": 4, "x": 0, "y": 0, "w": 160, "h": 60, "textLink": "C9",
+   "s": {"fill": "#ffffff", "line": "#c00000", "color": "#c00000", "size": 14}},
+  {"id": "line1", "shape": "straightConnector1", "r": 8, "c": 2, "x": 0, "y": 0, "w": 120, "h": 0, "s": {"tailEnd": "triangle"}}
+]
+```
+
+| 項目 | 意味 |
+|---|---|
+| `id` | 図形のID。同じシートの画像・図形のIDと重ならない文字 |
+| `shape` | 形の名前（下の「形の名前」） |
+| `r`・`c`・`x`・`y` | 左上を置くセル（0始まり）と、そのセルの左上からのずれ（px）。画像と同じく、行や列を挿入・削除すると、図形もセルと一緒に動く |
+| `w`・`h` | 幅と高さ（px、0〜10000）。回す前の大きさである。線は、高さか幅を0にしてよい |
+| `rot` | 右回りの回転の角度（0以上360未満）。図形は、箱の中心を軸に回る |
+| `flipH`・`flipV` | 左右・上下の反転（`true`）。線の向きも反転で表す（反転なしの線は、左上の始点から右下の終点へ引く） |
+| `adj` | 黄色いハンドルの調整の値（例 `{"adj": 30000}`）。名前と既定の値は形ごとに決まっている（下の「調整の値」）。書かなければExcelの既定の形 |
+| `textbox` | テキスト ボックス（`true`）。形は `rect` で、白地に灰色の枠、黒の文字になる |
+| `text` | 図形の文字。改行は `\n`。線には書けない |
+| `textLink` | 図形の文字を結ぶセル（同じシートの番地。例 `"C9"`）。図形の文字がそのセルの表示（表示形式つき）になり、セルを変えると変わる。Excelで図形を選んで数式バーに `=C9` と入れるのと同じで、画面ではユーザーも数式バーで結べる。`text` より優先する |
+| `bind` | `text` の `{{名前}}` に入れるセル（[SVGの文字をセルの値と結ぶ](#svgの文字をセルの値と結ぶbind) と同じ書き方。例 `"text": "合計 {{total}} 件", "bind": {"total": "E10"}`） |
+| `s` | 見た目（下の表）。書かない項目は、Excelが新しい図形に付ける見た目になる |
+
+- 並べた順に奥から手前へ描く（後の図形が手前）。図形は、画像より手前に描く。
+- 1シートに1000個まで。
+- 行や列を挿入・削除すると、`textLink` と `bind` の番地も数式と同じくずれ、結んだセルを削除すると `#REF!` になる。
+- 図形の文字は、形ごとに決まった文字の範囲（矢印なら軸の部分、ひし形なら中央）の、左右7.2pt・上下3.6ptの余白の内側に入り、幅で折り返す。
+  行の間隔は、Excelと同じく文字の大きさのおよそ1.7倍（游ゴシック。メイリオは1.95倍）である。
+  範囲からはみ出した文字は、Excelと同じく切れて見えないので、行数に合う高さにする（11ptの文字なら、1行で35px、2行で60px、3行で85px以上）。
+- `bind` にない `{{名前}}`、`text` に出てこない `bind` の名前、`#REF!` になった結び付きは、ビルドが「注意:」で知らせる。
+
+見た目（`s`）は次のとおりである。
+既定は、Excelが新しい図形に付ける見た目（デスクトップ版Excel 2021で測った値）で、図形・線・テキスト ボックスで違う。
+線・円弧（`arc`）・かっこ（`bracketPair`・`leftBrace` など）は、Excelと同じく塗りなしの線で描かれる。
+
+| 項目 | 値 | 既定（図形 / 線・円弧・かっこ / テキスト ボックス） |
+|---|---|---|
+| `fill` | 塗りつぶしの色 `#rrggbb` か `none` | `#4472c4` / `none` / `#ffffff` |
+| `line` | 枠線の色 `#rrggbb` か `none` | `#172c51` / `#4472c4` / `#bcbcbc` |
+| `lineWidth` | 枠線の太さ（pt、0.25〜100） | 1 / 0.5 / 0.75 |
+| `lineDash` | `solid`（実線）、`sysDot`（点線（丸））、`sysDash`（点線（角））、`dash`（破線）、`dashDot`（一点鎖線）、`lgDash`（長破線）、`lgDashDot`（長鎖線）、`lgDashDotDot`（長二点鎖線） | `solid` |
+| `headEnd`・`tailEnd` | 線の始点・終点の矢印。`none`、`triangle`（矢印）、`arrow`（開いた矢印）、`stealth`（鋭角矢印）、`diamond`（ひし形矢印）、`oval`（円形矢印） | `none` |
+| `font` | フォント名（セルの `font` と同じ） | `Yu Gothic` |
+| `size` | 文字の大きさ（pt、1〜400） | 11 |
+| `bold`・`italic`・`underline`・`strike` | `true` / `false` | `false` |
+| `color` | 文字の色 `#rrggbb` | `#ffffff` / `#000000` / `#000000` |
+| `align` | `left`・`center`・`right` | `left` |
+| `valign` | `top`・`middle`・`bottom` | `top` |
+
+### 形の名前
+
+よく使う形は次のとおりである。
+全部の名前は、分類と日本語の名前つきで `assets/shapes.js` の `GALLERY` と `NAMES` にある（画面の「挿入」→「図形」と同じ並び）。
+
+| 分類 | `shape` |
+|---|---|
+| 線 | `line`（直線）、`straightConnector1`（矢印にする線。`tailEnd` を付ける）、`bentConnector3`（カギ線）、`curvedConnector3`（曲線） |
+| 四角形 | `rect`（正方形/長方形）、`roundRect`（角丸）、`snip1Rect`（1つの角を切り取る）、`round2SameRect`（上の2つの角を丸める） |
+| 基本図形 | `ellipse`（楕円）、`triangle`（二等辺三角形）、`rtTriangle`（直角三角形）、`diamond`（ひし形）、`parallelogram`（平行四辺形）、`trapezoid`（台形）、`pentagon`、`hexagon`、`octagon`、`can`（円柱）、`cube`（直方体）、`plus`（十字形）、`donut`、`foldedCorner`（メモ）、`heart`、`lightningBolt`（稲妻）、`sun`、`moon`、`cloud`（雲）、`smileyFace`、`arc`（円弧）、`bracketPair`（大かっこ）、`bracePair`（中かっこ）、`leftBrace`・`rightBrace` |
+| ブロック矢印 | `rightArrow`・`leftArrow`・`upArrow`・`downArrow`、`leftRightArrow`、`upDownArrow`、`quadArrow`（四方向）、`bentArrow`（折線）、`uturnArrow`、`curvedRightArrow`、`stripedRightArrow`、`notchedRightArrow`（V字型）、`homePlate`（五方向）、`chevron`（山形）、`circularArrow`（環状） |
+| フローチャート | `flowChartProcess`（処理）、`flowChartAlternateProcess`（代替処理）、`flowChartDecision`（判断）、`flowChartInputOutput`（データ）、`flowChartPredefinedProcess`（定義済み処理）、`flowChartDocument`（書類）、`flowChartMultidocument`（複数書類）、`flowChartTerminator`（端子）、`flowChartPreparation`（準備）、`flowChartManualInput`（手操作入力）、`flowChartConnector`（結合子）、`flowChartMagneticDisk`（磁気ディスク） |
+| 星とリボン | `star5`・`star8` など、`irregularSeal1`（爆発）、`ribbon2`、`wave`（波線）、`verticalScroll`（巻物） |
+| 吹き出し | `wedgeRectCallout`（四角形）、`wedgeRoundRectCallout`（角を丸めた四角形）、`wedgeEllipseCallout`（円形）、`cloudCallout`（雲形）、`borderCallout1`（線） |
+| 数式図形 | `mathPlus`、`mathMinus`、`mathMultiply`、`mathDivide`、`mathEqual`、`mathNotEqual` |
+
+### 調整の値（adj）
+
+調整の値は、黄色いハンドルで変わる形の割合で、多くは図形の短い辺か幅・高さに対する100000分率である。
+すべての形の名前と既定の値は、`assets/shape-defs.js` の各形の `av` にある。
+よく使うものは次のとおりである。
+
+| `shape` | 調整（既定） | 変わるもの |
+|---|---|---|
+| `roundRect`、`snip1Rect` | `adj`（16667） | 角の丸み・切り取りの大きさ（短い辺に対する割合。50000まで） |
+| `rightArrow` などのブロック矢印 | `adj1`（50000）、`adj2`（50000） | 軸の太さ（高さに対する割合）、矢じりの長さ（短い辺に対する割合） |
+| `wedgeRectCallout`、`wedgeRoundRectCallout`、`wedgeEllipseCallout` | `adj1`（-20833）、`adj2`（62500） | 吹き出しの先の位置（図形の中心からのずれ。幅・高さに対する割合。例 `{"adj1": -60000, "adj2": 80000}` で左下へ） |
+| `chevron`、`homePlate` | `adj`（50000） | 先のとがりの長さ（短い辺に対する割合） |
+| `bentConnector3` | `adj1`（50000） | 折れ曲がる位置（幅に対する割合） |
+| `can`、`cube` | `adj`（25000） | 上の面の厚み（短い辺に対する割合） |
+| `plus`、`donut`、`frame` | `adj`・`adj1`（25000・25000・12500） | 腕・輪・枠の太さ |
+
 ## 編集状態（AIに渡すテキスト）
 
 「AIに渡す」は、既定でTOONの形式で書き出す。
