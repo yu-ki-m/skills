@@ -12,11 +12,24 @@
      reads it: 0, "" or FALSE, by what it is used for; a formula that gives one shows 0) and ranges (the values of their
      cells row by row, in an array that knows its range). */
   const BLANK = Object.freeze({blank: true});
-  const ERROR = /^#(?:NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|CIRC!)$/;
-  const isErr = x => typeof x === 'string' && ERROR.test(x);
-  const fail = e => { throw Error(e); };
+  /** The names of Excel's error values (a text that is one of them is still a text: '#N/A typed in a cell). */
+  const ERROR = /^#(?:NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A)$/;
+  // Inside the formulas an error value is one of these objects, not its text, so that a text cell holding "#N/A" stays a
+  // text, as in Excel (ISTEXT is TRUE, & joins it, COUNTIF "#N/A" does not count it). The functions below give a formula's
+  // result with its errors as their texts again (evalFormula), or as these objects to core.js, which keeps them apart.
+  class ErrorValue { constructor(name) { this.name = name; } toString() { return this.name; } }
+  const ERRORS = new Map(['#NULL!', '#DIV/0!', '#VALUE!', '#REF!', '#NAME?', '#NUM!', '#N/A'].map(n => [n, Object.freeze(new ErrorValue(n))]));
+  /** The error value of a name ('#N/A'), or undefined for another text. */
+  const errorValue = name => ERRORS.get(name);
+  const NA = errorValue('#N/A');
+  const isErr = x => x instanceof ErrorValue;
+  /** A value as the page outside the formulas holds it: an error as its text. */
+  const outside = v => isErr(v) ? v.name : v;
+  /** A value from outside (a text naming an error is that error, as the page held errors before), in an array too. */
+  const inside = v => Array.isArray(v) ? Object.assign(v.map(inside), {range: v.range, rows: v.rows, cols: v.cols}) : typeof v === 'string' && ERROR.test(v) ? errorValue(v) : v;
+  const fail = e => { throw Error(String(e)); };
   /** The error a thrown Error stands for, or the Error again when it is no Excel error (a bug). */
-  const errorOf = e => { if (e && isErr(e.message)) return e.message; throw e; };
+  const errorOf = e => { if (e && ERRORS.has(e.message)) return ERRORS.get(e.message); throw e; };
   /** The longest text an Excel cell holds. & and CONCATENATE cut a longer text there; the other functions give #VALUE!
       (Excel 16.0 shows #CALC! for CONCAT and TEXTJOIN, but saves it as #VALUE! and takes #CALC! from the clipboard only as
       text, so the page keeps to #VALUE!). */
@@ -46,9 +59,28 @@
   }
   /** x as Excel holds it for showing and comparing: rounded to 15 significant digits (to 14 where 15 would overflow). */
   function digits15(x) {
+    const quick = digits15Quick(x);
+    if (quick) return quick;
     let r = roundDigits(exactDigits(x), 15, 'down');
     if (!Number.isFinite(+('0.' + r.d + 'e' + r.p))) r = roundDigits(exactDigits(x), 14, 'down');
     return r;
+  }
+  /** digits15 from the first 20 digits of x (toPrecision gives them correctly rounded), which decide the rounding at
+      the 15th digit unless the next five are 50000 (maybe an exact half: then null, for the exact digits). Showing many
+      numbers takes this way: it is several times faster than the exact digits. */
+  function digits15Quick(x) {
+    const a = Math.abs(x);
+    if (!(a > 1e-300 && a < 1e300)) return a === 0 ? {d: '', p: 0} : null;
+    let s = a.toPrecision(20), e = 0;
+    const k = s.indexOf('e'); if (k >= 0) { e = +s.slice(k + 1); s = s.slice(0, k); }
+    const dot = s.indexOf('.'); let digits = dot < 0 ? s : s.slice(0, dot) + s.slice(dot + 1);
+    const lead = digits.length - digits.replace(/^0+/, '').length; digits = digits.slice(lead);
+    let p = (dot < 0 ? s.length : dot) - lead + e, head = digits.slice(0, 15);
+    const rest = digits.slice(15);
+    if (rest === '50000') return null;
+    if (rest > '50000') { head = String(+head + 1); if (head.length > 15) { p++; head = head.slice(0, 15); } }
+    head = head.replace(/0+$/, '');
+    return head ? {d: head, p} : {d: '', p: 0};
   }
   const valueOfDigits = ({d, p}, neg) => d ? (neg ? -1 : 1) * Number('0.' + d + 'e' + p) : 0;
   /** x rounded to 15 significant digits. */
@@ -208,7 +240,8 @@
   }
   /** A value as text: a number as Excel writes it (numberText), TRUE and FALSE, an empty cell as "". */
   function toText(v) {
-    if (typeof v === 'string') { if (isErr(v)) fail(v); return v; }
+    if (typeof v === 'string') return v;
+    if (isErr(v)) fail(v);
     if (typeof v === 'number') { if (!Number.isFinite(v)) fail('#NUM!'); return numberText(v); }
     if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
     if (v === BLANK) return '';
@@ -223,32 +256,113 @@
     if (typeof v === 'string' && /^(?:true|false)$/i.test(v)) return /^true$/i.test(v);
     return fail('#VALUE!');
   }
+  // ---- Excel's own rounding of results
+  const MIN_NORMAL = 2 ** -1022;
+  /** A result Excel cannot hold: a number below the smallest normal double is 0 (=1E-307/1E+10 is 0, as measured). */
+  const flush = x => Math.abs(x) < MIN_NORMAL ? 0 : x;
+  const exponentOf = x => { const d = new DataView(new ArrayBuffer(8)); d.setFloat64(0, x); return ((d.getUint32(0) >>> 20) & 0x7ff) - 1023; };
+  /** Excel's correction of a sum that comes out near zero: r = a + b (or a - b) is 0 when its binary exponent is 50 or
+      more below that of the first operand a, as measured (1+7*2^-52 minus 1 is 0, 1+8*2^-52 minus 1 is 2^-49; 1 minus
+      1-15*2^-53 is 0, but 1-8*2^-53 minus 1 stays, its first operand being below 1). Excel makes it on the last operation
+      of a formula when that is + or - (not inside parentheses or an argument: =(0.5-0.4-0.1) and =ABS(0.5-0.4-0.1) stay
+      -2.8E-17, =0.5-0.4-0.1 is 0, =0.5-0.4-0.1+0 stays), and on the last addition of SUM, AVERAGE and SUBTOTAL 1 and 9
+      (not of SUMIF, SUMIFS, AVERAGEIF or SUMPRODUCT), so =IF(SUM(A1:A3)=0,...) with 0.1, 0.2, -0.3 finds 0. */
+  function nearZero(r, a, b) {
+    if (!r || !a || !b || !Number.isFinite(r)) return r;
+    return exponentOf(r) <= exponentOf(a) - 50 ? 0 : r;
+  }
 
   /* ---- Comparison ---------------------------------------------------------------------------------------------------
      Excel orders numbers before texts before FALSE before TRUE, and an empty cell as 0, "" or FALSE by what it is set
-     against. Numbers are compared as they are shown, to 15 significant digits (0.1+0.2=0.3 is TRUE). Texts are equal when
-     they differ only in case (not in width or kana: "Ａ"="A" and "ア"="ｱ" are FALSE), and are ordered as Windows orders
-     them: case does not count, a hyphen or apostrophe only breaks a tie, katakana come before hiragana and half-width
-     before full-width (Intl.Collator, with those ties broken as measured). */
-  const COLLATOR = typeof Intl === 'object' ? new Intl.Collator('ja', {sensitivity: 'base', ignorePunctuation: true}) : null;
+     against. Numbers are compared as they are shown, to 15 significant digits (0.1+0.2=0.3 is TRUE). Texts are compared
+     as Windows sorts Japanese text, case aside, as measured on 63,190 pairs of 356 texts (compareText). */
   const sameText = (a, b) => a === b || a.toLowerCase() === b.toLowerCase();
-  function tieRank(s) {
-    let punct = 0, kana = 0, wide = 0;
-    for (const ch of s) {
-      const c = ch.codePointAt(0);
-      if (/[\p{P}\p{S}]/u.test(ch)) punct++;
-      if (c >= 0x3041 && c <= 0x309f) kana++;
-      if (c >= 0xff01 && c <= 0xff5e || c >= 0x3000 && c <= 0x30ff) wide++;
+  const JA = typeof Intl === 'object' ? new Intl.Collator('ja', {sensitivity: 'base'}) : null;
+  // The symbols after the spaces, in Excel's order: one string per place, characters in one place being equal ("《¢").
+  const SYMBOLS = ['!', '"', '#', '$', '%', '&', '(', ')', '*', ',', '､', '、', '.', '｡', '。', '/', ':', ';', '?', '@', '[', '＼', ']', '^', '_', '`', '{', '|', '}', '~', '¡', '¨',
+    '￣', '´', '¿', '‘', '’', '“', '”', '′', '″', '〈', '〉', '《¢', '￠', '£', '￡', '》', '\\¥', '￥', '｢', '「', '｣', '」', '『', '』', '【', '】', '〔', '€', '〕', '〃', '〆', '+', '<',
+    '=', '≠', '>', '±', '«', '»', '×', '÷', '∥', '∴', '≦', '≧', '■', '□', '▲', '△', '▼', '▽', '◆', '◇', '○', '◎', '●', '↑', '→', '↓', '←', '§', '©', '®', '°', '･', '・', '‥',
+    '…', '〒', '〓', '☆', '★', '♀', '♂', '•', '※'];
+  const SYMBOL = new Map(); SYMBOLS.forEach((g, i) => { for (const ch of g) SYMBOL.set(ch, i); });
+  const GOJUON = 'あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわゐゑをん';
+  const SMALL_KANA = {'ぁ': 'あ', 'ぃ': 'い', 'ぅ': 'う', 'ぇ': 'え', 'ぉ': 'お', 'っ': 'つ', 'ゃ': 'や', 'ゅ': 'ゆ', 'ょ': 'よ', 'ゎ': 'わ', 'ゕ': 'か', 'ゖ': 'け'};
+  const VOICED_KANA = 'がぎぐげござじずぜぞだぢづでどばびぶべぼ', VOICED_BASE = 'かきくけこさしすせそたちつてとはひふへほ', HALF_KANA_TO = 'をぁぃぅぇぉゃゅょっーあいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわん';
+  const EXPANDS = {'æ': 'ae', 'ß': 'ss', 'œ': 'oe', '№': 'no', '℡': 'tel', '™': 'tm'};
+  const textKeys = new Map();
+  /** The sort weights of a text, one unit per character as Windows weighs it: c (class: 0 voiced marks, 1 spaces,
+      2 symbols, 3 digits, 4 Roman numerals, 5 Latin letters, 6 other letters, 7 kana, 8 kanji, 9 a repeat mark that
+      repeats nothing), p (the letter), and the weights that break a tie in turn: s (voiced, accented), z (small kana
+      first), r (a repeat mark after its vowel: カア before カー), t (width and kind: half-width, full-width; ｶ カ か).
+      Hyphens and apostrophes weigh nothing but the last tie (specials: [position, kind]). */
+  function textKey(text) {
+    let key = textKeys.get(text);
+    if (key) return key;
+    const out = [], specials = [], chars = [...text], unit = (c, p, t = 0, s = 0, z = 0) => out.push({c, p, s, z, r: 0, t});
+    for (let i = 0; i < chars.length; i++) {
+      let ch = chars[i]; const code = ch.codePointAt(0), last = out[out.length - 1];
+      if ("'-－‐–—".includes(ch)) { specials.push([i, "'-－‐–—".indexOf(ch)]); continue; }
+      if ('゛ﾞ゜ﾟ'.includes(ch)) { const voice = '゛ﾞ'.includes(ch) ? 1 : 2; if (last && last.c === 7 && !last.s) last.s = voice; else unit(0, voice); continue; }
+      if (/\s/.test(ch)) { const w = ' 　 '.indexOf(ch); unit(1, 0, w < 0 ? 3 : w); continue; }
+      // A repeat mark repeats what comes before it: ー the vowel after a kana (カー is カア, after it), ゝ and ヽ the kana
+      // (すゝむ after すすむ; ゞ voiced), 々 the kanji (人々 after 人人), and ー a letter as it is (aー is aa); alone or
+      // first, it comes after every character (ー, ヽ, ゝ, 々 and ― are all equal so).
+      if ('ーｰ―ヽヾゝゞ々'.includes(ch)) {
+        if (last && last.c === 7) out.push('ゝヽゞヾ'.includes(ch) ? {...last, s: 'ゞヾ'.includes(ch) ? 1 : 0, r: 1} : {...last, p: 'あいうえお'[GOJUON.indexOf(last.p) % 5], s: 0, z: 1, r: 1});
+        else if (last && last.c > 2) out.push({...last, r: last.c === 8 ? 1 : 0}); else unit(9, 0);
+        continue;
+      }
+      if (SYMBOL.has(ch)) { unit(2, SYMBOL.get(ch)); continue; }
+      let t = 0;
+      if (code >= 0xff01 && code <= 0xff5e) { ch = String.fromCharCode(code - 0xfee0); t = 1; } // full-width: after the half-width one
+      if (SYMBOL.has(ch)) { unit(2, SYMBOL.get(ch), t); continue; }
+      if (ch >= '0' && ch <= '9') { unit(3, +ch, t); continue; }
+      if (ch === '〇') { unit(3, 0, 2); continue; }
+      if (code >= 0x2460 && code <= 0x2473) { unit(3, code - 0x245f, 2); continue; } // ① is 1 (after １); ⑩ and on come after 9
+      if (code >= 0x2160 && code <= 0x217f) { unit(4, (code - 0x2160) % 16); continue; } // Ⅰ is ⅰ
+      if (ch === '∞') { unit(4, 99); continue; }
+      const lower = ch.toLowerCase();
+      // ß is ss and æ ae, but № comes after No (and ℃ after C, ㎝ is cm).
+      if (EXPANDS[lower]) { for (const x of EXPANDS[lower]) unit(5, x, 'ßæœ'.includes(lower) ? 0 : 2); continue; }
+      if (ch === '℃') { unit(5, 'c', 2); continue; }
+      if (code >= 0x3380 && code <= 0x33df && /^[a-z]+$/.test(ch.normalize('NFKC').toLowerCase())) { for (const x of ch.normalize('NFKC').toLowerCase()) unit(5, x); continue; }
+      if (lower >= 'a' && lower <= 'z') { unit(5, lower, t); continue; }
+      const nfd = lower.normalize('NFD');
+      if (nfd[0] >= 'a' && nfd[0] <= 'z') { unit(5, nfd[0], 0, 1 + nfd.codePointAt(1) % 64); continue; }
+      if (lower === 'ø') { unit(5, 'o', 0, 9); continue; }
+      if (code < 0x3000 && /\p{L}/u.test(ch)) { unit(6, lower.codePointAt(0)); continue; }
+      // Kana: the syllable, then voiced and small, then half-width katakana, katakana, hiragana.
+      let k = null, kind = 2;
+      if (code >= 0x3041 && code <= 0x3096) k = ch;
+      else if (code >= 0x30a1 && code <= 0x30f6) { k = String.fromCharCode(code - 0x60); kind = 1; }
+      else if (code >= 0xff66 && code <= 0xff9d) { k = HALF_KANA_TO[code - 0xff66]; kind = 0; }
+      if (k) {
+        let s = 0, z = 1;
+        if (SMALL_KANA[k]) { k = SMALL_KANA[k]; z = 0; }
+        if (k === 'ゔ') { k = 'う'; s = 1; } else if (VOICED_KANA.includes(k)) { k = VOICED_BASE[VOICED_KANA.indexOf(k)]; s = 1; }
+        else if ('ぱぴぷぺぽ'.includes(k)) { k = 'はひふへほ'['ぱぴぷぺぽ'.indexOf(k)]; s = 2; }
+        if (GOJUON.includes(k)) { out.push({c: 7, p: k, s, z, r: 0, t: kind}); continue; }
+      }
+      // Kanji in the order of JIS (Intl.Collator for Japanese); ㈱ as 株.
+      const han = code >= 0x3200 && code <= 0x33ff ? ch.normalize('NFKC').replace(/[()]/g, '') : ch;
+      if (/^\p{Script=Han}$/u.test(han)) { unit(8, han, han === ch ? 0 : 1); continue; }
+      unit(2, 1000 + code); // another symbol: after the measured ones
     }
-    return [punct, kana, wide];
+    key = {out, specials};
+    if (textKeys.size > 10000) textKeys.clear();
+    textKeys.set(text, key);
+    return key;
   }
+  const primaryOrder = (a, b) => a.c !== b.c ? a.c - b.c : a.c === 7 ? GOJUON.indexOf(a.p) - GOJUON.indexOf(b.p) : a.c === 8 ? (JA ? JA.compare(a.p, b.p) : 0) || (a.p < b.p ? -1 : a.p > b.p ? 1 : 0) : a.p < b.p ? -1 : a.p > b.p ? 1 : 0;
+  function levelOrder(x, y, f) { for (let i = 0; i < Math.min(x.length, y.length); i++) { const d = f(x[i], y[i]); if (d) return d; } return x.length - y.length; }
+  /** Excel's order of two texts. Level by level over the whole texts: the letters (shorter first when one starts the
+      other), then voicing and accents, small kana, repeat marks, width and kind of kana, and last hyphens and apostrophes
+      (later in the text first: "ab" < "ab-" < "a'b" < "a-b" < "-ab"). Equal texts are equal for = too: "ß"="ss",
+      "aー"="aa", "ガ"="カ゛" are TRUE, "Ａ"="A" and "ア"="ｱ" FALSE. */
   function compareText(a, b) {
     if (sameText(a, b)) return 0;
-    const primary = COLLATOR ? COLLATOR.compare(a, b) : (a.toLowerCase() < b.toLowerCase() ? -1 : 1);
-    if (primary) return primary;
-    const x = tieRank(a), y = tieRank(b);
-    for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i];
-    return a < b ? -1 : a > b ? 1 : 0;
+    const x = textKey(a), y = textKey(b);
+    return levelOrder(x.out, y.out, primaryOrder) || levelOrder(x.out, y.out, (p, q) => p.s - q.s) || levelOrder(x.out, y.out, (p, q) => p.z - q.z) ||
+      levelOrder(x.out, y.out, (p, q) => p.r - q.r) || levelOrder(x.out, y.out, (p, q) => p.t - q.t) || levelOrder(x.specials, y.specials, (p, q) => q[0] - p[0] || p[1] - q[1]);
   }
   const rank = v => typeof v === 'number' ? 0 : typeof v === 'string' ? 1 : 2;
   /** Excel's order of two values (no errors): negative, 0 or positive. */
@@ -286,14 +400,16 @@
   /** The test that a criterion of COUNTIF, SUMIF and the like makes of a cell's value, as measured. A number (also written
       as text, "5" or "=5.0", spaces around it allowed) finds the numbers equal to it and the texts that read as such a
       number; "<>5" leaves out only the numbers. <, <=, > and >= compare numbers with numbers, texts with texts and TRUE
-      or FALSE with TRUE or FALSE. A text finds the texts equal to it, without regard to case and with * ? ~. "" finds
-      empty cells and empty texts, "=" only empty cells, "<>" all but empty cells. An empty cell given as the criterion is
-      0, and an error (also the text "#N/A") finds the cells with that error. */
+      or FALSE with TRUE or FALSE. A text finds the texts equal to it, without regard to case; with * or ? it is a pattern
+      (where ~ takes the next character as it is), and without them it is compared as it is ("~x" finds ~x, not x). ""
+      finds empty cells and empty texts, "=" only empty cells, "<>" all but empty cells. An empty cell given as the
+      criterion is 0, and an error, or a text that names one ("#N/A", also from a cell), finds the cells with that error
+      (not the texts "#N/A", as measured). */
   function criterion(c) {
     if (isErr(c)) return v => v === c;
     if (c === BLANK) c = 0;
     const SIGN = {'<': x => x < 0, '<=': x => x <= 0, '>': x => x > 0, '>=': x => x >= 0};
-    const numberIs = n => v => typeof v === 'number' && compare(v, n) === 0 || typeof v === 'string' && !isErr(v) && textNumber(v) !== null && compare(textNumber(v), n) === 0;
+    const numberIs = n => v => typeof v === 'number' && compare(v, n) === 0 || typeof v === 'string' && textNumber(v) !== null && compare(textNumber(v), n) === 0;
     if (typeof c === 'number') return numberIs(c);
     if (typeof c === 'boolean') return v => v === c;
     const m = /^(<=|>=|<>|=|<|>)?([\s\S]*)$/.exec(c), op = m[1] || '', operand = m[2];
@@ -302,18 +418,20 @@
       if (op === '=') return v => v === BLANK;
       if (op === '<>') return v => v !== BLANK;
     }
-    const n = textNumber(operand), flag = /^(?:true|false)$/i.test(operand) ? /^true$/i.test(operand) : null;
+    const n = textNumber(operand), flag = /^(?:true|false)$/i.test(operand) ? /^true$/i.test(operand) : null, error = errorValue(operand);
+    // Without * or ?, texts are equal as = finds them (COUNTIF(A1,"ss") counts ß, as measured), unlike MATCH's.
+    const like = /[*?]/.test(operand) ? text => matchText(operand, text) : text => compareText(operand, text) === 0;
     if (op === '<>') {
-      if (isErr(operand)) return v => v !== operand;
+      if (error) return v => v !== error;
       if (n !== null) return v => !(typeof v === 'number' && compare(v, n) === 0);
       if (flag !== null) return v => v !== flag;
-      return v => !(typeof v === 'string' && !isErr(v) && matchText(operand, v));
+      return v => !(typeof v === 'string' && like(v));
     }
     if (op === '' || op === '=') {
-      if (isErr(operand)) return v => v === operand;
+      if (error) return v => v === error;
       if (n !== null) return numberIs(n);
       if (flag !== null) return v => v === flag;
-      return v => typeof v === 'string' && !isErr(v) && matchText(operand, v);
+      return v => typeof v === 'string' && like(v);
     }
     if (n !== null) return v => typeof v === 'number' && SIGN[op](compare(v, n));
     if (flag !== null) return v => typeof v === 'boolean' && SIGN[op](compare(v, flag));
@@ -393,8 +511,28 @@
     if (x < 0) return {tokens: numeric[1], sign: false};
     return {tokens: numeric[2], sign: false};
   }
+  /** How a plain section (literals, then 0 or #,##0, then .00 and %, then literals: "¥#,##0", "0.0%", "-#,##0") shows a
+      number, or null for any other section: the formats a sheet shows most take this short way. */
+  function plainPlan(tokens) {
+    if (tokens.plain !== undefined) return tokens.plain;
+    let shape = '', before = '', after = '', at = 0;
+    const kinds = tokens.map(t => t.k === 'code' && /^[0#,.%]$/.test(t.v) ? t.v : t.k === 'lit' || t.k === 'code' && !/^[0#?/eE]$/.test(t.v) && !DATE_CODE.test(t.v) ? 'L' : t.k === 'cond' || t.k === 'locale' ? '' : '?');
+    while (at < kinds.length && (kinds[at] === 'L' || kinds[at] === '')) { if (kinds[at]) before += tokens[at].v; at++; }
+    while (at < kinds.length && /^[0#,.%]$/.test(kinds[at])) shape += kinds[at++];
+    while (at < kinds.length && (kinds[at] === 'L' || kinds[at] === '')) { if (kinds[at]) after += tokens[at].v; at++; }
+    const m = /^(#,##)?(0+)(?:\.(0+))?(%?)$/.exec(shape);
+    tokens.plain = at === kinds.length && m ? {before, after, group: !!m[1], ints: m[2].length, decimals: (m[3] || '').length, percent: !!m[4]} : null;
+    return tokens.plain;
+  }
   /** x (a number, its sign already taken care of) in a section of digit places. */
   function formatDigits(x, tokens) {
+    const plan = plainPlan(tokens);
+    if (plan) {
+      const [int, frac] = fixedParts(roundPlaces(digits15(plan.percent ? x * 100 : x), plan.decimals));
+      let s = int.padStart(plan.ints, '0');
+      if (plan.group) s = s.replace(/\d(?=(?:\d{3})+$)/g, '$&,');
+      return plan.before + s + (plan.decimals ? '.' + frac.padEnd(plan.decimals, '0').slice(0, plan.decimals) : '') + (plan.percent ? '%' : '') + plan.after;
+    }
     tokens = tokens.filter(t => t.k !== 'cond' && t.k !== 'locale');
     const isPlace = t => t.k === 'code' && /^[0#?]$/.test(t.v);
     let point = -1, exp = -1, slash = -1, percent = 0;
@@ -577,15 +715,25 @@
     return out.join('');
   }
   /** TEXT(value, format): value is a number, a text, TRUE / FALSE or an empty cell. */
+  const formatCache = new Map();
+  /** The sections of a format, read once for each format (a sheet shows many numbers in a few formats). */
+  function formatSections(fmt) {
+    let sections = formatCache.get(fmt);
+    if (sections) return sections;
+    if (/^general$/i.test(fmt.trim())) fail('#VALUE!');
+    const tokens = formatTokens(fmt); sections = [[]];
+    for (const t of tokens) { if (t.k === 'sep') sections.push([]); else sections[sections.length - 1].push(t); }
+    // Every section must be right, also one the value does not use: TEXT(1,"0;0y") is #VALUE!.
+    sections.forEach((section, i) => { if (isDateSection(section)) { if (i === 3) fail('#VALUE!'); secondFraction(section); } });
+    if (formatCache.size > 500) formatCache.clear();
+    formatCache.set(fmt, sections);
+    return sections;
+  }
   function formatValue(value, fmt) {
     if (value === BLANK) value = 0;
     if (typeof value === 'string') { const n = textNumber(value); if (n !== null) value = n; }
     if (fmt === '') return '';
-    if (/^general$/i.test(fmt.trim())) fail('#VALUE!');
-    const tokens = formatTokens(fmt), sections = [[]];
-    for (const t of tokens) { if (t.k === 'sep') sections.push([]); else sections[sections.length - 1].push(t); }
-    // Every section must be right, also one the value does not use: TEXT(1,"0;0y") is #VALUE!.
-    sections.forEach((section, i) => { if (isDateSection(section)) { if (i === 3) fail('#VALUE!'); secondFraction(section); } });
+    const sections = formatSections(fmt);
     if (typeof value !== 'number') {
       const text = typeof value === 'boolean' ? (value ? 'TRUE' : 'FALSE') : value;
       const section = sections.length >= 4 ? sections[3] : sections.length === 1 && sections[0].some(t => t.k === 'at') ? sections[0] : null;
@@ -691,10 +839,15 @@
   }
 
   /* ---- Reading a formula ------------------------------------------------------------------------------------------
-     References, numbers, texts, errors, function calls (an argument may be left empty: =IF(TRUE,) or =TEXTJOIN(,,A1:A3)),
-     and operators with Excel's precedence: a minus sign before ^ (=-2^2 is 4), %, ^, * /, + -, &, comparisons; all of
-     them from left to right (=2^3^2 is 64). A reference is not a function name (LOG10( is the function). */
-  const TOKEN = /\s*(?:(\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)|("(?:[^"]|"")*")|(\$?[A-Z]{1,3}\$?[1-9]\d*)(?![A-Z0-9_.(])|([A-Z_][A-Z_0-9.]*)|(<=|>=|<>|[+\-*/^%&=<>(),:])|(#(?:REF!|N\/A|DIV\/0!|VALUE!|NAME\?|NUM!|NULL!)))/iy;
+     References (also after the name of a sheet: Sheet1!A1, 'Q1 data'!A1:B2), numbers, texts, errors, names (=A0, =税率:
+     Excel knows a name only when the book defines one, so it is #NAME?), function calls (an argument may be left empty:
+     =IF(TRUE,) or =TEXTJOIN(,,A1:A3)), and operators with Excel's precedence: the intersection of two references (a
+     space: =A1:B2 B1:C3 is B1:B2, and =A1+B1 B1 is A1+B1), a minus sign before ^ (=-2^2 is 4), %, ^, * /, + -, &,
+     comparisons; all of them from left to right (=2^3^2 is 64). A reference is not a function name (LOG10( is the
+     function), and letters and digits past Excel's last column or row are a name (=XFE1 and =A1048577 are #NAME?). */
+  const TOKEN = /(\s*)(?:(\d+(?:\.\d*)?(?:e[+-]?\d+)?|\.\d+(?:e[+-]?\d+)?)|("(?:[^"]|"")*")|(?:('(?:[^']|'')+'|[A-Z_\u0080-￿][A-Z0-9_.\u0080-￿]*)!)?(\$?[A-Z]{1,3}\$?[1-9]\d*)(?![A-Z0-9_.(\u0080-￿])|([A-Z_\u0080-￿][A-Z0-9_.\u0080-￿]*)|(<=|>=|<>|[+\-*/^%&=<>(),:])|(#(?:REF!|N\/A|DIV\/0!|VALUE!|NAME\?|NUM!|NULL!)))/iy;
+  /** The name of a sheet as a formula writes it before a reference: 'Q1 data' in quotes ('' for '), or Sheet1. */
+  const sheetText = t => t[0] === "'" ? t.slice(1, -1).replace(/''/g, "'") : t;
   const PREC = {'=': 1, '<>': 1, '<': 1, '>': 1, '<=': 1, '>=': 1, '&': 2, '+': 3, '-': 3, '*': 4, '/': 4, '^': 5};
   // The Japanese Excel shows DBCS as JIS; a formula written with JIS is read as DBCS.
   const ALIASES = {JIS: 'DBCS'};
@@ -708,36 +861,70 @@
     let digits = m[1] + m[2], point = m[1].length + (m[3] ? +m[3] : 0);
     const lead = digits.match(/^0*/)[0].length;
     digits = digits.slice(lead); point -= lead;
-    return digits.length <= 15 ? +text : Number('0.' + digits.slice(0, 15) + 'e' + point);
+    // A number below the smallest normal double is 0, as Excel reads it (=1E-308 is =0).
+    return flush(digits.length <= 15 ? +text : Number('0.' + digits.slice(0, 15) + 'e' + point));
   }
-  function parse(formula) {
+  /** The tokens of a formula (from the character after =): {k, v, sp (a space before it), at, end (where it is)}. */
+  function tokens(formula) {
     const tok = []; let p = 1, m;
     while (p < formula.length) {
       if (!formula.slice(p).trim()) break;
       TOKEN.lastIndex = p; m = TOKEN.exec(formula);
       if (!m) fail('#NAME?');
-      tok.push(m[1] ? {k: 'num', v: numberLiteral(m[1])} : m[2] ? {k: 'str', v: m[2].slice(1, -1).replace(/""/g, '"')} : m[3] ? {k: 'ref', v: m[3].toUpperCase()}
-        : m[4] ? {k: 'id', v: m[4].toUpperCase()} : m[5] ? {k: m[5], v: m[5]} : {k: 'err', v: m[6].toUpperCase()});
+      let t;
+      if (m[2]) t = {k: 'num', v: numberLiteral(m[2])};
+      else if (m[3]) t = {k: 'str', v: m[3].slice(1, -1).replace(/""/g, '"')};
+      else if (m[5]) {
+        const v = m[5].toUpperCase(), [r, c] = coordOf(v);
+        if (r < 1048576 && c < 16384) t = {k: 'ref', v, ...(m[4] !== undefined ? {sheet: sheetText(m[4])} : {})};
+        else if (m[4] === undefined) t = {k: 'id', v};
+        else fail('#NAME?');
+      }
+      else if (m[6]) t = {k: 'id', v: m[6].toUpperCase()};
+      else if (m[7]) t = {k: m[7], v: m[7]};
+      else t = {k: 'err', v: errorValue(m[8].toUpperCase())};
+      tok.push(Object.assign(t, {sp: m[1].length > 0, at: p + m[1].length, end: TOKEN.lastIndex}));
       p = TOKEN.lastIndex;
     }
+    return tok;
+  }
+  const isReference = n => n.op === 'ref' || n.op === 'isect';
+  const areaLike = n => isReference(n) || n.op === 'name';
+  function parse(formula) {
+    const tok = tokens(formula);
     let i = 0; const peek = () => tok[i]?.k, eat = k => { if (peek() !== k) fail('#VALUE!'); return tok[i++]; };
     function expression(min = 0) {
       let left;
       if (peek() === '+' || peek() === '-') { const sign = tok[i++].k; left = {op: 'unary', sign, x: expression(6)}; }
-      else if (peek() === '(') { i++; left = expression(); eat(')'); }
+      else if (peek() === '(') { i++; left = {...expression(), paren: true}; eat(')'); }
       else if (peek() === 'num' || peek() === 'str' || peek() === 'err') left = {op: 'literal', v: tok[i++].v};
-      else if (peek() === 'ref') { const a = tok[i++].v; let b; if (peek() === ':') { i++; b = eat('ref').v; } left = {op: 'ref', a, b}; }
+      else if (peek() === 'ref') {
+        const a = tok[i++]; let b;
+        // The end of a range is on the sheet of its start (Sheet1!A1:A3, Sheet1!A1:Sheet1!A3).
+        if (peek() === ':') { i++; b = eat('ref'); if (b.sheet !== undefined && (a.sheet === undefined || !sameText(a.sheet, b.sheet))) fail('#VALUE!'); }
+        left = {op: 'ref', a: a.v, b: b?.v, ...(a.sheet !== undefined ? {sheet: a.sheet} : {})};
+      }
       else if (peek() === 'id') {
         const name = tok[i++].v;
-        if (['TRUE', 'FALSE'].includes(name) && peek() !== '(') left = {op: 'literal', v: name === 'TRUE'};
-        else {
-          eat('('); const args = [];
+        // A name and a parenthesis apart are not a call but the intersection of a name and a reference (=SUM (A1) is
+        // #NAME? in Excel, =ABS (-1) a formula Excel does not take).
+        if (peek() === '(' && !tok[i].sp) {
+          i++; const args = [];
           const arg = () => peek() === ',' || peek() === ')' ? {op: 'missing'} : expression();
           if (peek() !== ')') { args.push(arg()); while (peek() === ',') { i++; args.push(arg()); } }
           eat(')'); left = {op: 'call', name: ALIASES[name] || name, args};
         }
+        else if (name === 'TRUE' || name === 'FALSE') left = {op: 'literal', v: name === 'TRUE'};
+        else left = {op: 'name', name};
       } else fail('#VALUE!');
       while (true) {
+        // A space between two references is their intersection, which comes before every other operator. A name may be
+        // a range of the book (Excel's), so it may stand on either side; its value is #NAME? (the page knows no name).
+        if (min <= 7 && tok[i]?.sp && areaLike(left) && (peek() === 'ref' || peek() === '(' || peek() === 'id')) {
+          const right = expression(8);
+          if (!areaLike(right)) fail('#NAME?');
+          left = {op: 'isect', l: left, r: right}; continue;
+        }
         if (peek() === '%') { i++; left = {op: 'percent', x: left}; continue; }
         const op = peek(), pr = PREC[op];
         if (pr === undefined || pr < min) break;
@@ -747,6 +934,8 @@
     }
     const ast = expression();
     if (i !== tok.length) fail('#NAME?');
+    // The last operation of the formula, when it is + or - outside parentheses, gets Excel's correction near zero.
+    if (ast.op === 'binary' && (ast.sign === '+' || ast.sign === '-') && !ast.paren) ast.top = true;
     return ast;
   }
 
@@ -782,7 +971,9 @@
   const sameNumber = (a, b) => a === b || to15(a) === to15(b);
   const order = compare;
   const finite = x => Number.isFinite(x) ? x : fail('#NUM!');
-  function binary(op, a, b) {
+  /** a op b; top: the last operation of the formula (see nearZero). A product, quotient or power below the smallest
+      normal double is 0, as in Excel; a sum or difference is not (Excel keeps 2.2E-308 minus 3.3E-308). */
+  function binary(op, a, b, top = false) {
     switch (op) {
       case '&': return (toText(a) + toText(b)).slice(0, MAX_TEXT);
       case '=': return order(a, b) === 0;
@@ -791,10 +982,12 @@
       case '>': return order(a, b) > 0;
       case '<=': return order(a, b) <= 0;
       case '>=': return order(a, b) >= 0;
-      case '+': return finite(toNumber(a) + toNumber(b));
-      case '-': return finite(toNumber(a) - toNumber(b));
-      case '*': return finite(toNumber(a) * toNumber(b));
-      case '/': { const x = toNumber(a), y = toNumber(b); if (y === 0) fail('#DIV/0!'); return finite(x / y); }
+      case '+': case '-': {
+        const x = toNumber(a), y = toNumber(b), r = finite(op === '+' ? x + y : x - y);
+        return top ? nearZero(r, x, op === '+' ? y : -y) : r;
+      }
+      case '*': return flush(finite(toNumber(a) * toNumber(b)));
+      case '/': { const x = toNumber(a), y = toNumber(b); if (y === 0) fail('#DIV/0!'); return flush(finite(x / y)); }
       case '^': return power(toNumber(a), toNumber(b));
     }
     return fail('#VALUE!');
@@ -806,10 +999,10 @@
   function power(x, y) {
     if (x === 0 && y === 0) fail('#NUM!');
     if (x === 0 && y < 0) fail('#DIV/0!');
-    if (Number.isInteger(y)) return finite(x ** y);
+    if (Number.isInteger(y)) return flush(finite(x ** y));
     if (x < 0) { const k = 1 / y; if (!Number.isInteger(k) || k % 2 === 0) fail('#NUM!'); }
     const a = Math.abs(x), p = y === 0.5 ? Math.sqrt(a) : y < 0 ? 1 / Math.exp(-y * Math.log(a)) : Math.exp(y * Math.log(a));
-    return finite(x < 0 ? -p : p);
+    return flush(finite(x < 0 ? -p : p));
   }
   /** f over one value, or over every value of an array in array mode (an error in a value stays in its place). */
   function lift1(x, env, arr, f) {
@@ -822,7 +1015,7 @@
   function lift2(a, b, env, arr, f) {
     if (arr && (Array.isArray(a) || Array.isArray(b))) {
       const da = Array.isArray(a) ? dims(a) : [1, 1], db = Array.isArray(b) ? dims(b) : [1, 1], rows = Math.max(da[0], db[0]), cols = Math.max(da[1], db[1]);
-      const at = (v, [vr, vc], r, c) => !Array.isArray(v) ? v : (vr === 1 || r < vr) && (vc === 1 || c < vc) ? v[(vr === 1 ? 0 : r) * vc + (vc === 1 ? 0 : c)] : '#N/A';
+      const at = (v, [vr, vc], r, c) => !Array.isArray(v) ? v : (vr === 1 || r < vr) && (vc === 1 || c < vc) ? v[(vr === 1 ? 0 : r) * vc + (vc === 1 ? 0 : c)] : NA;
       const out = [];
       for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
         const x = at(a, da, r, c), y = at(b, db, r, c);
@@ -834,11 +1027,30 @@
     b = single(b, env); if (isErr(b)) fail(b);
     return f(a, b);
   }
+  /** The rows and columns a reference or an intersection takes ({r1, c1, r2, c2, sheet}), or null for an empty one. */
+  function areaOf(n) {
+    if (n.op === 'name') fail('#NAME?');
+    if (n.op === 'ref') { const [r1, c1] = coordOf(n.a), [r2, c2] = coordOf(n.b || n.a); return {r1: Math.min(r1, r2), c1: Math.min(c1, c2), r2: Math.max(r1, r2), c2: Math.max(c1, c2), sheet: n.sheet}; }
+    const a = areaOf(n.l), b = areaOf(n.r);
+    if (!a || !b) return null;
+    if (a.sheet !== undefined && b.sheet !== undefined && !sameText(a.sheet, b.sheet)) fail('#VALUE!');
+    const q = {r1: Math.max(a.r1, b.r1), c1: Math.max(a.c1, b.c1), r2: Math.min(a.r2, b.r2), c2: Math.min(a.c2, b.c2), sheet: a.sheet ?? b.sheet};
+    return q.r1 <= q.r2 && q.c1 <= q.c2 ? q : null;
+  }
+  /** The value of a cell or the values of a range. A reference that names its own sheet is a reference like any other
+      (=Sheet1!A2 on Sheet1); one to another sheet is #NAME?, since the page computes each sheet by itself. */
+  function reference(n, env) {
+    if (n.sheet !== undefined && !(env.sheet !== undefined && sameText(n.sheet, env.sheet))) fail('#NAME?');
+    return env.ref(n.a, n.b);
+  }
   function run(n, env, arr) {
     switch (n.op) {
       case 'literal': return n.v;
       case 'missing': return BLANK;
-      case 'ref': return env.ref(n.a, n.b);
+      case 'ref': return reference(n, env);
+      // References without a cell in common are #NULL! (=A1 A3), as in Excel.
+      case 'isect': { const q = areaOf(n); if (!q) fail('#NULL!'); const one = q.r1 === q.r2 && q.c1 === q.c2; return reference({op: 'ref', a: cellName(q.r1, q.c1), b: one ? undefined : cellName(q.r2, q.c2), sheet: q.sheet}, env); }
+      case 'name': return fail('#NAME?');
       case 'unary': {
         const x = run(n.x, env, arr);
         return n.sign === '+' ? x : lift1(x, env, arr, v => { const r = -toNumber(v); return r === 0 ? 0 : r; }); // =+"5" stays the text 5
@@ -848,7 +1060,7 @@
         // The left operand is looked at first: its error is the result even when the right one has an error too.
         let a = run(n.l, env, arr);
         if (!arr || !Array.isArray(a)) { a = single(a, env); if (isErr(a)) fail(a); }
-        return lift2(a, run(n.r, env, arr), env, arr, (x, y) => binary(n.sign, x, y));
+        return lift2(a, run(n.r, env, arr), env, arr, (x, y) => binary(n.sign, x, y, n.top && !arr));
       }
       case 'call': return call(n, env, arr);
     }
@@ -895,7 +1107,7 @@
       if (lifted.some(Boolean)) {
         const shapes = values.map((v, i) => lifted[i] ? dims(v) : [1, 1]), rows = Math.max(...shapes.map(s => s[0])), cols = Math.max(...shapes.map(s => s[1])), out = [];
         for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
-          const args = values.map((v, i) => { if (!lifted[i]) return v; const [vr, vc] = shapes[i]; return (vr === 1 || r < vr) && (vc === 1 || c < vc) ? v[(vr === 1 ? 0 : r) * vc + (vc === 1 ? 0 : c)] : '#N/A'; });
+          const args = values.map((v, i) => { if (!lifted[i]) return v; const [vr, vc] = shapes[i]; return (vr === 1 || r < vr) && (vc === 1 || c < vc) ? v[(vr === 1 ? 0 : r) * vc + (vc === 1 ? 0 : c)] : NA; });
           try { out.push(d.f(new Call(n.args, env, false, args))); } catch (e) { out.push(errorOf(e)); }
         }
         return arrayOf(out, rows, cols);
@@ -909,9 +1121,9 @@
   function collect(c, from = 0, to = c.n) {
     const out = [], later = [];
     for (let i = from; i < to; i++) {
-      if (c.nodes[i].op === 'ref' && !c.values) { later.push(i); continue; }
+      if (isReference(c.nodes[i]) && !c.values) { later.push(i); continue; }
       let v; try { v = c.raw(i); } catch (e) { v = errorOf(e); }
-      out.push({v, ref: Array.isArray(v) || c.nodes[i].op === 'ref'});
+      out.push({v, ref: Array.isArray(v) || isReference(c.nodes[i])});
     }
     for (const i of later) out.push({v: c.raw(i), ref: true});
     return out;
@@ -942,16 +1154,26 @@
     return out;
   }
   const sum = xs => { let s = 0; for (const x of xs) s += x; return finite(s); };
-  const mean = xs => xs.length ? sum(xs) / xs.length : fail('#DIV/0!');
-  /** The variance as Excel computes it, to the last binary digit: of a sample from the sum and the sum of squares
-      (VAR(1,2,1) is 0.3333333333333335 there), of a population from the squares of the differences from the mean
-      (VAR.P(1,2,1) is 0.2222222222222222). */
+  /** The sum of SUM, AVERAGE and SUBTOTAL 1 and 9: as sum, with Excel's correction near zero on its last addition
+      (=SUM(0.1,0.2,-0.3) is 0, =SUM(0.1,0.2,-0.3,1E-30) 5.55E-17, as measured). */
+  const total = xs => { let s = 0; for (let i = 0; i < xs.length; i++) s = i === xs.length - 1 ? nearZero(s + xs[i], s, xs[i]) : s + xs[i]; return finite(s); };
+  const mean = (xs, add = sum) => xs.length ? add(xs) / xs.length : fail('#DIV/0!');
+  /** The variance as Excel computes it, to the last binary digit in 450 of 453 measured cases. Excel takes the sum and
+      the sum of squares (one pass: (q-s*s/n)/(n-1) for a sample, (n*q-s*s)/(n*n) for a population; VAR(3,3,4) is
+      0.33333333333333215, VAR.P(1,2,2,3,4,5,5,5,10,-1) 8.04), unless that variance comes out below 0.01*q/d + 2E-5 (d
+      the divisor, n-1 or n), where it loses digits to the sum: then it computes the mean first and adds the squares of
+      the differences from it (two passes: VAR(1E+15+1,1E+15+2,1E+15+3) is 1, STDEV(100000.1,100000.2,100000.3)
+      0.09999999999854481). The 3 cases it misses are samples whose variance is below 3E-5, in the last digit. */
   function variance(xs, sample) {
-    if (xs.length < (sample ? 2 : 1)) fail('#DIV/0!');
+    const n = xs.length, d = sample ? n - 1 : n;
+    if (n < (sample ? 2 : 1)) fail('#DIV/0!');
     let s = 0, q = 0;
-    if (sample) { for (const x of xs) { s += x; q += x * x; } return Math.max(0, finite((q - s * s / xs.length) / (xs.length - 1))); }
-    const m = sum(xs) / xs.length; for (const x of xs) q += (x - m) ** 2;
-    return finite(q / xs.length);
+    for (const x of xs) { s += x; q += x * x; }
+    const one = sample ? (q - s * s / n) / d : (n * q - s * s) / (n * n);
+    if (Number.isFinite(one) && one >= 0.01 * q / d + 2e-5) return one;
+    const m = s / n; let q2 = 0;
+    for (const x of xs) q2 += (x - m) ** 2;
+    return finite(q2 / d);
   }
   /** x rounded at k places after the point (k < 0: tens, hundreds ...) on its 15 significant digits: half (away from
       zero), up (away from zero) or down (toward zero), as ROUND, ROUNDUP and ROUNDDOWN do. */
@@ -982,14 +1204,14 @@
     return fail('#N/A');
   });
   def('IFERROR', 2, 2, null, c => { const v = c.value(0); return isErr(v) ? c.raw(1) : c.raw(0); });
-  def('IFNA', 2, 2, null, c => { const v = c.value(0); return v === '#N/A' ? c.raw(1) : c.raw(0); });
+  def('IFNA', 2, 2, null, c => { const v = c.value(0); return v === NA ? c.raw(1) : c.raw(0); });
   def('AND', 1, 255, null, c => logicalsOf(c).every(Boolean));
   def('OR', 1, 255, null, c => logicalsOf(c).some(Boolean));
   def('XOR', 1, 254, null, c => logicalsOf(c).filter(Boolean).length % 2 === 1);
   def('NOT', 1, 1, 'v', c => !toBool(c.v(0)));
   def('TRUE', 0, 0, null, () => true);
   def('FALSE', 0, 0, null, () => false);
-  def('NA', 0, 0, null, () => '#N/A');
+  def('NA', 0, 0, null, () => NA);
   // SWITCH matches as = does, but an empty cell only as 0 (not as "").
   def('SWITCH', 3, 254, null, c => {
     let x = c.v(0); if (x === BLANK) x = 0;
@@ -1003,8 +1225,8 @@
   def('ISNONTEXT', 1, 1, 'v', c => { const v = c.value(0); return !(typeof v === 'string' && !isErr(v)); });
   def('ISLOGICAL', 1, 1, 'v', c => typeof c.value(0) === 'boolean');
   def('ISERROR', 1, 1, 'v', c => isErr(c.value(0)));
-  def('ISERR', 1, 1, 'v', c => { const v = c.value(0); return isErr(v) && v !== '#N/A'; });
-  def('ISNA', 1, 1, 'v', c => c.value(0) === '#N/A');
+  def('ISERR', 1, 1, 'v', c => { const v = c.value(0); return isErr(v) && v !== NA; });
+  def('ISNA', 1, 1, 'v', c => c.value(0) === NA);
   const parity = c => { const v = c.v(0); if (typeof v === 'boolean') fail('#VALUE!'); return Math.abs(Math.trunc(toNumber(v))) % 2; };
   def('ISEVEN', 1, 1, 'v', c => parity(c) === 0);
   def('ISODD', 1, 1, 'v', c => parity(c) === 1);
@@ -1012,7 +1234,9 @@
   def('T', 1, 1, 'v', c => { const v = c.v(0); return typeof v === 'string' ? v : ''; });
 
   // ---- Math
-  def('SUM', 1, 255, null, c => sum(numbers(c)));
+  def('SUM', 1, 255, null, c => total(numbers(c)));
+  // SUMSQ takes the numbers as SUM does (=SUMSQ("2",TRUE) is 5; texts and TRUE in cells are left out).
+  def('SUMSQ', 1, 255, null, c => { let s = 0; for (const x of numbers(c)) s += x * x; return finite(s); });
   // PRODUCT leaves out an argument left empty (=PRODUCT(5,) is 5), where SUM counts it as 0.
   def('PRODUCT', 1, 255, null, c => { const xs = numbersOf(collect(c).filter(({v, ref}) => ref || v !== BLANK)); if (!xs.length) return 0; let p = 1; for (const x of xs) p *= x; return finite(p); });
   def('ROUND', 2, 2, 'v', c => roundAt(c.num(0), c.int(1), 'half'));
@@ -1022,16 +1246,23 @@
   def('INT', 1, 1, 'v', c => { const x = c.num(0); return x >= 0 ? roundAt(x, 0, 'down') : roundAt(x, 0, 'up'); });
   def('ABS', 1, 1, 'v', c => Math.abs(c.num(0)));
   // MOD is the exact remainder of the two numbers as they are held (JavaScript's %, as measured: MOD(6,0.1) is
-  // 0.09999999999999967), with the sign of the divisor; a quotient beyond 2^50/1000 (about 1.1259E+12) is #NUM!.
+  // 0.09999999999999967), with the sign of the divisor; a quotient beyond 2^50/1000 (about 1.1259E+12) is #NUM!. A
+  // remainder that takes the divisor's sign by adding the divisor and rounds to the divisor itself is 0: MOD(-1E-20,1)
+  // and MOD(-1E-16,2) are 0, MOD(-1E-16,1) is 0.9999999999999999 (measured).
   def('MOD', 2, 2, 'v', c => {
     const a = c.num(0), b = c.num(1);
     if (b === 0) fail('#DIV/0!');
     if (Math.abs(a / b) > 2 ** 50 / 1000) fail('#NUM!');
-    let r = a % b; if (r !== 0 && (r < 0) !== (b < 0)) r += b;
+    let r = a % b; if (r !== 0 && (r < 0) !== (b < 0)) { r += b; if (r === b) r = 0; }
     return r || 0;
   });
   def('QUOTIENT', 2, 2, 'v', c => { const a = c.strict(0), b = c.strict(1); if (b === 0) fail('#DIV/0!'); return Math.trunc(finite(a / b)) || 0; });
   def('SIGN', 1, 1, 'v', c => Math.sign(c.num(0)) || 0);
+  // RAND and RANDBETWEEN change each time the page computes (F9 computes again). RANDBETWEEN takes both ends up to a
+  // whole number (=RANDBETWEEN(2.5,2.6) is 3, =RANDBETWEEN(1.2,1.8) is 2) and no TRUE or FALSE; a bottom above the top is
+  // #NUM!.
+  def('RAND', 0, 0, null, () => Math.random());
+  def('RANDBETWEEN', 2, 2, 'v', c => { const lo = Math.ceil(c.strict(0)), hi = Math.ceil(c.strict(1)); if (lo > hi) fail('#NUM!'); return lo + Math.floor(Math.random() * (hi - lo + 1)) || 0; });
   def('SQRT', 1, 1, 'v', c => { const x = c.num(0); if (x < 0) fail('#NUM!'); return Math.sqrt(x); });
   def('POWER', 2, 2, 'v', c => power(c.num(0), c.num(1)));
   def('EXP', 1, 1, 'v', c => finite(Math.exp(c.num(0))));
@@ -1079,7 +1310,7 @@
   });
 
   // ---- Statistics
-  def('AVERAGE', 1, 255, null, c => mean(numbers(c)));
+  def('AVERAGE', 1, 255, null, c => mean(numbers(c), total));
   def('MIN', 1, 255, null, c => { const xs = numbers(c); return xs.length ? Math.min(...xs) : 0; });
   def('MAX', 1, 255, null, c => { const xs = numbers(c); return xs.length ? Math.max(...xs) : 0; });
   def('COUNT', 1, 255, null, c => {
@@ -1096,6 +1327,23 @@
     const xs = numbers(c).sort((a, b) => a - b); if (!xs.length) fail('#NUM!');
     const h = xs.length >> 1; return xs.length % 2 ? xs[h] : (xs[h - 1] + xs[h]) / 2;
   });
+  // PERCENTILE (and PERCENTILE.INC) and QUARTILE (and QUARTILE.INC): the point k of the way through the sorted numbers,
+  // at rank k*(n-1)+1 between two of them; the .EXC forms at rank k*(n+1), which must lie between 1 and n. Excel takes
+  // the fraction of the rank as the sum leaves it (=PERCENTILE of 1 and 46023 at 0.1 is 4603.200000000004), as measured.
+  function percentile(c, k, exclusive) {
+    const xs = numbersOf(collect(c, 0, 1)).sort((a, b) => a - b), n = xs.length;
+    if (!n) fail('#NUM!');
+    const r = exclusive ? k * (n + 1) : k * (n - 1) + 1;
+    if (k < 0 || k > 1 || r < 1 || r > n) fail('#NUM!');
+    const i = Math.floor(r), f = r - i;
+    return f ? xs[i - 1] + f * (xs[i] - xs[i - 1]) : xs[i - 1];
+  }
+  def('PERCENTILE PERCENTILE.INC', 2, 2, 'rv', c => percentile(c, c.num(1), false));
+  def('PERCENTILE.EXC', 2, 2, 'rv', c => percentile(c, c.num(1), true));
+  // QUARTILE takes the quarter down to a whole number, 0 to 4 (1 to 3 for QUARTILE.EXC).
+  const quartile = (c, exclusive) => { const q = Math.trunc(c.num(1)); if (q < 0 || q > 4 || exclusive && (q < 1 || q > 3)) fail('#NUM!'); return percentile(c, q / 4, exclusive); };
+  def('QUARTILE QUARTILE.INC', 2, 2, 'rv', c => quartile(c, false));
+  def('QUARTILE.EXC', 2, 2, 'rv', c => quartile(c, true));
   // MODE counts numbers only, also of what is given directly (=MODE("1","1",2,2) is 2; TRUE and texts are left out);
   // an argument left empty is #VALUE!.
   def('MODE MODE.SNGL', 1, 255, null, c => {
@@ -1133,15 +1381,15 @@
   def('VARP VAR.P', 1, 255, null, c => variance(numbers(c), false));
   // SUBTOTAL leaves out the cells whose formulas hold SUBTOTAL themselves, as Excel does (the page hides no rows, so
   // 101-111 are the same as 1-11).
-  const SUBTOTALS = {1: xs => mean(xs), 2: (xs, all) => xs.length, 3: (xs, all) => all.filter(x => x !== BLANK).length, 4: xs => xs.length ? Math.max(...xs) : 0,
+  const SUBTOTALS = {1: xs => mean(xs, total), 2: (xs, all) => xs.length, 3: (xs, all) => all.filter(x => x !== BLANK).length, 4: xs => xs.length ? Math.max(...xs) : 0,
     5: xs => xs.length ? Math.min(...xs) : 0, 6: xs => { let p = 1; for (const x of xs) p *= x; return xs.length ? p : 0; }, 7: xs => Math.sqrt(variance(xs, true)),
-    8: xs => Math.sqrt(variance(xs, false)), 9: xs => sum(xs), 10: xs => variance(xs, true), 11: xs => variance(xs, false)};
+    8: xs => Math.sqrt(variance(xs, false)), 9: xs => total(xs), 10: xs => variance(xs, true), 11: xs => variance(xs, false)};
   def('SUBTOTAL', 2, 255, null, c => {
     const k = c.int(0), f = SUBTOTALS[k > 100 ? k - 100 : k];
     if (!f) fail('#VALUE!');
     const all = [], xs = [];
     for (let i = 1; i < c.n; i++) {
-      const v = c.raw(i), q = Array.isArray(v) ? v.range : c.nodes[i].op === 'ref' ? (() => { const [r, cc] = coordOf(c.nodes[i].a); return {r1: r, c1: cc, r2: r, c2: cc}; })() : null;
+      const v = c.raw(i), q = Array.isArray(v) ? v.range : isReference(c.nodes[i]) ? areaOf(c.nodes[i]) : null;
       if (!q) fail('#VALUE!');
       const values = [v].flat(), cols = q.c2 - q.c1 + 1;
       values.forEach((x, j) => {
@@ -1173,7 +1421,7 @@
     const [rows, cols] = dims(like), node = c.nodes[i], v = c.raw(i);
     let r1, c1;
     if (Array.isArray(v) && v.range) ({r1, c1} = v.range);
-    else if (node.op === 'ref' && !node.b) [r1, c1] = coordOf(node.a);
+    else if (isReference(node)) ({r1, c1} = areaOf(node) || fail('#NULL!'));
     else return fail('#VALUE!');
     if (Array.isArray(v) && dims(v)[0] === rows && dims(v)[1] === cols) return v;
     const out = c.env.ref(cellName(r1, c1), cellName(r1 + rows - 1, c1 + cols - 1));
@@ -1325,20 +1573,27 @@
   function place(c, rows) {
     if (c.n === 0) return (rows ? c.env.row : c.env.col) + 1;
     const node = c.nodes[0];
-    if (node.op === 'ref') { const [r, k] = coordOf(node.a); return (rows ? r : k) + 1; }
+    if (isReference(node)) { const q = areaOf(node) || fail('#NULL!'); return (rows ? q.r1 : q.c1) + 1; }
     const v = c.raw(0); if (Array.isArray(v) && v.range) return (rows ? v.range.r1 : v.range.c1) + 1;
     return fail('#VALUE!');
   }
   def('ROW', 0, 1, null, c => place(c, true));
   def('COLUMN', 0, 1, null, c => place(c, false));
-  def('ROWS', 1, 1, null, c => dims(c.range(0))[0]);
-  def('COLUMNS', 1, 1, null, c => dims(c.range(0))[1]);
+  // ROWS and COLUMNS of a reference count its rows and columns without reading its cells, so that =ROWS(H1:H5) in H2 is 5
+  // and no circular reference, as in Excel.
+  const extent = (c, rows) => { const node = c.nodes[0]; if (!c.values && isReference(node)) { const q = areaOf(node) || fail('#NULL!'); return rows ? q.r2 - q.r1 + 1 : q.c2 - q.c1 + 1; } return dims(c.range(0))[rows ? 0 : 1]; };
+  def('ROWS', 1, 1, null, c => extent(c, true));
+  def('COLUMNS', 1, 1, null, c => extent(c, false));
 
   // ---- Text
   const cut = s => s.length > MAX_TEXT ? fail('#VALUE!') : s;
   // LEN, MID, REPLACE, FIND and SEARCH count UTF-16 units, as Excel does: 𩸽 is two (LEN("𩸽") is 2, and MID can cut it in
   // half). LEFT and RIGHT count characters: LEFT("𩸽の",1) is 𩸽.
   def('LEN', 1, 1, 'v', c => c.text(0).length);
+  // LENB counts the bytes of the text in the Japanese Excel's code page: 2 for a character of two bytes there (あ, ①, ～),
+  // 1 for ASCII, half-width katakana and a character it cannot write (€, é, 〜 U+301C, − U+2212), and each half of a
+  // surrogate pair (𩸽 and 😀 are 2), as measured.
+  def('LENB', 1, 1, 'v', c => { const s = c.text(0); let n = 0; for (let i = 0; i < s.length; i++) n += codeOf(s[i]) >= 0x100 ? 2 : 1; return n; });
   def('LEFT', 1, 2, 'v', c => { const s = c.text(0), n = c.int(1, 1); if (n < 0) fail('#VALUE!'); return Array.from(s).slice(0, n).join(''); });
   def('RIGHT', 1, 2, 'v', c => { const s = c.text(0), n = c.int(1, 1); if (n < 0) fail('#VALUE!'); return n ? Array.from(s).slice(-n).join('') : ''; });
   def('MID', 3, 3, 'v', c => { const s = c.text(0), start = c.int(1), n = c.int(2); if (start < 1 || n < 0) fail('#VALUE!'); return s.slice(start - 1, start - 1 + n); });
@@ -1393,13 +1648,13 @@
   const textsOf = v => [v].flat().map(x => { if (isErr(x)) fail(x); return toText(x); });
   function joinParts(c, from) {
     const now = [], later = [];
-    for (let i = from; i < c.n; i++) { if (c.nodes[i].op === 'ref' && !c.values) later.push(i); else now.push([i, textsOf(c.raw(i))]); }
+    for (let i = from; i < c.n; i++) { if (isReference(c.nodes[i]) && !c.values) later.push(i); else now.push([i, textsOf(c.raw(i))]); }
     const parts = new Map(now); for (const i of later) parts.set(i, textsOf(c.raw(i)));
     return parts;
   }
   def('CONCAT', 1, 254, null, c => { const parts = joinParts(c, 0), out = [...Array(c.n).keys()].flatMap(i => parts.get(i)).join(''); return out.length > MAX_TEXT ? fail('#VALUE!') : out; });
   def('TEXTJOIN', 3, 254, null, c => {
-    const delimNode = c.nodes[0], deferred = delimNode.op === 'ref' && !c.values;
+    const delimNode = c.nodes[0], deferred = isReference(delimNode) && !c.values;
     let delims = deferred ? null : textsOf(c.raw(0)), skip = true;
     if (c.given(1)) {
       // An empty cell is FALSE; the text "" is not TRUE or FALSE (#VALUE!).
@@ -1407,7 +1662,7 @@
       skip = toBool(c.v(1));
     }
     const now = [], later = [];
-    for (let i = 2; i < c.n; i++) { if (c.nodes[i].op === 'ref' && !c.values) later.push(i); else now.push([i, textsOf(c.raw(i))]); }
+    for (let i = 2; i < c.n; i++) { if (isReference(c.nodes[i]) && !c.values) later.push(i); else now.push([i, textsOf(c.raw(i))]); }
     if (deferred) delims = textsOf(c.raw(0));
     const parts = new Map(now); for (const i of later) parts.set(i, textsOf(c.raw(i)));
     // The next delimiter is taken only when a text is put in. Excel counts it in front of an empty text before it leaves
@@ -1459,6 +1714,46 @@
   }
   def('EDATE', 2, 2, 'v', c => addMonths(c, false));
   def('EOMONTH', 2, 2, 'v', c => addMonths(c, true));
+  // DAYS360: the days between two dates in a year of 12 months of 30 days. The US way (no third argument, or FALSE)
+  // makes the start's last day of February 30, the start's 31st 30, and the end's 31st 30 when the start is then 30
+  // (=DAYS360(DATE(2026,2,28),DATE(2026,2,28)) is -2, as in Excel); the European way (TRUE) makes every 31st 30.
+  // February 1900 has Excel's 29 days here.
+  def('DAYS360', 2, 3, 'v', c => {
+    const a = civil(serialArg(c, 0)), b = civil(serialArg(c, 1)), europe = c.bool(2, false);
+    let d1 = a.d, d2 = b.d;
+    if (europe) { if (d1 === 31) d1 = 30; if (d2 === 31) d2 = 30; }
+    else { if (a.m === 2 && d1 === daysIn(a.y, 2) || d1 === 31) d1 = 30; if (d2 === 31 && d1 === 30) d2 = 30; }
+    return (b.y - a.y) * 360 + (b.m - a.m) * 30 + d2 - d1;
+  });
+  // YEARFRAC: the part of a year between two dates (in either order) on basis 0 (US 30/360), 1 (the days over the length
+  // of the year: 366 when a February 29 lies within, the mean length of the years when they are more than a year apart),
+  // 2 (days/360), 3 (days/365) or 4 (European 30/360), as D. A. Wheeler read Excel's YEARFRAC (230 values measured). Its
+  // last day of February keeps to the calendar: 1900/02/28 is one.
+  def('YEARFRAC', 2, 3, 'v', c => {
+    let s = Math.floor(strictSerial(c, 0)), e = Math.floor(strictSerial(c, 1));
+    const basis = Math.trunc(c.strict(2, 0));
+    if (basis < 0 || basis > 4) fail('#NUM!');
+    if (s > e) [s, e] = [e, s];
+    const a = civil(s), b = civil(e), days = e - s;
+    const leap = y => y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0), last = d => d.d === realDaysIn(d.y, d.m);
+    if (basis === 0 || basis === 4) {
+      let d1 = a.d, d2 = b.d;
+      if (basis === 4) { if (d1 === 31) d1 = 30; if (d2 === 31) d2 = 30; }
+      else if (d1 === 31 && d2 === 31) { d1 = 30; d2 = 30; }
+      else if (d1 === 31) d1 = 30;
+      else if (d1 === 30 && d2 === 31) d2 = 30;
+      else if (a.m === 2 && b.m === 2 && last(a) && last(b)) { d1 = 30; d2 = 30; }
+      else if (a.m === 2 && last(a)) d1 = 30;
+      return ((b.y - a.y) * 360 + (b.m - a.m) * 30 + d2 - d1) / 360;
+    }
+    if (basis === 2) return days / 360;
+    if (basis === 3) return days / 365;
+    if (a.y === b.y || a.y + 1 === b.y && (a.m > b.m || a.m === b.m && a.d >= b.d)) {
+      const feb29 = a.y === b.y ? leap(a.y) : leap(a.y) && s < serialOf(a.y, 3, 1) || leap(b.y) && e >= serialOf(b.y, 3, 1);
+      return days / (feb29 || b.m === 2 && b.d === 29 && leap(b.y) ? 366 : 365); // Excel's day 60 (1900/02/29) is no leap day here
+    }
+    return days / ((serialOf(b.y + 1, 1, 1) - serialOf(a.y, 1, 1)) / (b.y - a.y + 1));
+  });
   def('DATEDIF', 3, 3, 'v', c => {
     const a = Math.floor(serialArg(c, 0)), b = Math.floor(serialArg(c, 1)), unit = c.text(2).toUpperCase();
     if (a > b) fail('#NUM!');
@@ -1545,19 +1840,44 @@
   def('NOW', 0, 0, null, () => nowSerial());
 
   const FUNCTIONS = Object.keys(FN);
-  /** Reads (parseOnly) or computes a formula. ref(a, b) gives the value of cell a, or the values of range a:b (with the
-      range), BLANK for an empty cell; at is the formula's cell ({row, col, formulaAt(r, c)}, or [row, col]). */
-  function evalFormula(formula, ref, parseOnly = false, at = null) {
-    const ast = parse(formula);
-    if (parseOnly) return ast;
-    const env = {ref: ref || (() => BLANK), row: Array.isArray(at) ? at[0] : at?.row, col: Array.isArray(at) ? at[1] : at?.col, formulaAt: at?.formulaAt || (() => null)};
-    let v = run(ast, env, false);
+  /** Whether the page computes what a formula refers to: no name (=A1*税率) and no reference to another sheet than the
+      formula's own (sheet; without it, no sheet named at all). */
+  function pageReads(ast, sheet) {
+    let ok = true;
+    const walk = n => {
+      if (!ok || !n || typeof n !== 'object') return;
+      if (n.op === 'name' || n.op === 'ref' && n.sheet !== undefined && !(sheet !== undefined && sameText(n.sheet, sheet))) { ok = false; return; }
+      for (const k of ['x', 'l', 'r']) walk(n[k]);
+      if (n.args) n.args.forEach(walk);
+    };
+    walk(ast);
+    return ok;
+  }
+  const env0 = (ref, at) => ({ref, row: Array.isArray(at) ? at[0] : at?.row, col: Array.isArray(at) ? at[1] : at?.col, formulaAt: at?.formulaAt || (() => null), sheet: at?.sheet});
+  function result(v, env) {
     if (Array.isArray(v)) v = single(v, env);
-    if (typeof v === 'number' && !Number.isFinite(v)) return '#NUM!';
+    if (typeof v === 'number' && !Number.isFinite(v)) return errorValue('#NUM!');
     return v === BLANK ? 0 : v;
   }
+  /** Computes a formula with the values as the formulas hold them (core.js): ref(a, b) gives errors as error values
+      (errorValue('#N/A')) and texts as texts, and so does the result. An error found on the way is thrown. */
+  function compute(formula, ref, at = null) { const env = env0(ref, at); return result(run(parse(formula), env, false), env); }
+  /** Reads (parseOnly: the formula's syntax tree; a name or a reference to another sheet than at.sheet is #NAME?, as the
+      page cannot compute them) or computes a formula. ref(a, b) gives the value of cell a, or the values of range a:b
+      (with the range), BLANK for an empty cell, and an error as its text ('#N/A'); at is the formula's cell ({row, col,
+      formulaAt(r, c), sheet: its sheet's name}, or [row, col]). The result gives an error as its text. */
+  function evalFormula(formula, ref, parseOnly = false, at = null) {
+    const ast = parse(formula);
+    if (parseOnly) { if (!pageReads(ast, at?.sheet)) fail('#NAME?'); return ast; }
+    const get = ref || (() => BLANK), env = env0((a, b) => inside(get(a, b)), at);
+    return outside(result(run(ast, env, false), env));
+  }
 
-  return {BLANK, FUNCTIONS, evalFormula, parse, numberLiteral, englishNames, isErr, fail, errorOf, MAX_TEXT, arrayOf, dims, exactDigits, roundDigits, digits15, to15, valueOfDigits, fixedParts, roundPlaces, truncPlaces,
+  return {BLANK, FUNCTIONS, evalFormula, compute, parse, tokens, pageReads, numberLiteral, englishNames, fail, errorOf, MAX_TEXT, arrayOf, dims, exactDigits, roundDigits, digits15, to15, valueOfDigits, fixedParts, roundPlaces, truncPlaces,
+    // isErr tells an error as the page holds it outside the formulas (its text, '#N/A'); isError one inside (errorValue).
+    isErr: x => typeof x === 'string' ? ERROR.test(x) : isErr(x), isError: isErr, errorValue, outside, inside, ERROR, nearZero, flush,
+    // The fewest and most arguments of a function the page computes ([1, 2] for ROUND), or null.
+    arity: name => { const d = FN[ALIASES[String(name).toUpperCase()] || String(name).toUpperCase()]; return d ? [d.min, d.max] : null; },
     formatTokens, generalText, formatValue, toHalf, toFull, charOf, codeOf,
     numberText, DAY, EPOCH, LAST_DAY, serialOf, civil, weekday, daysIn, realDaysIn, validDate, clock, nowSerial, ERAS, eraOf, MONTHS, monthByName, DAYS, DAYS_JA, halfWidth,
     plainNumber, timeOf, dateOf, dateTimeOf, textNumber, toNumber, toText, toBool, sameText, compareText, compare, wildcard, matchText, criterion};

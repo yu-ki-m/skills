@@ -189,11 +189,12 @@ const KEYS = {
   Backspace: {code: 'Backspace', keyCode: 8}, Delete: {code: 'Delete', keyCode: 46},
   Home: {code: 'Home', keyCode: 36}, End: {code: 'End', keyCode: 35}, PageUp: {code: 'PageUp', keyCode: 33}, PageDown: {code: 'PageDown', keyCode: 34},
   ArrowUp: {code: 'ArrowUp', keyCode: 38}, ArrowDown: {code: 'ArrowDown', keyCode: 40}, ArrowLeft: {code: 'ArrowLeft', keyCode: 37}, ArrowRight: {code: 'ArrowRight', keyCode: 39},
-  F2: {code: 'F2', keyCode: 113}, F4: {code: 'F4', keyCode: 115},
+  F2: {code: 'F2', keyCode: 113}, F4: {code: 'F4', keyCode: 115}, F9: {code: 'F9', keyCode: 120},
   Shift: {code: 'ShiftLeft', keyCode: 16}, Control: {code: 'ControlLeft', keyCode: 17}, Alt: {code: 'AltLeft', keyCode: 18}, Meta: {code: 'MetaLeft', keyCode: 91},
 };
 function describeKey(key) {
   if (KEYS[key]) return {key, ...KEYS[key]};
+  if (key === 'Space') return {key: ' ', code: 'Space', keyCode: 32, text: ' '};
   if ([...key].length !== 1) throw new Error(`未対応のキー: ${key}`);
   const upper = key.toUpperCase();
   const code = /^[a-z]$/i.test(key) ? 'Key' + upper : /^\d$/.test(key) ? 'Digit' + key : '';

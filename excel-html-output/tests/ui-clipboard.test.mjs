@@ -42,10 +42,10 @@ test('Ctrl+C で書き出す中身は、Excelで実測済みの生成処理（co
   assert.equal(copied.text, '3\t¥12,000\t¥36,000\r\n2\t¥5,000\t¥10,000\r\n1\t¥30,000\t¥30,000', '表示どおりのタブ区切り');
   assert.match(copied.html, /x:fmla="=A1\*B1"/, '範囲内を参照する数式は、範囲の左上を基準にした数式で渡す');
   assert.match(copied.html, /x:num="36000"/);
-  assert.equal(await x.evaluate(() => document.getElementById('selection').classList.contains('copying')), true, 'コピーした範囲を点線で示す');
+  assert.equal(await x.evaluate(() => !document.getElementById('copy-frame').hidden), true, 'コピーした範囲を点線で示す');
   assert.match(await x.status(), /選択範囲をコピーしました/);
   await x.press('Escape');
-  assert.equal(await x.evaluate(() => document.getElementById('selection').classList.contains('copying')), false, 'Esc で点線を消す');
+  assert.equal(await x.evaluate(() => document.getElementById('copy-frame').hidden), true, 'Esc で点線を消す');
 });
 
 test('結合セルを一部だけ選んでコピーしても、結合全体の中身を渡す', async t => {
@@ -94,18 +94,19 @@ test('結合セルの一部だけに重なる貼り付けは、理由を知ら�
   const copied = await x.copy();
   await x.clickCell('A11');
   await x.paste(copied);
-  assert.match((await x.dialog())?.body ?? '', /結合セルの一部に重なります/);
+  assert.equal((await x.dialog())?.body, 'この操作は結合したセルには行えません。', 'Excelと同じ文言（実測）');
   await x.answer('ok');
   assert.equal(await x.text('A11'), '結合セル');
 });
 
-test('タブ区切りの文字を貼ると、型を推定して入り、引用符で囲んだタブや改行はセルの中に残る', async t => {
+test('タブ区切りの文字を貼ると、Excelに入力したのと同じく型を読んで入り（1/2 は今年の1月2日）、引用符で囲んだタブや改行はセルの中に残る', async t => {
   const x = await env.open(t, book);
   await x.clickCell('G20');
   await x.paste({text: '品番\t数量\r\n00777\t5\r\nTRUE\t1/2\r\n"a\tb"\t"1行目\n2行目"'});
   const cells = await x.cells();
+  const jan2 = Math.round((Date.UTC(new Date().getFullYear(), 0, 2) - Date.UTC(1899, 11, 30)) / 86400000);
   assert.deepEqual(['G20', 'H20', 'G21', 'H21', 'G22', 'H22', 'G23', 'H23'].map(a => [cells[a].t, cells[a].v]), [
-    ['s', '品番'], ['s', '数量'], ['s', '00777'], ['n', 5], ['b', true], ['s', '1/2'], ['s', 'a\tb'], ['s', '1行目\n2行目'],
+    ['s', '品番'], ['s', '数量'], ['s', '00777'], ['n', 5], ['b', true], ['n', jan2], ['s', 'a\tb'], ['s', '1行目\n2行目'],
   ]);
   assert.equal(await x.status(), '貼り付けました。Excelなど外部からの値は、コピー元に表示されていた値になります。');
 });
@@ -157,14 +158,14 @@ test('見出しで選んだ列に結合セルの一部だけが入るときは�
   assert.equal(await x.text('B4'), '保守作業', '値を消さない');
 });
 
-test('切り取り（Ctrl+X）は、中身をクリップボードに渡してから値を消す', async t => {
+test('切り取り（Ctrl+X）は、中身をクリップボードに渡し、Excelと同じく貼り付けるまで値を消さない', async t => {
   const x = await env.open(t, book);
   await x.select('B4:C4');
   const expected = await expectedClipboard(x, 'B4:C4');
   const cut = await x.cut();
   assert.equal(cut.html, expected.html);
-  assert.equal(await x.text('B4'), '');
-  assert.equal(await x.text('C4'), '');
+  assert.equal(await x.text('B4'), '保守作業');
+  assert.equal(await x.text('C4'), '3');
   assert.match(await x.status(), /切り取りました/);
 });
 
@@ -200,7 +201,7 @@ test('右クリックメニューは、クリックしたセルを選んで開�
   const x = await env.open(t, book);
   await x.select('B4:C5');
   await x.rightClickCell('C5');
-  assert.equal(await x.nameBox(), 'B4:C5', '選択範囲の中を右クリックしても、選択は変わらない');
+  assert.equal(await x.selection(), 'B4:C5', '選択範囲の中を右クリックしても、選択は変わらない');
   assert.equal(await x.evaluate(() => document.getElementById('context-menu').hidden), false);
   await x.clickCell('H2');
   assert.equal(await x.evaluate(() => document.getElementById('context-menu').hidden), true, 'ほかの場所を押すと閉じる');

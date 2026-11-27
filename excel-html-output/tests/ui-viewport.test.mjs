@@ -31,7 +31,8 @@ test('シートが30枚あって＋で追加できないときは、今のシー
   await x.select('AD150');
   const before = await scrolled(x);
   await x.click('#add-sheet');
-  assert.equal((await x.dialog())?.title, '操作を完了できません');
+  assert.deepEqual(await x.dialog().then(d => d && [d.title, d.body]), ['シートの挿入', 'このページのシートは30枚までです。シートを追加するには、使わないシートを削除してください。'],
+    'ページの上限を、内部の検査の文ではなく分かる言葉で知らせる');
   await x.answer('ok');
   assert.equal(await x.evaluate(() => document.querySelectorAll('#sheet-tabs [data-sheet]').length), 30, 'シートは増えない');
   assert.equal(await x.nameBox(), 'AD150');
@@ -55,7 +56,9 @@ test('＋でシートを追加した後に Ctrl+Z や Ctrl+Y を押しても、�
   assert.deepEqual(await scrolled(x), {top: 0, left: 0}, 'Ctrl+Z で戻ったシートは、追加したシートのスクロール位置からではなく、先頭から開く（B3 が左上の端に来て、1〜2行目と A 列が隠れることはない）');
   await x.select('Z90');
   await x.click('#add-sheet');
-  assert.equal(await tab(), 'Sheet2', '前提: 追加したシートが開く');
+  // Excel does not give a sheet's number twice, so this one is Sheet3 (ui-sheets.test.mjs).
+  const added = await tab();
+  assert.notEqual(added, 'Sheet1', '前提: 追加したシートが開く');
   await x.press('Control+z');
   assert.equal(await tab(), 'Sheet1', '前提: Ctrl+Z で元のシートに戻る');
   assert.equal(await x.nameBox(), 'Z90');
@@ -63,7 +66,7 @@ test('＋でシートを追加した後に Ctrl+Z や Ctrl+Y を押しても、�
   await x.select('Z90');
   assert.ok((await scrolled(x)).top > 0, '前提: 元のシートで下へスクロールしている');
   await x.press('Control+y');
-  assert.equal(await tab(), 'Sheet2', '前提: Ctrl+Y で追加をやり直す');
+  assert.equal(await tab(), added, '前提: Ctrl+Y で追加をやり直す');
   assert.equal(await x.nameBox(), 'A1');
   assert.deepEqual(await scrolled(x), {top: 0, left: 0}, 'Ctrl+Y で開いた新しいシートは、A1 を左上にして開く');
 });
@@ -145,7 +148,7 @@ test('表を右や下へスクロールしても、左上の角は列見出し�
     assert.equal(await inFront(x, corner.x, corner.y), '左上の角', name + 'スクロールしたとき');
   }
   await x.click('#grid thead th');
-  assert.equal(await x.nameBox(), 'A1:AN120', '角の下に流れてきた列や行ではなく、シート全体が選ばれる');
+  assert.equal(await x.selection(), 'A1:AN120', '角の下に流れてきた列や行ではなく、シート全体が選ばれる');
   const frozen = await env.open(t, blankBook({sheet: {rows: 120, cols: 40, freeze: {rows: 2, cols: 1}}}));
   await scrollBy(frozen, 300, 300);
   const corner = middle(await box(frozen, '#grid thead th'));

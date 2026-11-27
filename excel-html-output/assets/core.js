@@ -9,10 +9,23 @@
   // Column widths and row heights as [smallest, largest], in CSS pixels. The largest are Excel's: the widest column
   // and the highest row that Excel can set.
   const SIZE_LIMITS = {colWidth: [24, 2044], rowHeight: [16, 546]};
-  const FORMATS = ['General','@','0','0.00','#,##0','#,##0.00','0%','0.00%','¥#,##0','yyyy/mm/dd'];
-  // Excel's own clipboard spelling of each format (measured on Excel 2021 copy output).
+  // The number formats, as the Japanese Excel names them (¥, [赤]). Besides the first ten, the ones Excel gives typed
+  // values (2026/1/5 yyyy/m/d, 1/5 m"月"d"日", 1:30 h:mm, ¥1,000 ¥#,##0;[赤]¥-#,##0, 1e3 0.00E+00, 1 1/2 # ?/?, R8.1.5
+  // [$-411]ge.m.d ...), its 通貨 style, and those of its ribbon list (短い日付形式, 長い日付形式, 時刻).
+  const FORMATS = ['General','@','0','0.00','#,##0','#,##0.00','0%','0.00%','¥#,##0','yyyy/mm/dd',
+    '0.0%','¥#,##0.00','#,##0;[赤]-#,##0','#,##0.00;[赤]-#,##0.00','¥#,##0;[赤]¥-#,##0','¥#,##0.00;[赤]¥-#,##0.00','0.00E+00','# ?/?',
+    'yyyy/m/d','yyyy"年"m"月"d"日"','m"月"d"日"','[$-411]ggge"年"m"月"d"日"','[$-411]ge.m.d','yyyy/m/d h:mm','h:mm','h:mm:ss','h:mm AM/PM','h:mm:ss AM/PM','[h]:mm:ss'];
+  // Excel's own clipboard spelling of each format (measured on Excel 2021 copy output; the newer ones as Excel writes
+  // them in the same HTML: characters escaped, " as \0022, [赤] as [Red] and - after it as \\-).
   const MSO_FORMAT = {'General':'General','@':'"\\@"','0':'0','0.00':'Fixed','#,##0':'"\\#\\,\\#\\#0"','#,##0.00':'Standard',
-    '0%':'0%','0.00%':'Percent','¥#,##0':'"\\0022¥\\0022\\#\\,\\#\\#0"','yyyy/mm/dd':'"yyyy\\/mm\\/dd"'};
+    '0%':'0%','0.00%':'Percent','¥#,##0':'"\\0022¥\\0022\\#\\,\\#\\#0"','yyyy/mm/dd':'"yyyy\\/mm\\/dd"',
+    '0.0%':'"0\\.0%"','¥#,##0.00':'"\\0022¥\\0022\\#\\,\\#\\#0\\.00"','#,##0;[赤]-#,##0':'"\\#\\,\\#\\#0\\;\\[Red\\]\\\\-\\#\\,\\#\\#0"',
+    '#,##0.00;[赤]-#,##0.00':'"\\#\\,\\#\\#0\\.00\\;\\[Red\\]\\\\-\\#\\,\\#\\#0\\.00"','¥#,##0;[赤]¥-#,##0':'"\\0022¥\\0022\\#\\,\\#\\#0\\;\\[Red\\]\\0022¥\\0022\\\\-\\#\\,\\#\\#0"',
+    '¥#,##0.00;[赤]¥-#,##0.00':'"\\0022¥\\0022\\#\\,\\#\\#0\\.00\\;\\[Red\\]\\0022¥\\0022\\\\-\\#\\,\\#\\#0\\.00"','0.00E+00':'Scientific','# ?/?':'"\\#\\ ?\\/?"',
+    // 年, 月 and 日 need no quotes in a format: written bare, they keep the escape \0022 away from a d that would join it.
+    'yyyy/m/d':'"yyyy\\/m\\/d"','yyyy"年"m"月"d"日"':'"yyyy年m月d日"','m"月"d"日"':'"m月d日"',
+    '[$-411]ggge"年"m"月"d"日"':'"\\[$-411\\]ggge年m月d日"','[$-411]ge.m.d':'"\\[$-411\\]ge\\.m\\.d"',
+    'yyyy/m/d h:mm':'"yyyy\\/m\\/d\\ h\\:mm"','h:mm':'"h\\:mm"','h:mm:ss':'"h\\:mm\\:ss"','h:mm AM/PM':'"h\\:mm\\ AM\\/PM"','h:mm:ss AM/PM':'"h\\:mm\\:ss\\ AM\\/PM"','[h]:mm:ss':'"\\[h\\]\\:mm\\:ss"'};
   // Japanese Excel defaults: no fill, vertically centred (the Normal style of ja-JP workbooks).
   const DEFAULT = {font:'Yu Gothic',size:11,bold:false,italic:false,underline:false,strike:false,
     color:'#000000',fill:'none',align:'general',valign:'middle',wrap:false,numFmt:'General',
@@ -28,8 +41,8 @@
   // The functions the formulas compute (formulas.js): a function taken out of this list is #NAME?.
   const FUNCTIONS=F.FUNCTIONS;
   const FIELDS={book:['schema','id','revision','title','activeSheet','defaultStyle','view','assets','sheets'],
-    sheet:['id','name','rows','cols','cells','merges','colWidths','rowHeights','freeze','gridlines','images','shapes','defaultStyle'],
-    cell:['t','v','f','s','link'],view:['zoom','active','selection','scrollTop','scrollLeft'],freeze:['rows','cols'],
+    sheet:['id','name','rows','cols','cells','merges','colWidths','rowHeights','freeze','gridlines','images','shapes','defaultStyle','view'],
+    cell:['t','v','f','s','link'],view:['zoom','active','selection','scrollTop','scrollLeft'],freeze:['rows','cols','topRow','leftCol'],
     range:['r1','c1','r2','c2'],image:['id','name','asset','r','c','x','y','w','h','rot','flipH','flipV','bind'],
     shape:['id','name','shape','r','c','x','y','w','h','rot','flipH','flipV','adj','textbox','text','textLink','bind','from','to','s'],
     group:['id','name','group','r','c','x','y','rot','flipH','flipV'],connection:['id','site'],
@@ -49,6 +62,15 @@
   const each=(q,fn)=>{for(let r=q.r1;r<=q.r2;r++)for(let c=q.c1;c<=q.c2;c++)fn(r,c);};
   const get=(s,r,c)=>s.cells[addr(r,c)] || {t:'s',v:''};
   const style=(w,s,cell)=>({...DEFAULT,...w.defaultStyle,...s.defaultStyle,...cell.s});
+  // The style of merged cell m as it is drawn and copied: its top-left cell's, with the lines of its edges. Excel keeps a
+  // line on each cell along an edge (the ribbon writes them so, and so does an xlsx file), while a book written by hand
+  // gives the merged cell's lines to its top-left cell (SKILL.md). The right edge takes the line of its first cell (the
+  // top-right), the bottom edge that of the bottom-left, and the top-left cell's line where that cell has none.
+  function mergeStyle(w,s,m){const st=style(w,s,get(s,m.r1,m.c1)),line=(r,c,k)=>{const v=style(w,s,get(s,r,c))[k];return v!=='none'?v:st[k];};
+    return {...st,borderRight:line(m.r1,m.c2,'borderRight'),borderBottom:line(m.r2,m.c1,'borderBottom')};}
+  // What a cell needs to hold of style st: the properties that differ from the sheet's default style (undefined when none
+  // do), so that a formatted or typed cell does not carry every property (a whole sheet of them made the state text MBs).
+  function ownStyle(w,s,st){const base=style(w,s,{}),out={};for(const [k,v] of Object.entries(st||{}))if(own(DEFAULT,k)&&v!==base[k])out[k]=v;return Object.keys(out).length?out:undefined;}
   function mergeAt(s,r,c){return s.merges.find(m=>within(r,c,m));}
   function expanded(s,q){q={...q};let changed=true;while(changed){changed=false;for(const m of s.merges) if(overlap(q,m)){const n=rect([Math.min(q.r1,m.r1),Math.min(q.c1,m.c1)],[Math.max(q.r2,m.r2),Math.max(q.c2,m.c2)]);if(!same(n,q)){q=n;changed=true;}}}return q;}
   // The area a selection covers. As in Excel, whole rows or whole columns (chosen with the headers) stay as chosen:
@@ -230,7 +252,7 @@
     if(k==='color') return hex(v)?'':'#rrggbb の6桁の色';
     if(k==='fill') return v==='none'||hex(v)?'':'#rrggbb の6桁の色か none';
     if(k==='font') return typeof v==='string'&&v&&v.length<=100&&!/[<>;{}"\\]/.test(v)?'':'フォント名。100文字まで。< > ; { } " \\ を含まない';
-    if(k==='size') return Number.isFinite(v)&&v>=6&&v<=96?'':'6〜96 の数';
+    if(k==='size') return Number.isFinite(v)&&v>=1&&v<=409?'':'1〜409 の数（Excelのフォントサイズ）';
     if(k==='indent') return Number.isInteger(v)&&v>=0&&v<=15?'':'0〜15 の整数';
     if(k==='align'||k==='valign') return CHOICES[k].includes(v)?'':CHOICES[k].join(' / ');
     if(k==='numFmt') return FORMATS.includes(v)?'':FORMATS.join(' / ');
@@ -431,6 +453,16 @@
     eachDrawing(s,p=>{if(!isConnected(p))return;const f=L.get(p.id),ends=[[p.from,0,0],[p.to,f.w,f.h]];
       if(ends.some(([link,u,v])=>{if(!link)return false;const at=siteOf(L,link);if(!at)return false;const [x,y]=S.mat.apply(f.m,u,v);return Math.hypot(x-at.x,y-at.y)>0.5;}))todo.push(routeEntry(L,p));});
     if(todo.length)applyRoutes(s,L,todo);}return w;}
+  // Excel's rules for a sheet name (desktop Excel 16, measured): 1 to 31 characters, none of : \ / ? * [ ], and not
+  // beginning or ending with ' (a formula writes a sheet name in '', so Excel refuses those too). Spaces alone are a name.
+  const sheetNameInvalid=name=>typeof name!=='string'||!name||name.length>31||/[\\/?*\[\]:]/.test(name)||/^'|'$/.test(name);
+  // Two sheet names are the same when they differ only in case or width (a and Ａ, ｶﾞ and ガ, ① and 1, ß and ss:
+  // measured); hiragana and katakana differ. NFKC folds a little more than Excel (㍻ and 平成), which can only refuse a
+  // name Excel would take, never let two names through that Excel holds the same.
+  const sheetKey=name=>String(name).normalize('NFKC').toUpperCase();
+  // The view a sheet opens with: its own view; for the sheet that opens first in a book without one, the book's view
+  // (older books have one view, of the sheet open). A zoom it lacks is the book's (once one zoom for every sheet), or 100%.
+  function sheetView(w,s){const own=s.view||(s.id===w.activeSheet&&w.view)||{};return {...own,zoom:own.zoom??w.view?.zoom??100};}
   // assetsDetached: the editor keeps picture bytes outside the book while editing, so references are not checked then.
   function validate(w,{assetsDetached=false}={}) {
     const fail=m=>{throw Error('ブック形式エラー: '+m);};
@@ -459,7 +491,7 @@
       const at='sheets['+si+'].';
       if(typeof s.id!=='string'||!s.id||ids.has(s.id)) fail(at+'id（シートごとに違う、空でない文字。重複したsheet id は使えない）'); ids.add(s.id);
       fields('sheet',s,at);
-      if(typeof s.name!=='string'||!s.name||s.name.length>31||/[\\/?*\[\]:]/.test(s.name)||names.has(s.name.toLowerCase())) fail(at+'name '+JSON.stringify(s.name)+'（シート名は31文字以内で \\ / ? * [ ] : を含まず、ほかのシートと大文字・小文字の違いだけで重ならない）'); names.add(s.name.toLowerCase());
+      if(sheetNameInvalid(s.name)||names.has(sheetKey(s.name))) fail(at+'name '+JSON.stringify(s.name)+'（シート名は31文字以内で \\ / ? * [ ] : を含まず、先頭と末尾が \' でなく、ほかのシートと大文字・小文字や全角・半角の違いだけで重ならない）'); names.add(sheetKey(s.name));
       if(!integer(s.rows,1,500)||!integer(s.cols,1,100)) fail(at+'rows と cols（上限500行 / 100列の、1以上の整数）');
       if(!s.cells||typeof s.cells!=='object'||Array.isArray(s.cells)||!Array.isArray(s.merges)) fail(at+'cells（セル番地をキーにしたオブジェクト）と merges（配列）');
       for(const [key,cell] of Object.entries(s.cells)) {
@@ -470,7 +502,7 @@
         fields('cell',cell,at+'cells.'+key+'.');
         if(cell.t==='s'&&typeof cell.v!=='string'||cell.t==='n'&&!Number.isFinite(cell.v)||cell.t==='b'&&typeof cell.v!=='boolean') fail(at+'cells.'+key+'.v（t が s なら文字、n なら有限の数、b なら true / false）');
         if(cell.t==='f'&&(typeof cell.f!=='string'||!cell.f.startsWith('='))) fail('数式 '+key);
-        if(cell.link && (typeof cell.link!=='string'||!/^https?:\/\//i.test(cell.link))) fail('リンクはhttp(s)のみ（'+at+'cells.'+key+'.link）');
+        if(cell.link && (typeof cell.link!=='string'||!/^(https?:\/\/|mailto:)/i.test(cell.link))) fail('リンクは http(s):// か mailto: で始まるアドレスのみ（'+at+'cells.'+key+'.link）');
         vs(cell.s,at+'cells.'+key+'.s');
       }
       vs(s.defaultStyle,at+'defaultStyle');
@@ -484,11 +516,11 @@
         if(s.merges.slice(0,i).some(x=>overlap(x,m))) fail('結合の重複（'+at+'merges['+i+'] '+addr(m.r1,m.c1)+':'+addr(m.r2,m.c2)+'）');
         each(m,(r,c)=>{if(r===m.r1&&c===m.c1)return;const cell=get(s,r,c);if(cell.t==='f'||cell.v!==''&&cell.v!==undefined)fail('結合セル内の隠れた値 '+addr(r,c));});
       }
-      if(s.freeze&&(typeof s.freeze!=='object'||!integer(s.freeze.rows,0,s.rows)||!integer(s.freeze.cols,0,s.cols)))
-        fail(at+'freeze（rows と cols の両方を、0 から行の数・列の数までの整数で書く。固定しない方は 0）');
-      const crossRows=m=>m.r1<s.freeze.rows&&m.r2>=s.freeze.rows,crossing=s.freeze&&s.merges.find(m=>crossRows(m)||m.c1<s.freeze.cols&&m.c2>=s.freeze.cols);
-      if(crossing) fail('結合をまたぐ固定は未対応（シート「'+s.name+'」の結合 '+addr(crossing.r1,crossing.c1)+':'+addr(crossing.r2,crossing.c2)+' が、固定した'+
-        (crossRows(crossing)?'行（'+s.freeze.rows+'行）':'列（'+s.freeze.cols+'列）')+'の境目をまたぐ）');
+      // rows / cols: the frozen rows and columns end before row rows and column cols. topRow / leftCol: where the frozen
+      // part starts when Excel froze it while scrolled (the rows above and the columns left of it are not seen while
+      // frozen, as in Excel); 0 when left out. A merged cell may lie across the line, as Excel allows.
+      if(s.freeze&&(typeof s.freeze!=='object'||!integer(s.freeze.rows,0,s.rows)||!integer(s.freeze.cols,0,s.cols)||s.freeze.topRow!==undefined&&!integer(s.freeze.topRow,0,Math.max(0,s.freeze.rows-1))||s.freeze.leftCol!==undefined&&!integer(s.freeze.leftCol,0,Math.max(0,s.freeze.cols-1))))
+        fail(at+'freeze（rows と cols の両方を、0 から行の数・列の数までの整数で書く。固定しない方は 0。topRow・leftCol は固定した部分の一番上の行・左の列で、0 から数えて rows・cols より小さい整数。書かなければ 0）');
       if(s.freeze) fields('freeze',s.freeze,at+'freeze.');
       if(s.gridlines!==undefined&&typeof s.gridlines!=='boolean') fail('gridlines（true / false）');
       // Pictures, shapes and groups are chosen by their ids, so no two of a sheet have the same, also in groups.
@@ -561,14 +593,18 @@
         if(!n||!integer(link.site,0,n-1)) fail(where+'.site '+JSON.stringify(link.site)+'（'+(n?'0〜'+(n-1)+' の接続点の番号':'この図形には接続点がない')+'）');}}
     }
     if(!ids.has(w.activeSheet)) fail('activeSheet '+JSON.stringify(w.activeSheet)+'（最初に開くシートの id。'+[...ids].join(' / ')+' のどれか）');
-    if(w.view){
-      if(typeof w.view!=='object'||Array.isArray(w.view)||!Number.isFinite(w.view.zoom)||w.view.zoom<50||w.view.zoom>200)fail('zoom');
-      const s=w.sheets.find(s=>s.id===w.activeSheet),v=w.view;
-      fields('view',v,'view.');
-      if(v.active!==undefined&&(!Array.isArray(v.active)||v.active.length!==2||!integer(v.active[0],0,s.rows-1)||!integer(v.active[1],0,s.cols-1)))fail('view.active');
-      if(v.selection!==undefined){const q=v.selection;if(!q||!integer(q.r1,0,s.rows-1)||!integer(q.r2,q.r1,s.rows-1)||!integer(q.c1,0,s.cols-1)||!integer(q.c2,q.c1,s.cols-1))fail('view.selection');fields('range',q,'view.selection.');}
-      for(const key of ['scrollTop','scrollLeft'])if(v[key]!==undefined&&(!Number.isFinite(v[key])||v[key]<0))fail('view.'+key);
-    }
+    // The view of the sheet that opens first (book view, as older books have it) and of each sheet (sheet view): the zoom
+    // (50–200%), the active cell and the selection inside the sheet, the scroll (px). A sheet's view stands for the
+    // book's (sheetView), so its zoom may be left out.
+    const viewCheck=(v,s,where,zoomNeeded)=>{
+      if(!v||typeof v!=='object'||Array.isArray(v)) fail(where.slice(0,-1)+'（{"zoom": 100} のような表示のオブジェクト）');
+      fields('view',v,where);
+      if((zoomNeeded||v.zoom!==undefined)&&!(Number.isFinite(v.zoom)&&v.zoom>=50&&v.zoom<=200)) fail(where+'zoom（倍率。50〜200 の数）');
+      if(v.active!==undefined&&(!Array.isArray(v.active)||v.active.length!==2||!integer(v.active[0],0,s.rows-1)||!integer(v.active[1],0,s.cols-1))) fail(where+'active（アクティブセルの [行, 列]。0 から数え、シートの中）');
+      if(v.selection!==undefined){const q=v.selection;if(!q||!integer(q.r1,0,s.rows-1)||!integer(q.r2,q.r1,s.rows-1)||!integer(q.c1,0,s.cols-1)||!integer(q.c2,q.c1,s.cols-1)) fail(where+'selection（{"r1": 0, "c1": 0, "r2": 0, "c2": 0} のような、シートの中の範囲）');fields('range',q,where+'selection.');}
+      for(const key of ['scrollTop','scrollLeft'])if(v[key]!==undefined&&(!Number.isFinite(v[key])||v[key]<0)) fail(where+key+'（スクロールの位置。0 以上の px）');};
+    if(w.view) viewCheck(w.view,w.sheets.find(s=>s.id===w.activeSheet),'view.',true);
+    w.sheets.forEach((s,i)=>{if(s.view!==undefined) viewCheck(s.view,s,'sheets['+i+'].view.',false);});
     return w;
   }
   // The shorthand of a book written by hand (build.py --input), made into the cells it stands for, as if each had been
@@ -711,8 +747,8 @@
   //   unreadable: formulas the page cannot read (a name, another sheet, an unclosed bracket...), #NAME? or #VALUE! on
   //     the screen and a text in an xlsx file;
   //   uncomputable: formulas with a function the page does not have, a reference outside the rows and cols of the
-  //     sheet (also where SUMIF or AVERAGEIF stretches its sum range), or a circular reference (#CIRC!): Excel may
-  //     compute them, also when IFERROR hides the page's error;
+  //     sheet (also where SUMIF or AVERAGEIF stretches its sum range), or a circular reference (0 here, and in Excel
+  //     unless it computes iteratively): Excel may compute them, also when IFERROR hides the page's error;
   //   dependent: formulas that are #NAME? or #REF! only because a cell they read is the same error;
   //   errors: the other #NAME? and #REF! formulas (INDEX beyond its range, =#REF!), errors in Excel too;
   //   textFormulas: formulas in cells formatted as text, which become text once edited;
@@ -750,7 +786,7 @@
         const literal=Math.max(0,...[...cell.f.matchAll(/"((?:[^"]|"")*)"/g)].map(m=>m[1].replace(/""/g,'"').length));
         if(literal>255) limits.push(at+' の数式の中の文字（'+count(literal)+'文字。Excelの数式の中の文字は255文字まで）');
         if(style(w,s,cell).numFmt==='@') textFormulas.push(at);
-        let ast;try{ast=F.evalFormula(cell.f,null,true);}catch(e){unreadable.push(at+' '+cell.f);continue;}
+        let ast;try{ast=F.evalFormula(cell.f,null,true,{sheet:s.name});}catch(e){unreadable.push(at+' '+cell.f);continue;}
         const unknown=new Set(),outside=new Set(),refs=[];
         walk(ast,n=>{if(n.op==='call'&&!FUNCTIONS.includes(n.name))unknown.add(n.name);
           if(n.op==='ref'){refs.push(n);for(const x of [n.a,n.b])if(x){const [rr,cc]=coord(x);if(outsideOf(rr,cc))outside.add(x.replace(/\$/g,''));}}
@@ -760,7 +796,7 @@
         const [r,c]=coord(a),v=value(r,c),shown=typeof v==='string'&&!isErr(v)?JSON.stringify(v):String(v);
         if(unknown.size) uncomputable.push(at+' '+shown+'（'+[...unknown].join('・')+' はHTMLで計算できない関数）');
         else if(outside.size) uncomputable.push(at+' '+shown+'（'+[...outside].join('・')+' はシートの外。シートは'+s.rows+'行・'+s.cols+'列）');
-        else if(v==='#CIRC!') uncomputable.push(at+' #CIRC!（循環参照）');
+        else if(cache.circular?.has(s.id+'!'+a)) uncomputable.push(at+' 0（循環参照）');
         else if(v==='#NAME?'||v==='#REF!') (refs.some(n=>readsError(n,v))?dependent:errors).push(at+' '+v);
       }
     }
@@ -776,11 +812,9 @@
     if(cell.t==='f')return cell.f;
     if(cell.t==='b')return cell.v?'TRUE':'FALSE';
     if(cell.t==='s')return cell.v;
-    const v=cell.v;
-    if(fmt==='yyyy/mm/dd'&&v>=0&&v<2958466){const d=F.civil(v),sec=Math.round((v-Math.floor(v))*86400);
-      return d.y+'/'+d.m+'/'+d.d+(sec?' '+Math.floor(sec/3600)+':'+String(Math.floor(sec/60)%60).padStart(2,'0')+':'+String(sec%60).padStart(2,'0'):'');}
-    if(fmt.endsWith('%'))return F.numberText(v*100)+'%';
-    return F.numberText(v);
+    // A number is found by the text of the formula bar: a date or time of any format as 2026/1/5 13:30:00, 12.5%.
+    if(typeof cell.v==='number')return editText(w,s,r,c);
+    return F.numberText(cell.v);
   }
   // Full-width and half-width forms that Find takes as the same unless 半角と全角を区別する (measured): letters, digits and
   // signs, katakana and their signs (ｶﾞ is ガ, ･ is ・), the ideographic space, ￥ and the circled digits ① to ⑳.
@@ -849,15 +883,13 @@
     if(text.startsWith('=')){try{F.evalFormula(text,null,true);}catch(e){return {invalid:true};}return {cell:{...st,t:'f',f:text},count:done.count};}
     if(/^(true|false)$/i.test(text))return {cell:{...st,t:'b',v:/^true$/i.test(text)},count:done.count};
     if(text.startsWith("'"))return {cell:{...st,t:'s',v:text.slice(1)},count:done.count};
-    const t=text.trim(),digits=t.replace(/\D/g,'').length;
-    if(t&&!(old.t!=='n'&&/^[+-]?0\d/.test(t))&&digits<=15){
-      const n=F.plainNumber(t),day=n===null?F.dateTimeOf(t):null;
-      const v=n!==null?n:day&&day.day!==null?day.day+(day.time||0):null;
-      if(v!==null&&Number.isFinite(v)){
-        const own=n===null?'yyyy/mm/dd':/%$/.test(t)?(/\.\d/.test(t)?'0.00%':'0%'):/^[+-]?\(?¥/.test(t)?'¥#,##0':/,/.test(t)?(/\.\d/.test(t)?'#,##0.00':'#,##0'):null;
-        const s2=own&&fmt==='General'?{...(old.s||{}),numFmt:own}:old.s;
-        return {cell:{...(s2?{s:clone(s2)}:{}),t:'n',v},count:done.count};
-      }
+    // The result is read as typed (2026/1/1 a date in yyyy/m/d, 10:00 a time, 12% 0.12 in 0%), the format given only to
+    // a cell 標準; a cell that held a number stays one with leading zeros (30000 with 3 replaced by 0 is 0).
+    const t=text.trim();let typed=typedValue(t,'General');
+    if(!typed&&old.t==='n'&&/^[+-]?0\d/.test(t)&&t.replace(/\D/g,'').length<=15){const n=F.plainNumber(t);if(n!==null&&Number.isFinite(n))typed={t:'n',v:n,numFmt:null};}
+    if(typed&&typed.t==='n'){
+      const s2=typed.numFmt&&fmt==='General'?{...(old.s||{}),numFmt:typed.numFmt}:old.s;
+      return {cell:{...(s2?{s:clone(s2)}:{}),t:'n',v:typed.v},count:done.count};
     }
     return {cell:{...st,t:'s',v:text},count:done.count};
   }
@@ -886,13 +918,13 @@
   }
   // Edges where two cells side by side draw different lines: Excel keeps one line per cell edge, so one of the two is
   // lost there (the page draws the line of the upper or left cell). A merged cell is one block with the lines of its
-  // top-left cell. Colours are compared without case. q limits the cells looked at. a and b are the cells on the two
+  // edges (mergeStyle). Colours are compared without case. q limits the cells looked at. a and b are the cells on the two
   // sides of the edge; cells names where their lines are written (a merged cell as its range).
   function borderConflicts(w,s,q={r1:0,c1:0,r2:s.rows-1,c2:s.cols-1}) {
     const merged=new Map();for(const m of s.merges) each(m,(r,c)=>merged.set(addr(r,c),m));
     const owner=(r,c)=>{const m=merged.get(addr(r,c));return m?addr(m.r1,m.c1):addr(r,c);};
     const label=a=>{const m=merged.get(a);return m?addr(m.r1,m.c1)+':'+addr(m.r2,m.c2):a;};
-    const styles=new Map(),st=a=>{if(!styles.has(a)) styles.set(a,style(w,s,s.cells[a]||{t:'s',v:''}));return styles.get(a);};
+    const styles=new Map(),st=a=>{if(!styles.has(a)){const m=merged.get(a);styles.set(a,m?mergeStyle(w,s,m):style(w,s,s.cells[a]||{t:'s',v:''}));}return styles.get(a);};
     const out=[];
     each(q,(r,c)=>{for(const [dr,dc,mine,theirs,edge] of [[0,1,'borderRight','borderLeft','右/左'],[1,0,'borderBottom','borderTop','下/上']]){
       const rr=r+dr,cc=c+dc;if(rr>q.r2||cc>q.c2) continue;
@@ -908,53 +940,134 @@
     if(text.startsWith("'")) return {...st,t:'s',v:text.slice(1)};
     if(old?.s?.numFmt==='@') return {...st,t:'s',v:text};
     if(text.startsWith('=')) return {...st,t:'f',f:text};
-    if(/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(text)&&text.replace(/\D/g,'').length<=15&&Number.isFinite(+text)) return {...st,t:'n',v:+text};
-    if(/^(TRUE|FALSE)$/.test(text)) return {...st,t:'b',v:text==='TRUE'};
+    const typed=typedValue(text,old?.s?.numFmt||'General');
+    if(typed) return {...(typed.numFmt?{s:{...(old?.s||{}),numFmt:typed.numFmt}}:st),t:typed.t,v:typed.v};
     return {...st,t:'s',v:text};
   }
+  // A typed text as Excel reads it into a value (measured in desktop Excel 16.0 with Range.FormulaLocal): numbers with
+  // , and ¥ (\ is the yen sign in Japanese), %, parentheses, a sign, an exponent, spaces around and full-width digits;
+  // 1 1/2; TRUE and FALSE in any case; dates and times. A cell 標準 gets the format Excel gives the entry: 1,000 #,##0,
+  // ¥1,000 ¥#,##0;[赤]¥-#,##0, 10% 0%, 12.5% 0.00%, 1e3 0.00E+00, 1 1/2 # ?/?, 2026/1/5 yyyy/m/d, 1/5
+  // m"月"d"日", 2026年1月5日 yyyy"年"m"月"d"日", R8.1.5 [$-411]ge.m.d, 令和8年1月5日 [$-411]ggge"年"m"月"d"日",
+  // 1:30 h:mm, 13:45:10 h:mm:ss, 12:00 PM h:mm AM/PM, 25:00 [h]:mm:ss, 2026/1/5 13:30 yyyy/m/d h:mm; a cell of
+  // another format keeps it, and a number typed into a % cell is taken as a percentage (50 is 50%), as Excel's automatic
+  // percent entry does. Numbers with leading zeros (00123), of more than 15 digits, and with $ or € stay text, by this
+  // skill's choice. null: a text.
+  // A typed number of more than 15 digits: a whole number (a card number, an ID) stays a text, by this skill's choice
+  // (Excel would keep its first 15 digits and make the rest 0s); one with a fraction is read as Excel reads it, its first
+  // 15 significant digits kept and the rest cut off (0.1234567890123456789 is 0.123456789012345, measured). null: a text.
+  function within15(t){
+    if(t.replace(/\D/g,'').length<=15)return t;
+    const m=/(\d[\d,]*)?\.(\d+)/.exec(t);if(!m||/\de/i.test(t))return null;
+    const whole=(m[1]||'').replace(/,/g,'').replace(/^0+/,''),frac=m[2];if(whole.length>15)return null;
+    const keep=whole.length?15-whole.length:frac.match(/^0*/)[0].length+15;
+    return t.slice(0,m.index)+(m[1]||'')+'.'+frac.slice(0,keep)+t.slice(m.index+m[0].length);
+  }
+  function typedValue(text,fmt){
+    const t=F.halfWidth(String(text)).replace(/\\/g,'¥').replace(/[￥]/g,'¥').trim();if(!t)return null;
+    if(/^(true|false)$/i.test(t))return {t:'b',v:/^true$/i.test(t)};
+    if(/[$€]/.test(t))return null;
+    const t15=within15(t);if(t15===null)return null;
+    const n=F.plainNumber(t15),general=fmt==='General',decimals=/\.\d/.test(t);
+    if(n!==null&&Number.isFinite(n)){if(/^[+-]?\(?[+-]?¥?\s*0\d/.test(t))return null;
+      const own=general?(/%/.test(t)?(decimals?'0.00%':'0%'):/¥/.test(t)?(decimals?'¥#,##0.00;[赤]¥-#,##0.00':'¥#,##0;[赤]¥-#,##0'):/,/.test(t)?(decimals?'#,##0.00':'#,##0'):/e/i.test(t)?'0.00E+00':null):null;
+      return {t:'n',v:F.flush(fmt.includes('%')&&!/%/.test(t)&&Math.abs(n)>=1?n/100:n),numFmt:own};}
+    const frac=/^([+-]?)(\d+)\s+(\d+)\/(\d+)$/.exec(t);
+    if(frac&&+frac[4]>0)return {t:'n',v:(frac[1]==='-'?-1:1)*(+frac[2]+frac[3]/frac[4]),numFmt:general?'# ?/?':null};
+    const dt=F.dateTimeOf(t);
+    if(!dt)return null;
+    const v=(dt.day??0)+(dt.time??0);if(!Number.isFinite(v)||v<0||v>=F.LAST_DAY+1)return null;
+    let own=null;
+    if(general&&dt.day!==null&&dt.time!==null)own='yyyy/m/d h:mm';
+    else if(general&&dt.day!==null)own=/^(明治|大正|昭和|平成|令和)/.test(t)?'[$-411]ggge"年"m"月"d"日"':/^[MTSHR]\d/i.test(t)?'[$-411]ge.m.d':/^\d+年\d+月\d+日$/.test(t)?'yyyy"年"m"月"d"日"':
+      /^\d+月\d+日$|^\d{1,2}\s*[/-]\s*\d{1,2}$/.test(t)?'m"月"d"日"':'yyyy/m/d';
+    // A time: 1:60 is 2:00 as a number in 標準 (measured); hours past 23 are elapsed time.
+    else if(general){const m=/^(\d+):(\d+)/.exec(t);if(m&&+m[2]>59)own=null;else own=/[ap]m?$/i.test(t)?(/:\d+:\d+/.test(t)?'h:mm:ss AM/PM':'h:mm AM/PM'):m&&+m[1]>23?'[h]:mm:ss':/:\d+:\d+/.test(t)?'h:mm:ss':'h:mm';}
+    return {t:'n',v,numFmt:own};
+  }
+  // The text Excel shows for a cell in the formula bar and the cell editor: a formula; a date as 2026/1/5 (with its time,
+  // 13:30:00, or 1:30:00 PM in a format of AM/PM); a percentage as 12.5%; a number to 15 digits; a text that would be
+  // read as something else when entered (123, =A1) with Excel's ' before it, so that editing it keeps it a text.
+  const isDateFormat=f=>/[ymdhs]/.test(f)&&!/[#0]/.test(f.replace(/"[^"]*"/g,'').replace(/\[\$[^\]]*\]/g,''));
+  function editText(w,s,r,c){const cell=get(s,r,c);if(cell.t==='f')return cell.f;if(cell.t==='b')return cell.v?'TRUE':'FALSE';const fmt=style(w,s,cell).numFmt;
+    if(cell.t==='n'&&typeof cell.v==='number'){const v=cell.v;if(isDateFormat(fmt)&&v>=0){const d=Math.floor(v+1e-9),t=v-d;let out='';try{out=(d?F.formatValue(d,'yyyy/m/d'):'')+(t>1e-7||!d?(d?' ':'')+F.formatValue(t,/AM\/PM/.test(fmt)?'h:mm:ss AM/PM':'h:mm:ss'):'');}catch(e){out=String(v);}return out;}
+      if(/%/.test(fmt))return String(Number((v*100).toPrecision(15)))+'%';return String(Number(v.toPrecision(15)));}
+    const text=String(cell.v??'');if(fmt!=='@'&&text!==''&&(text.startsWith("'")||infer(text,{s:{numFmt:fmt}}).t!=='s'))return "'"+text;return text;}
   const raw=cell=>cell.t==='f'?cell.f:cell.t==='b'?(cell.v?'TRUE':'FALSE'):String(cell.v??'');
   const isErr=F.isErr,BLANK=F.BLANK;
   // The value of the cell at (r, c): a formula computed (each cell once per cache), or the value written in the cell. An
-  // empty cell is "" here; a formula reads it as F.BLANK (0, "" or FALSE, by what it is used for).
-  function calculate(w, sheet, r, c, stack=new Set(), cache=new Map()) {
-    const key=sheet.id+'!'+addr(r,c); if(cache.has(key))return cache.get(key); if(stack.has(key))return '#CIRC!';
+  // empty cell is "" here; a formula reads it as F.BLANK (0, "" or FALSE, by what it is used for). An error is its text
+  // ('#N/A') here; the cache and the formulas hold it as F.errorValue, so that a text cell holding "#N/A" stays a text.
+  // A cell that reads itself, directly or through other cells, is 0, as Excel shows a circular reference without
+  // iteration (=C1+1 in C1 is 0; D1 =E1 with E1 =D1*2 are 0 and 0); circularCells names them. A chain of formulas deeper
+  // than DEPTH cells is computed in parts from its far end: Excel computes A1=A2+1 ... A1000 without trouble, and the
+  // browser's stack would not hold so many cells computing one another at once.
+  const DEPTH=100;
+  class Deep{constructor(sheet,r,c,key){Object.assign(this,{sheet,r,c,key});}}
+  const circularOf=cache=>cache.circular||(cache.circular=new Set());
+  function computed(w,sheet,r,c,stack,cache){
+    const key=sheet.id+'!'+addr(r,c);if(cache.has(key))return cache.get(key);
+    if(stack.has(key)){let on=false;const circ=circularOf(cache);for(const k of stack){if(k===key)on=true;if(on)circ.add(k);}return 0;}
     const cell=get(sheet,r,c);if(cell.t!=='f')return cell.v??'';
+    if(stack.size>=DEPTH)throw new Deep(sheet,r,c,key);
     stack.add(key);let value;
     // What a formula reads from a cell: BLANK for an empty cell, which ISBLANK and COUNTA tell from a formula that gives "".
-    const read=(rr,cc)=>{const x=get(sheet,rr,cc);return x.t!=='f'&&(x.v===''||x.v===undefined)?BLANK:calculate(w,sheet,rr,cc,stack,cache);};
+    const read=(rr,cc)=>{const x=get(sheet,rr,cc);return x.t!=='f'&&(x.v===''||x.v===undefined)?BLANK:computed(w,sheet,rr,cc,stack,cache);};
     // A range gives the values of its cells row by row, with the range itself (for the implicit intersection).
-    const ref=(a,b)=>{const [rr,cc]=coord(a);if(rr>=sheet.rows||cc>=sheet.cols)return '#REF!';if(!b)return read(rr,cc);const q=range(a+':'+b),v=[];if(q.r2>=sheet.rows||q.c2>=sheet.cols)return '#REF!';each(q,(r1,c1)=>v.push(read(r1,c1)));v.range=q;return v;};
+    const ref=(a,b)=>{const [rr,cc]=coord(a);if(rr>=sheet.rows||cc>=sheet.cols)return F.errorValue('#REF!');if(!b)return read(rr,cc);const q=range(a+':'+b),v=[];if(q.r2>=sheet.rows||q.c2>=sheet.cols)return F.errorValue('#REF!');each(q,(r1,c1)=>v.push(read(r1,c1)));v.range=q;return v;};
     const formulaAt=(rr,cc)=>{const x=get(sheet,rr,cc);return x.t==='f'?x.f:null;};
-    try {value=F.evalFormula(cell.f,ref,false,{row:r,col:c,formulaAt});}
-    catch(e){value=isErr(e.message)?e.message:'#VALUE!';}
-    stack.delete(key); if(typeof value==='number'&&!Number.isFinite(value))value='#NUM!';cache.set(key,value); return value;
+    try {value=F.compute(cell.f,ref,{row:r,col:c,formulaAt,sheet:sheet.name});}
+    catch(e){if(e instanceof Deep)throw e;value=F.errorValue(F.ERROR.test(e.message)?e.message:'#VALUE!');}
+    stack.delete(key);if(circularOf(cache).has(key))value=0;cache.set(key,value);return value;
+  }
+  function calculate(w, sheet, r, c, stack=new Set(), cache=new Map()) {
+    const todo=[[sheet,r,c]];let value;
+    while(todo.length){
+      const [s,rr,cc]=todo[todo.length-1];
+      try{value=computed(w,s,rr,cc,new Set(),cache);todo.pop();}
+      catch(e){if(!(e instanceof Deep))throw e;
+        // A circle of more than DEPTH cells comes back to a cell that waits for the rest: that cell is circular.
+        if(todo.some(([t,tr,tc])=>t===e.sheet&&tr===e.r&&tc===e.c)){circularOf(cache).add(e.key);cache.set(e.key,0);}
+        else todo.push([e.sheet,e.r,e.c]);}
+    }
+    return F.outside(value);
+  }
+  /** The cells of sheet s whose formulas are part of a circular reference, as addresses (computing the sheet's formulas
+      into cache, which may hold some already). */
+  function circularCells(w,s,cache=new Map()){
+    for(const a of Object.keys(s.cells))if(s.cells[a].t==='f'){const [r,c]=coord(a);calculate(w,s,r,c,new Set(),cache);}
+    const own=s.id+'!';return [...circularOf(cache)].filter(k=>k.startsWith(own)).map(k=>k.slice(own.length)).sort((a,b)=>{const [r1,c1]=coord(a),[r2,c2]=coord(b);return r1-r2||c1-c2;});
   }
   const evalFormula=F.evalFormula;
-  // toLocaleString with options prepares a new number formatter on every call (about 30µs, the most of what a large
-  // sheet spends on showing numbers); the formatter of the same options gives the same text, so each one is kept.
-  const NUMBER_FORMATS=new Map();
-  function numberFormat(decimals,grouping){const key=decimals+(grouping?',':'');let f=NUMBER_FORMATS.get(key);
-    if(!f)NUMBER_FORMATS.set(key,f=new Intl.NumberFormat('en-US',{minimumFractionDigits:decimals,maximumFractionDigits:decimals,useGrouping:grouping}));return f;}
+  // What a cell shows of a value in its number format, as Excel shows it: General (and a number in a cell formatted @)
+  // by Excel's rule of 11 characters (=1/3 is 0.333333333, 123456789012 is 1.23457E+11, 1E-07 is 0.0000001); another
+  // format as TEXT writes it (formulas.js), rounded on the 15 significant digits Excel keeps (0.145 in 0% is 15%, 1.005
+  // 101%), never a negative zero (-0.4 in 0 is 0, in ¥#,##0 ¥0); a date or time Excel cannot show (below 0, after
+  // 9999/12/31) is # across the cell (the screen fits the number of # to the column, app.js).
+  const HASHES='########';
   function display(value,fmt='General') {
     if(isErr(value)||typeof value==='string')return value;if(typeof value==='boolean')return value?'TRUE':'FALSE';
     if(value==null)return ''; if(value===0)value=0; // Excel has no negative zero (=A1*-1 for an A1 of 0 shows 0)
-    if(fmt==='yyyy/mm/dd'){try{return F.formatValue(value,'yyyy/mm/dd');}catch(e){return '#VALUE!';}}
-    if(fmt==='General'||fmt==='@')return String(Number(value.toPrecision(15)));
-    const percent=fmt.includes('%'),decimals=fmt.includes('.00')?2:0;
-    const yen=fmt.startsWith('¥'),neg=yen&&value<0;
-    const text=numberFormat(decimals,fmt.includes(',')).format((neg?-value:value)*(percent?100:1));
-    return (neg?'-':'')+(yen?'¥':'')+text+(percent?'%':'');
+    if(fmt==='General'||fmt==='@')return F.generalText(value);
+    try{return F.formatValue(value,fmt);}catch(e){return HASHES;}
   }
-  // Horizontal alignment Excel shows for "general": numbers and errors right, booleans centre, text left.
-  const generalAlign=value=>typeof value==='number'||isErr(value)?'right':typeof value==='boolean'?'center':'left';
+  // The colour a format gives a number ([赤] in the section the number takes: a negative number of #,##0;[赤]-#,##0 is
+  // red), or null.
+  const FORMAT_COLORS={'黒':'#000000','青':'#0000FF','水':'#00FFFF','緑':'#00FF00','紫':'#FF00FF','赤':'#FF0000','白':'#FFFFFF','黄':'#FFFF00'};
+  function formatColor(fmt,value){if(typeof value!=='number'||!fmt.includes('['))return null;const parts=fmt.split(';'),part=value<0&&parts.length>1?parts[1]:value===0&&parts.length>2?parts[2]:parts[0];
+    const m=/\[(黒|青|水|緑|紫|赤|白|黄)\]/.exec(part);return m?FORMAT_COLORS[m[1]]:null;}
+  // Horizontal alignment Excel shows for "general": numbers right, errors and booleans centre, text left.
+  const generalAlign=value=>typeof value==='number'?'right':isErr(value)||typeof value==='boolean'?'center':'left';
   // The side a cell is drawn on. Excel aligns a cell aligned "general" left once it is indented, whatever its value
-  // (xlCss writes it so too); the screen and the Markdown table both follow this.
-  const shownAlign=(st,value)=>st.align==='general'?(st.indent>0?'left':generalAlign(value)):st.align;
+  // (xlCss writes it so too), and a number in a cell formatted @ left as a text; the screen and the Markdown table both
+  // follow this.
+  const shownAlign=(st,value)=>st.align==='general'?(st.indent>0||st.numFmt==='@'&&typeof value==='number'?'left':generalAlign(value)):st.align;
   // Screen CSS. Indent is 1 character (about 9px at 11pt) per level on the aligned side, as in Excel.
   function css(st,value) {
     const align=shownAlign(st,value),indent=st.indent*9;
     const out={ 'font-family':'"'+st.font.replace(/["\\]/g,'')+'", sans-serif','font-size':st.size+'pt','font-weight':st.bold?'700':'400','font-style':st.italic?'italic':'normal','text-decoration':[(st.underline?'underline':''),(st.strike?'line-through':'')].filter(Boolean).join(' ')||'none','color':st.color,'background-color':st.fill==='none'?'transparent':st.fill,'text-align':align,'vertical-align':st.valign,'white-space':st.wrap?'pre-wrap':'pre','padding-left':(3+(align==='right'?0:indent))+'px','padding-right':(3+(align==='right'?indent:0))+'px' };
     for(const side of ['Top','Right','Bottom','Left']) {const v=st['border'+side];if(v!=='none')out['border-'+side.toLowerCase()]=v;}
+    const shown=formatColor(st.numFmt,value);if(shown)out.color=shown;
     return Object.entries(out).map(([k,v])=>k+':'+v).join(';');
   }
   const JP_FONT=/^(?:yu |ms |biz ud|ud digi|meiryo|hg|noto (?:sans|serif) (?:jp|cjk)|hiragino|source han|ipa|takao)/i;
@@ -984,10 +1097,12 @@
     if(/^\d{1,2}[\s-](?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:[\s-]\d{2,4})?$/i.test(s)||/^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[\s-]\d{1,4}$/i.test(s))return 'date';
     return null;
   }
-  // Strings Excel would turn into a number, date, time, boolean, error or formula when it reads the text.
+  // Strings Excel would turn into a number, date, time, boolean, error or formula when it reads the text. A text that
+  // starts with + - or @ and is not a number stays a text (-abc, +abc, @abc, - item, -1a; measured in desktop Excel 16
+  // with Range.FormulaLocal); one that starts with = is a formula.
   function excelWouldConvert(text) {
     const s=String(text).trim();if(s!==String(text)&&s==='')return false;
-    if(/^[=+\-@]/.test(s)&&s.length>1||/^'/.test(String(text)))return true;
+    if(/^=/.test(s)&&s.length>1||/^'/.test(String(text)))return true;
     if(/^(?:TRUE|FALSE)$/i.test(s)||/^#(?:N\/A|NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|GETTING_DATA)$/i.test(s))return true;
     return textKind(s)!==null;
   }
@@ -1021,15 +1136,50 @@
     m=/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/.exec(v);if(m)return '#'+m.slice(1,4).map(n=>(+n).toString(16).padStart(2,'0')).join('');
     return null;
   }
-  // "Standard", "\0022¥\0022\#\,\#\#0", "yyyy\/mm\/dd" ... -> one of FORMATS, or null when not representable.
+  // The format codes Excel writes in a file for the formats it has no number of its own for (xlsx.cjs writes them, and
+  // read_xlsx.cjs takes them as these formats again).
+  const EXCEL_FORMAT={'¥#,##0':'"¥"#,##0','yyyy/mm/dd':'yyyy/mm/dd','0.0%':'0.0%','¥#,##0.00':'"¥"#,##0.00','#,##0;[赤]-#,##0':'#,##0;[Red]\\-#,##0',
+    '#,##0.00;[赤]-#,##0.00':'#,##0.00;[Red]\\-#,##0.00','¥#,##0;[赤]¥-#,##0':'"¥"#,##0;[Red]"¥"\\-#,##0','¥#,##0.00;[赤]¥-#,##0.00':'"¥"#,##0.00;[Red]"¥"\\-#,##0.00',
+    'yyyy/m/d':'yyyy/m/d','yyyy"年"m"月"d"日"':'yyyy"年"m"月"d"日"','m"月"d"日"':'m"月"d"日"','[$-411]ggge"年"m"月"d"日"':'[$-411]ggge"年"m"月"d"日"',
+    '[$-411]ge.m.d':'[$-411]ge.m.d','yyyy/m/d h:mm':'yyyy/m/d h:mm'};
+  // An Excel format code, as a file or the clipboard writes it ([Red], "¥"#,##0 or "\"#,##0, \-, [$¥-411], a text
+  // section ;@ after a date), and the one of FORMATS that shows it: {fmt, exact}, exact when it shows numbers the same
+  // way, else the nearest kind (a date as yyyy/m/d, 0.000% as 0.00%, a currency as ¥, h:mm:ss.0 as h:mm:ss), so that a
+  // number in it stays a number of that kind (DF-02).
+  const FORMAT_COLOR_NAMES={red:'赤',black:'黒',blue:'青',cyan:'水',green:'緑',magenta:'紫',white:'白',yellow:'黄'};
+  function formatOf(code){
+    code=String(code??'');
+    if(/^(General|G\/標準)$/i.test(code.trim()))return {fmt:'General',exact:true};
+    let f=code.replace(/"[¥￥\\]"|\[\$[¥￥\\]-[0-9a-f]+\]|\[([a-z]+)\]|\\(.)/gi,(t,colour,ch)=>colour!==undefined?(FORMAT_COLOR_NAMES[colour.toLowerCase()]?'['+FORMAT_COLOR_NAMES[colour.toLowerCase()]+']':t):ch!==undefined?(ch==='\\'?'¥':ch):'¥');
+    // A text section ;@ (Excel adds it to dates and times) and padding (_x, *x) change no digits.
+    f=f.replace(/;@$/,'').replace(/_.|\*./g,'').trim();
+    if(FORMATS.includes(f))return {fmt:f,exact:true};
+    // A second section that is the first with - before it shows negative numbers as the page does.
+    const sections=f.split(';');if(sections.length===2&&sections[1]==='-'+sections[0]&&FORMATS.includes(sections[0]))return {fmt:sections[0],exact:true};
+    const parts=f.split(';'),first=parts[0].replace(/"[^"]*"/g,m=>m.slice(1,-1)).replace(/_.|\*./g,'').replace(/\[[^\]]*\]/g,''),lower=first.toLowerCase();
+    const decimals=(/\.(0+)/.exec(first)||[,''])[1].length,red=parts.length>1&&/\[赤\]/.test(parts[1]);
+    let fmt;
+    if(/[hs]/.test(lower)&&!/[yd]/.test(lower))fmt=/am\/pm|a\/p/.test(lower)?(/s/.test(lower)?'h:mm:ss AM/PM':'h:mm AM/PM'):/\[h\]/i.test(parts[0])?'[h]:mm:ss':/s/.test(lower)?'h:mm:ss':'h:mm';
+    else if(/[yd]|m.*d|ge/.test(lower))fmt=/h/.test(lower)?'yyyy/m/d h:mm':/g/.test(lower)?(/年/.test(first)?'[$-411]ggge"年"m"月"d"日"':'[$-411]ge.m.d'):/年/.test(first)?'yyyy"年"m"月"d"日"':/月/.test(first)?'m"月"d"日"':/mm.*dd/.test(lower)?'yyyy/mm/dd':'yyyy/m/d';
+    else if(first.includes('%'))fmt=decimals>1?'0.00%':decimals?'0.0%':'0%';
+    else if(/e[+-]/i.test(first))fmt='0.00E+00';
+    else if(first.includes('?'))fmt=first.includes('/')?'# ?/?':'General';
+    else if(/[¥￥]/.test(first))fmt=(decimals?'¥#,##0.00':'¥#,##0')+(red?(decimals?';[赤]¥-#,##0.00':';[赤]¥-#,##0'):'');
+    else if(first.includes(','))fmt=(decimals?'#,##0.00':'#,##0')+(red?(decimals?';[赤]-#,##0.00':';[赤]-#,##0'):'');
+    else if(first.includes('0')||first.includes('#'))fmt=decimals?'0.00':'0';
+    else if(first.trim()==='@')fmt='@';
+    else fmt='General';
+    return {fmt,exact:false};
+  }
+  // Excel's clipboard spelling of a format ("Standard", "\0022¥\0022\#\,\#\#0", "yyyy\/m\/d", "Short Time" ...) -> one
+  // of FORMATS (the same format, or the nearest: formatOf).
   function formatFromMso(v) {
-    let f=cssUnescape(String(v||'').trim().replace(/^(['"])([\s\S]*)\1$/,'$2'));
-    const named={general:'General',standard:'#,##0.00',fixed:'0.00',percent:'0.00%','short date':'yyyy/mm/dd','\\@':'@'};
+    // The Japanese Excel writes the ¥ of "¥" (a \ in its code page) as it is: \0022\\0022 is "¥".
+    const f=cssUnescape(String(v||'').trim().replace(/^(['"])([\s\S]*)\1$/,'$2').replace(/\\\\(?=0022)/g,'¥\\'));
+    const named={general:'General',standard:'#,##0.00',fixed:'0.00',percent:'0.00%',scientific:'0.00E+00','short date':'yyyy/m/d','long date':'yyyy"年"m"月"d"日"',
+      'general date':'yyyy/m/d h:mm','short time':'h:mm','medium time':'h:mm AM/PM','long time':'h:mm:ss','\\@':'@'};
     if(named[f.toLowerCase()])return named[f.toLowerCase()];
-    f=f.replace(/"([^"]*)"/g,'$1').replace(/\[\$([^\]-]*)(?:-[^\]]*)?\]/g,'$1').replace(/_.|\*./g,'').replace(/\\(.)/g,'$1').trim();
-    if(/^[\\¥￥]#,##0$/.test(f))f='¥#,##0';
-    if(/^yyyy\/m{1,2}\/d{1,2}$/i.test(f))f='yyyy/mm/dd';
-    return FORMATS.includes(f)?f:null;
+    return formatOf(f).fmt;
   }
   function borderFromCss(v) {
     v=String(v||'').trim().toLowerCase();if(!v||/^none\b|^0(?:pt|px)?\b|hidden/.test(v))return 'none';
@@ -1046,7 +1196,7 @@
   function styleFromDecls(d) {
     const st={};
     if(d['font-family']){let f=cssUnescape(d['font-family'].split(',')[0]).replace(/["']/g,'').trim();f=FONT_ALIAS[f]||f;if(f&&f.length<=100&&!/[<>;{}"\\]/.test(f))st.font=f;}
-    if(d['font-size']){const m=/([\d.]+)\s*(pt|px)?/.exec(d['font-size']);if(m){const p=+m[1]*(m[2]==='px'?.75:1);if(p>=6&&p<=96)st.size=Math.round(p*2)/2;}}
+    if(d['font-size']){const m=/([\d.]+)\s*(pt|px)?/.exec(d['font-size']);if(m){const p=+m[1]*(m[2]==='px'?.75:1);if(p>=1&&p<=409)st.size=Math.round(p*2)/2;}}
     if(d['font-weight'])st.bold=/bold|[6-9]00/.test(d['font-weight']);
     if(d['font-style'])st.italic=/italic|oblique/.test(d['font-style']);
     if(d['text-decoration']!==undefined||d['text-underline-style']!==undefined){const t=(d['text-decoration']||'')+' '+(d['text-underline-style']||'');st.underline=/underline|single|double/.test(t)&&!/none\s*$/.test(d['text-underline-style']||'');st.strike=/line-through/.test(t);}
@@ -1062,13 +1212,24 @@
     return st;
   }
   // Number shown with a format ("¥1,200", "12.35%", "2025/12/09") back to its value; null when it is not a number.
+  // fmt is the cell's format in this workbook (the nearest one when Excel's own was not in FORMATS), so what Excel showed
+  // with a format of its own is read as Excel reads typed text (2026年1月15日, 9:30, ¥-3,400.00, 1 1/2) when that
+  // gives a date for a date format or a number for another, or as the number between the format's own words (350日 of
+  // 0"日", 第3期), unless a word could be the sign (△1,000 of #,##0;"△"#,##0 is -1000: it stays text).
   function valueFromDisplay(text,fmt) {
     const s=String(text).trim();if(!s)return null;
     let m=/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})$/.exec(s);
     if(m){const t=Date.UTC(+m[1],+m[2]-1,+m[3]);return Math.round((t-Date.UTC(1899,11,30))/86400000);}
+    if(fmt==='@')return null;
     m=/^([(-])?\s*[¥￥$]?\s*([\d,]*\.?\d+(?:e[-+]?\d+)?)\s*(%)?\)?$/i.exec(s);
-    if(!m||fmt==='@')return null;const n=+m[2].replace(/,/g,'');if(!Number.isFinite(n))return null;
-    return (m[1]?-1:1)*n/(m[3]?100:1);
+    if(m){const n=+m[2].replace(/,/g,'');if(!Number.isFinite(n))return null;return (m[1]?-1:1)*n/(m[3]?100:1);}
+    m=/\?\/\?/.test(String(fmt))&&/^(-)?\s*(?:(\d+)\s+)?(\d+)\/(\d+)$/.exec(s); // 1/2 of # ?/? is 0.5
+    if(m&&+m[4])return (m[1]?-1:1)*((+m[2]||0)+m[3]/m[4]);
+    const date=isDateFormat(String(fmt||'')),typed=typedValue(s,'General');
+    if(typed?.t==='n'&&date===isDateFormat(typed.numFmt||'General'))return typed.v;
+    m=/^([^\d+\-−‐－△▲()（）.,]*)([\d,]*\.?\d+)([^\d+\-−‐－△▲()（）%％]*)$/.exec(s);
+    if(m&&!date&&(m[1]||m[3])){const n=+m[2].replace(/,/g,'');if(Number.isFinite(n))return n;}
+    return null;
   }
   // The cell references of a formula, outside its texts and sheet names, as formulas.js reads them: a reference stands
   // alone, not inside a name (LOG10( is a function, 1E5 a number, ABCD1 or Sheet2 a name, 'Q1 data' a sheet).
@@ -1086,8 +1247,23 @@
       return (sheet||'')+fn(c$+col+r$+row,c$,col,r$,row,name);
     });
   }
+  // The references of a formula as areas: one reference, or two joined by : (A1:B5). fn(refs, sheet) gets the area's
+  // references [{c$,col,r$,row}] (one or two) and the sheet written before the area (undefined on its own sheet), and
+  // gives the area's new text; the sheet name before it stays.
+  function mapAreas(f,fn){
+    const found=[];let end=-1,last;
+    f.replace(REFERENCE,(m,sheet,c$,col,r$,row,at)=>{if(col===undefined)return m;const joined=!sheet&&at===end+1&&f[end]===':',name=sheet?sheet.slice(0,-1):joined?last:undefined;found.push({at,len:m.length,pre:(sheet||'').length,ref:{c$,col,r$,row},name,joined});end=at+m.length;last=name;return m;});
+    let out='',pos=0;
+    for(let i=0;i<found.length;i++){const a=found[i],b=found[i+1],pair=!!b&&b.joined&&b.at===a.at+a.len+1;out+=f.slice(pos,a.at+a.pre)+fn(pair?[a.ref,b.ref]:[a.ref],a.name);pos=pair?b.at+b.len:a.at+a.len;if(pair)i++;}
+    return out+f.slice(pos);
+  }
   // The name of a sheet as a formula writes it before a reference: 'Q1 data' in quotes ('' for '), or Sheet2.
   const sheetName=t=>t.startsWith("'")?t.slice(1,-1).replace(/''/g,"'"):t;
+  // A formula with its references to sheet `from` written to sheet `to`, as Excel rewrites them when a sheet is renamed
+  // (=Sheet2!A1 → =集計!A1). A name that is not one word, starts with a digit or reads as a cell is put in quotes, as
+  // Excel writes it ('Q1 data'!A1, 'A1'!B2); text in quotes in the formula stays as it is.
+  function renameSheetRefs(f,from,to){const key=sheetKey(from),bare=/^[A-Z_\u0080-￿][A-Z0-9_.\u0080-￿]*$/i.test(to)&&!/^([A-Z]{1,3}\d+|R\d*C\d*)$/i.test(to),written=bare?to:"'"+to.replace(/'/g,"''")+"'";
+    return f.replace(REFERENCE,(m,sheet)=>sheet&&sheetKey(sheetName(sheet.slice(0,-1)))===key?written+'!'+m.slice(sheet.length):m);}
   // A formula copied dr rows down and dc columns right, as Excel copies it: a reference that does not move stays as it
   // is written, and one moved above row 1, left of column A or beyond Excel's last row and column is #REF!. A reference
   // moved outside the rows and cols of the sheet stays a reference (the page computes it to #REF!, and build.py tells).
@@ -1095,6 +1271,31 @@
     const moveRow=!r$&&dr!==0,moveCol=!c$&&dc!==0;if(!moveRow&&!moveCol) return c$+col.toUpperCase()+r$+row;
     const [r,c]=coord(m),nr=r+(moveRow?dr:0),nc=c+(moveCol?dc:0);
     return nr<0||nc<0||nr>=1048576||nc>=16384?'#REF!':c$+colName(nc)+r$+(nr+1);});}
+  // The references of formula f each as a whole, as moving cells needs them: a cell (A1) or a range (A1:B2), found as
+  // mapRefs finds them. fn({sheet,r1,c1,r2,c2,parts}) gives the text that takes the place of the reference (after the
+  // sheet name written before it, which stays), or undefined to keep it; sheet is that name (without its quotes) or
+  // undefined, parts the cells as written ([$col, col, $row, row] each).
+  function mapRanges(f,fn){
+    const refs=[];for(const m of f.matchAll(REFERENCE))if(m[3]!==undefined)refs.push({at:m.index,end:m.index+m[0].length,sheet:m[1],part:[m[2],m[3],m[4],m[5]]});
+    let out='',pos=0;
+    for(let i=0;i<refs.length;i++){const a=refs[i],b=refs[i+1],pair=!!b&&!b.sheet&&b.at===a.end+1&&f[a.end]===':',start=a.at+(a.sheet?a.sheet.length:0),stop=pair?b.end:a.end;
+      const parts=pair?[a.part,b.part]:[a.part],ends=parts.map(p=>coord(p[1]+p[3])),text=fn({sheet:a.sheet?sheetName(a.sheet.slice(0,-1)):undefined,...rect(ends[0],ends[ends.length-1]),parts});
+      out+=f.slice(pos,start)+(text===undefined?f.slice(start,stop):text);pos=stop;if(pair)i++;}
+    return out+f.slice(pos);
+  }
+  // Formula f (on the sheet named own) after the cells of q on sheet `from` were moved dr rows down and dc columns right
+  // onto sheet `to`, as Excel's cut and paste adjusts it (measured in desktop Excel 16 with Range.Cut): a cell or a range
+  // wholly inside q goes with the cells ($ or not: =$A$1 becomes =$D$5); a range only partly inside q stays as it is; a
+  // reference wholly inside the cells written over (outside q) becomes #REF!, as their cells are gone. The page's
+  // formulas cannot refer to another sheet, so after a move to another sheet only the moved formulas (moving) follow
+  // their own block; the others keep their references.
+  function movedFormula(f,own,{from,to,q,dr,dc},moving=false){
+    const is=(a,b)=>String(a).toLowerCase()===String(b).toLowerCase(),d={r1:q.r1+dr,c1:q.c1+dc,r2:q.r2+dr,c2:q.c2+dc},across=!is(from,to);
+    return mapRanges(f,ref=>{const at=ref.sheet??own;
+      if(is(at,from)&&inside(ref,q)){if(across&&!moving)return undefined;return ref.parts.map(([c$,col,r$,row])=>{const [r,c]=coord(col+row);return c$+colName(c+dc)+r$+(r+dr+1);}).join(':');}
+      if(is(at,to)&&inside(ref,d))return '#REF!';
+      return undefined;});
+  }
   // rangeData, clipboard and markdown copy exactly the range q, as Excel does: a merged cell wholly inside q stays
   // merged, and one only partly inside q is copied as separate cells (its value goes with its top-left cell).
   // A selection of cells always takes in whole merged cells (selectionArea), so only whole rows or columns differ.
@@ -1102,6 +1303,73 @@
     const cells={},merges=s.merges.filter(m=>inside(m,q)).map(m=>({r1:m.r1-q.r1,r2:m.r2-q.r1,c1:m.c1-q.c1,c2:m.c2-q.c1}));
     each(q,(r,c)=>{const cell=clone(get(s,r,c));cell.s=style(w,s,cell);cells[addr(r-q.r1,c-q.c1)]=cell;});
     return {version:1,source:{book:w.id,sheet:s.id,r:q.r1,c:q.c1},rows:q.r2-q.r1+1,cols:q.c2-q.c1+1,cells,merges,colWidths:Array.from({length:q.c2-q.c1+1},(_,i)=>width(s,q.c1+i)),rowHeights:Array.from({length:q.r2-q.r1+1},(_,i)=>height(s,q.r1+i))};
+  }
+  // ---- AutoFill (the fill handle), as Excel's xlFillDefault: measured in desktop Excel 16 with Range.AutoFill (the
+  // values are in tests/core-clip.test.cjs). Each column of the source (each row, for a fill to the right or left) is a series.
+  // In a series, cells next to each other that continue one another form a run: numbers; dates (or times); texts that end
+  // in a number with the same text around it (項目1, 項目3; the last number counts: a1b2 → a1b3); words of one built-in list
+  // (月, 水; 1月; Jan). Every other cell (a text, TRUE, a formula, a blank) is copied. A run goes on with its own step
+  // each time the source repeats: two or more numbers by their least-squares line (1, 2, 4 → 5.33, 6.83), dates by days, or
+  // by months when they fall on the same day; texts and list words by their step when it is the same between all of them
+  // (else they are copied); one date by a day, one time by an hour, one text or word by one. One number alone is copied
+  // when every cell of the source is a number, and goes up by one otherwise (1 and a blank → 1, , 2, , 3). The number in
+  // a text keeps its leading zeros (項目09 → 項目10) and goes no lower than 0 (項目1 upwards: 項目0, 項目1, 項目2); 1st goes
+  // on as 2nd, 3rd. Lists wrap round (12月 → 1月) and give their own spelling (SUN → Mon). Ctrl while dropping (flip) makes a
+  // series of what would be copied (one number alone: 5, 6, 7) and copies the rest (1, 2 → 1, 2, 1, 2).
+  const FILL_LISTS=[['日','月','火','水','木','金','土'],['日曜日','月曜日','火曜日','水曜日','木曜日','金曜日','土曜日'],Array.from({length:12},(_,i)=>(i+1)+'月'),
+    ['第1四半期','第2四半期','第3四半期','第4四半期'],['睦月','如月','弥生','卯月','皐月','水無月','文月','葉月','長月','神無月','霜月','師走'],
+    ['子','丑','寅','卯','辰','巳','午','未','申','酉','戌','亥'],['甲','乙','丙','丁','戊','己','庚','辛','壬','癸'],
+    ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'],['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'],
+    ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'],['January','February','March','April','May','June','July','August','September','October','November','December'],
+    ['Q1','Q2','Q3','Q4'],['Qtr1','Qtr2','Qtr3','Qtr4'],['Quarter1','Quarter2','Quarter3','Quarter4']];
+  const DAY_MS=86400000,EPOCH=Date.UTC(1899,11,30);
+  // What a source cell is for a series: its kind and what continues it.
+  function fillKind(w,s,cell){
+    if(cell.t==='f'||cell.v===''||cell.v==null)return {kind:'copy'};
+    if(cell.t==='n'&&typeof cell.v==='number'){const f=style(w,s,cell).numFmt,date=/[ymdhs]/.test(f)&&!/[#0]/.test(f.replace(/"[^"]*"|\[[^\]]*\]/g,''));return date?{kind:'date',time:!/[yd]/i.test(f.replace(/"[^"]*"/g,'')),v:cell.v}:{kind:'num',v:cell.v};}
+    if(cell.t!=='s')return {kind:'copy'};
+    const text=String(cell.v),low=text.toLowerCase(),list=FILL_LISTS.findIndex(l=>l.some(x=>x.toLowerCase()===low));
+    if(list>=0)return {kind:'list',key:'L'+list,list:FILL_LISTS[list],i:FILL_LISTS[list].findIndex(x=>x.toLowerCase()===low)};
+    const m=/^([\s\S]*\D)?(\d+)(\D*)$/.exec(text);if(!m||m[2].length>15)return {kind:'copy'};
+    const ord=/^(st|nd|rd|th)(?![A-Za-z])/i.exec(m[3]),pre=m[1]||'',suf=ord?m[3].slice(2):m[3];
+    return {kind:'text',key:pre+'\u0001'+(ord?'#'+suf:suf),pre,suf,ord:ord?ord[1]:null,n:+m[2],width:m[2].length>1&&m[2][0]==='0'?m[2].length:1};
+  }
+  const sameRun=(a,b)=>a.kind===b.kind&&(a.kind==='num'||a.kind==='date'&&a.time===b.time||(a.kind==='text'||a.kind==='list')&&a.key===b.key);
+  const constantStep=xs=>xs.slice(1).every((x,i)=>x-xs[i]===xs[1]-xs[0])?xs[1]-xs[0]:null;
+  const ordinal=(n,like)=>{const t=n%100>=11&&n%100<=13?'th':['th','st','nd','rd'][n%10]||'th';return like===like.toUpperCase()?t.toUpperCase():t;};
+  const round15=v=>Number(v.toPrecision(15));
+  // The value of a run at index x (0 is its first cell), as a function; null when the run is copied.
+  function runValue(kinds,lone,flip){const k=kinds.length,a=kinds[0];
+    if(a.kind==='copy')return null;
+    if(flip&&!lone)return null;
+    if(a.kind==='num'){if(k===1)return lone&&!flip?null:x=>round15(a.v+x);const xs=kinds.map((_,i)=>i),mx=(k-1)/2,ys=kinds.map(c=>c.v),my=ys.reduce((p,q)=>p+q,0)/k,b=xs.reduce((p,x,i)=>p+(x-mx)*(ys[i]-my),0)/xs.reduce((p,x)=>p+(x-mx)**2,0);return x=>round15(my+b*(x-mx));}
+    if(a.kind==='date'){if(k===1)return x=>round15(a.v+x*(a.time?1/24:1));
+      const ds=kinds.map(c=>new Date(EPOCH+Math.floor(c.v+1e-9)*DAY_MS)),months=ds.map(d=>d.getUTCFullYear()*12+d.getUTCMonth()),step=constantStep(months),day=ds[0].getUTCDate();
+      if(step&&ds.every(d=>d.getUTCDate()===day)&&kinds.every(c=>Math.abs(c.v-Math.floor(c.v+1e-9))<1e-9)){return x=>{const m=months[0]+step*x,y=Math.floor(m/12),mo=m-y*12,last=new Date(Date.UTC(y,mo+1,0)).getUTCDate();return Math.round((Date.UTC(y,mo,Math.min(day,last))-EPOCH)/DAY_MS);};}
+      const mx=(k-1)/2,my=kinds.reduce((p,c)=>p+c.v,0)/k,b=kinds.reduce((p,c,i)=>p+(i-mx)*(c.v-my),0)/kinds.reduce((p,c,i)=>p+(i-mx)**2,0);return x=>round15(my+b*(x-mx));}
+    if(a.kind==='text'){const step=k===1?1:constantStep(kinds.map(c=>c.n));if(step===null)return null;return x=>{const n=Math.abs(a.n+step*x);return a.pre+String(n).padStart(a.width,'0')+(a.ord?ordinal(n,a.ord):'')+a.suf;};}
+    const L=a.list.length,step=k===1?1:constantStep(kinds.map(c=>c.i));if(step===null)return null;return x=>a.list[((a.i+step*x)%L+L)%L];
+  }
+  // The cells that filling src out to dst writes: [[r, c, cell or null for an empty cell], ...] for the cells of dst
+  // outside src, and the merged cells of src repeated over them. copy: copy the source as it is (Ctrl+D, Ctrl+R).
+  function autoFill(w,s,src,dst,{flip=false,copy=false}={}){
+    const down=dst.r2>src.r2,up=dst.r1<src.r1,right=dst.c2>src.c2,left=dst.c1<src.c1,vertical=down||up||!(right||left);
+    const n=vertical?src.r2-src.r1+1:src.c2-src.c1+1,lanes=vertical?src.c2-src.c1+1:src.r2-src.r1+1;
+    const at=(lane,i)=>vertical?[src.r1+i,src.c1+lane]:[src.r1+lane,src.c1+i];
+    const hidden=(r,c)=>{const m=mergeAt(s,r,c);return !!m&&inside(m,src)&&(m.r1!==r||m.c1!==c);};
+    const cellAt=(r,c)=>hidden(r,c)?{t:'s',v:'',...(get(s,r,c).s?{s:get(s,r,c).s}:{})}:get(s,r,c);
+    const kindsOf=lane=>Array.from({length:n},(_,i)=>copy?{kind:'copy'}:fillKind(w,s,cellAt(...at(lane,i))));
+    const all=Array.from({length:lanes},(_,lane)=>kindsOf(lane)),lone=all.every(l=>l.every(k=>k.kind==='num'||k.kind==='date'))&&n===1;
+    const out=[],first=vertical?(up?dst.r1:src.r2+1):(left?dst.c1:src.c2+1),last=vertical?(up?src.r1-1:dst.r2):(left?src.c1-1:dst.c2),start=vertical?src.r1:src.c1;
+    for(let lane=0;lane<lanes;lane++){const kinds=all[lane],runs=[];
+      for(let i=0;i<n;i++){const prev=runs[runs.length-1];if(prev&&kinds[i].kind!=='copy'&&sameRun(prev.kinds[0],kinds[i]))prev.kinds.push(kinds[i]);else runs.push({at:i,kinds:[kinds[i]]});}
+      for(const run of runs)run.value=runValue(run.kinds,lone,flip);
+      for(let pos=first;pos<=last;pos++){const o=pos-start,p=((o%n)+n)%n,t=Math.floor(o/n),run=runs.findLast(x=>x.at<=p),x=t*run.kinds.length+(p-run.at);
+        const [sr,sc]=at(lane,p),[r,c]=vertical?[pos,src.c1+lane]:[src.r1+lane,pos],from=cellAt(sr,sc);
+        let cell=from.t==='s'&&from.v===''&&!from.s?null:clone(from);if(cell&&!hidden(sr,sc)){if(cell.t==='f')cell.f=shiftFormula(cell.f,r-sr,c-sc);else if(run.value){const v=run.value(x);cell.v=v;cell.t=typeof v==='number'?'n':'s';}}
+        out.push([r,c,cell]);}}
+    const merges=[];for(const m of s.merges)if(inside(m,src))for(let t=up||left?-1:1;;t+=up||left?-1:1){const d=t*n,q=vertical?{r1:m.r1+d,c1:m.c1,r2:m.r2+d,c2:m.c2}:{r1:m.r1,c1:m.c1+d,r2:m.r2,c2:m.c2+d};if(!overlap(q,dst))break;if(inside(q,dst))merges.push(q);}
+    return {cells:out,merges};
   }
   const tsvQuote=v=>/[\t\r\n"]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;
   // Clipboard HTML in Excel's own dialect. Measured against desktop Excel 2021 (see references/excel-compatibility.md):
@@ -1118,7 +1386,7 @@
     for(let r=q.r1;r<=q.r2;r++){
       html+='<tr height="'+height(s,r)+'" style="mso-height-source:userset;height:'+pt(height(s,r))+'pt">';const row=[];
       for(let c=q.c1;c<=q.c2;c++) {
-        const merge=mergeIn(s,r,c,q),hidden=merge&&(r!==merge.r1||c!==merge.c1),cell=get(s,r,c),value=calculate(w,s,r,c,new Set(),cache),st=style(w,s,cell),label=display(value,st.numFmt);row.push(tsvQuote(hidden?'':label));if(hidden)continue;
+        const merge=mergeIn(s,r,c,q),hidden=merge&&(r!==merge.r1||c!==merge.c1),cell=get(s,r,c),value=calculate(w,s,r,c,new Set(),cache),st=merge?mergeStyle(w,s,merge):style(w,s,cell),label=display(value,st.numFmt);row.push(tsvQuote(hidden?'':label));if(hidden)continue;
         const colspan=merge?merge.c2-merge.c1+1:1,rowspan=merge?merge.r2-merge.r1+1:1,cw=Array.from({length:colspan},(_,i)=>width(s,c+i)).reduce((a,b)=>a+b,0);
         let attrs='',cst=st;
         if(cell.t==='f'){const f=blockFormula(cell.f,q);if(f)attrs+=' x:fmla="'+attr(f)+'"';}
@@ -1135,7 +1403,8 @@
     html+='</table></body></html>';return {html,text:plain.join('\r\n'),data};
   }
   // Markdown (GFM) table of what the sheet shows: formatted values, the first row as the header.
-  // Pipes are escaped and in-cell line breaks become <br>; a merged area keeps its value in its
+  // What a Markdown viewer would draw as something else is escaped with \, so that it shows the text as the sheet does
+  // (\ * _ ` ~ [ ] < > | and an entity such as &amp;); in-cell line breaks become <br>; a merged area keeps its value in its
   // top-left cell; trailing rows and columns without any value are left out; cells are padded
   // (East Asian wide characters count as two) so that the text also lines up in plain editors.
   function markdown(w,s,q) {
@@ -1145,8 +1414,8 @@
       for(let c=q.c1;c<=q.c2;c++){
         const merge=mergeIn(s,r,c,q);if(merge&&(r!==merge.r1||c!==merge.c1)){row.push({text:'',align:''});continue;}
         const cell=get(s,r,c),value=calculate(w,s,r,c,new Set(),cache),st=style(w,s,cell),label=String(display(value,st.numFmt));
-        let text=label.replace(/\r\n?/g,'\n').replace(/\|/g,'\\|').replace(/\n/g,'<br>');
-        if(cell.link&&text)text='['+text.replace(/[[\]]/g,'\\$&')+']('+cell.link.replace(/[ ()|]/g,ch=>'%'+ch.charCodeAt(0).toString(16).toUpperCase())+')';
+        let text=label.replace(/\r\n?/g,'\n').replace(/[\\`*_~[\]<>|]/g,'\\$&').replace(/&(?=#?\w+;)/g,'\\&').replace(/\n/g,'<br>');
+        if(cell.link&&text)text='['+text+']('+cell.link.replace(/[ ()|]/g,ch=>'%'+ch.charCodeAt(0).toString(16).toUpperCase())+')';
         row.push({text,align:label===''?'':shownAlign(st,value)});
       }
       grid.push(row);
@@ -1163,16 +1432,20 @@
     const text=[line(grid[0].map((x,c)=>pad(x.text,c))),line(rule),...grid.slice(1).map(row=>line(row.map((x,c)=>pad(x.text,c))))].join('\n');
     return {text,rows:grid.length,cols,empty:grid.every(row=>row.every(x=>!x.text))};
   }
-  function parseTSV(text) {
-    const rows=[];let row=[],cell='',quoted=false;
-    text=text.replace(/\r\n/g,'\n').replace(/\r/g,'\n');
-    for(let i=0;i<text.length;i++){const ch=text[i];if(ch==='"'&&quoted&&text[i+1]==='"'){cell+='"';i++;}else if(ch==='"'&&(quoted||cell===''))quoted=!quoted;else if(ch==='\t'&&!quoted){row.push(cell);cell='';}else if(ch==='\n'&&!quoted){row.push(cell);rows.push(row);row=[];cell='';}else cell+=ch;}
-    if(quoted)throw Error('引用符が閉じていない貼り付けデータです');if(cell!==''||row.length||!rows.length){row.push(cell);rows.push(row);}return rows;
+  // Tab-separated text as Excel reads it: a field that starts with " runs to its closing " (holding tabs, line breaks
+  // and "" for "). A " that never closes (text copied from a sentence, "Hello) is an ordinary character, as Excel
+  // pastes such text as it is.
+  function parseTSV(text,literal=new Set()) {
+    const rows=[];let row=[],cell='',quoted=false,opened=-1;
+    const src=text.replace(/\r\n/g,'\n').replace(/\r/g,'\n');
+    for(let i=0;i<src.length;i++){const ch=src[i];if(ch==='"'&&quoted&&src[i+1]==='"'){cell+='"';i++;}else if(ch==='"'&&(quoted||cell===''&&!literal.has(i))){quoted=!quoted;if(quoted)opened=i;}else if(ch==='\t'&&!quoted){row.push(cell);cell='';}else if(ch==='\n'&&!quoted){row.push(cell);rows.push(row);row=[];cell='';}else cell+=ch;}
+    if(quoted)return parseTSV(text,new Set([...literal,opened]));if(cell!==''||row.length||!rows.length){row.push(cell);rows.push(row);}return rows;
   }
   function paste(s,data,r,c,{valuesOnly=false,dimensions=false,relocate=true}={}) {
     if(r+data.rows>s.rows||c+data.cols>s.cols)throw Error('貼り付け先がシート範囲を超えます');
     const q={r1:r,c1:c,r2:r+data.rows-1,c2:c+data.cols-1};
-    if(s.merges.some(m=>overlap(q,m)&&!within(m.r1,m.c1,q)||overlap(q,m)&&!within(m.r2,m.c2,q)))throw Error('貼り付け範囲が結合セルの一部に重なります');
+    // Excel's message for a paste over part of a merged cell (desktop Excel 16, measured).
+    if(s.merges.some(m=>overlap(q,m)&&!within(m.r1,m.c1,q)||overlap(q,m)&&!within(m.r2,m.c2,q)))throw Error('この操作は結合したセルには行えません。');
     if(valuesOnly&&s.merges.some(m=>overlap(q,m)))throw Error('結合範囲への値のみ貼り付けは、先に結合を解除してください');
     if(!valuesOnly)s.merges=s.merges.filter(m=>!overlap(m,q));
     each({r1:0,c1:0,r2:data.rows-1,c2:data.cols-1},(rr,cc)=>{
@@ -1205,10 +1478,89 @@
       throw Error('状態テキストの最後の行が ' + STATE_END + ' ではありません。途中で切れているので、コピーし直したテキストか、エクスポートしたファイルを渡してください。');
     return TOON.decode(end > nl ? raw.slice(nl + 1, end) : '', {firstLine: 2});
   }
-  return {SCHEMA,SIZE_LIMITS,FORMATS,MSO_FORMAT,BORDER_XL,DEFAULT,FONT_ALIAS,CHOICES,CELL_TYPES,FUNCTIONS,FIELDS,stateText,readStateText,selectionArea,splitsMerge,xlCss,excelWouldConvert,blockFormula,generalAlign,
-    fontCharset,cssUnescape,parseDecls,parseRules,cssHex,formatFromMso,borderFromCss,styleFromDecls,valueFromDisplay,clone,esc,colName,addr,coord,rect,range,within,overlap,same,each,get,style,mergeAt,expanded,validate,expand,cautions,borderConflicts,width,height,infer,raw,isErr,calculate,evalFormula,display,css,mapRefs,sheetName,shiftFormula,rangeData,clipboard,markdown,parseTSV,paste,
+  // ---- A typed formula as Excel writes it back, and the format Excel gives its cell (measured on Excel 16.0) ----
+  // normalizeFormula: full-width letters, digits and signs outside texts become half width (＝ＳＵＭ（Ａ１） is =SUM(A1),
+  // ＂ｘ＂ is "ｘ"; a full-width # is not read, so =＃Ｎ／Ａ is no formula), a full-width space a space; white space at the
+  // end goes, a tab outside a text makes it no formula; one parenthesis left open after a function is closed
+  // (=SUM(A1:A3 is =SUM(A1:A3), =SUM(A1, is =SUM(A1,); two, or one not after a function, make it no formula); the
+  // functions the page computes, references, TRUE, FALSE and errors are written in capitals, names and other functions
+  // as typed (=foo(1), and =sum (a1), where the space makes sum a name); a number is written with Excel's 15 digits, in
+  // full up to 21 characters (=1E20 is =100000000000000000000, =1E21 is =1E+21, =1.5E-19 stays, =0.30000000000000004 is
+  // =0.3); a + right before a number goes (=1++1 is =1+1, =+1 is =1, =+ 1 and =+A1 stay), and a - right before 0
+  // (=-0 is =0, =--0 is =-0); a sheet is named as the book names it, in quotes when it needs them ('my data', '2026',
+  // 'A1', 'RC', 'TRUE'). Null when Excel does not take the text as a formula: =1+, =SUM((A1, =1,000, =1E308,
+  // =ROUND(1.5) (too few arguments), =ABS (-1), and = alone (Excel keeps that as the text "=").
+  const SHEET_PLAIN=/^[A-Za-z_\u0080-￿][A-Za-z0-9_.\u0080-￿]*$/;
+  const sheetInFormula=n=>!SHEET_PLAIN.test(n)||/^[A-Za-z]{1,3}\d+$/.test(n)||/^(R\d*C?\d*|C\d*)$/i.test(n)||/^(TRUE|FALSE)$/i.test(n)?"'"+n.replace(/'/g,"''")+"'":n;
+  function numberInFormula(raw){
+    const m=/^(\d*)\.?(\d*)(?:e([+-]?\d+))?$/i.exec(raw);let digits=m[1]+m[2],point=m[1].length+(m[3]?+m[3]:0);
+    const lead=digits.match(/^0*/)[0].length;digits=digits.slice(lead,lead+15).replace(/0+$/,'');point-=lead;
+    if(!digits)return '0';
+    const fixed=point<=0?'0.'+'0'.repeat(-point)+digits:point>=digits.length?digits+'0'.repeat(point-digits.length):digits.slice(0,point)+'.'+digits.slice(point);
+    if(fixed.length<=21)return fixed;
+    const e=point-1;return digits[0]+(digits.length>1?'.'+digits.slice(1):'')+'E'+(e<0?'-':'+')+String(Math.abs(e)).padStart(2,'0');
+  }
+  const PREFIX_OPS=new Set(['(',',','+','-','*','/','^','&','=','<>','<','>','<=','>=']);
+  function normalizeFormula(text,sheets){
+    const names=(Array.isArray(sheets)?sheets:sheets?.sheets?.map(x=>x.name)||[]).map(String);
+    const src=String(text??'');let h='',quote='';
+    for(let i=0;i<src.length;i++){let ch=src[i];const code=ch.charCodeAt(0);
+      if(!quote||quote==='"'&&ch==='＂'||quote==="'"&&ch==='＇'){if(code>=0xff01&&code<=0xff5e&&code!==0xff03)ch=String.fromCharCode(code-0xfee0);else if(ch==='　')ch=' ';}
+      if(quote){if(ch===quote){const next=src[i+1]===quote||quote==='"'&&src[i+1]==='＂'||quote==="'"&&src[i+1]==='＇';if(next){h+=ch+quote;i++;continue;}quote='';}}
+      else if(ch==='"'||ch==="'")quote=ch;else if(ch==='\t'||ch==='＃')return null;
+      h+=ch;}
+    h=h.replace(/\s+$/,'');if(h[0]!=='='||quote)return null;
+    let tok;try{tok=F.tokens(h);}catch(e){return null;}
+    const open=[];for(let i=0;i<tok.length;i++){if(tok[i].k==='(')open.push(i);else if(tok[i].k===')'){if(!open.length)return null;open.pop();}}
+    if(open.length>1)return null;
+    if(open.length===1){const i=open[0];if(!(i>0&&tok[i-1].k==='id'&&!tok[i].sp)||i===tok.length-1)return null;h+=')';tok=F.tokens(h);}
+    let ast;try{ast=F.parse(h);}catch(e){return null;}
+    let ok=true;const walk=n=>{if(!ok||!n||typeof n!=='object')return;
+      if(n.op==='call'){const a=F.arity(n.name);if(a&&(n.args.length<a[0]||n.args.length>a[1]))ok=false;n.args.forEach(walk);}
+      if(n.op==='literal'&&typeof n.v==='number'&&!(Math.abs(n.v)<1e308))ok=false; // Excel's largest is 9.99999999999999E+307
+      for(const k of ['x','l','r'])walk(n[k]);};
+    walk(ast);if(!ok)return null;
+    let out='=',at=1;
+    for(let j=0;j<tok.length;j++){const t=tok[j],raw=h.slice(t.at,t.end);let piece=raw;out+=h.slice(at,t.at);at=t.end;
+      if((t.k==='+'||t.k==='-')&&(j===0||PREFIX_OPS.has(tok[j-1].k))&&tok[j+1]?.k==='num'&&!tok[j+1].sp&&(t.k==='+'||tok[j+1].v===0))piece='';
+      else if(t.k==='num')piece=numberInFormula(raw);
+      else if(t.k==='err')piece=raw.toUpperCase();
+      else if(t.k==='ref'){const bang=raw[0]==="'"?raw.lastIndexOf("'!")+1:raw.indexOf('!');let sh=bang>0?raw.slice(0,bang):'';
+        if(sh){const name=sheetName(sh),found=names.find(n=>F.sameText(n,name));sh=found!==undefined?sheetInFormula(found):sh;}
+        piece=(sh?sh+'!':'')+raw.slice(bang+1).toUpperCase();}
+      else if(t.k==='id'){const up=raw.toUpperCase(),call=tok[j+1]?.k==='('&&!tok[j+1].sp;if(call?F.arity(up):up==='TRUE'||up==='FALSE')piece=up;}
+      out+=piece;}
+    return out;
+  }
+  // formulaFormat: the format Excel gives a cell of format 標準 when a formula is entered into it (round 2 and 6 of the
+  // probes): the format of the first operand that has one, through + and -, SUM, AVERAGE, MIN, MAX and MEDIAN (=1+E1,
+  // =SUM(1,E2)), and through ROUND, ROUNDUP, ROUNDDOWN, INT, TRUNC and MOD of it; a range gives its top-left cell's;
+  // DATE and TODAY give yyyy/m/d, NOW yyyy/m/d h:mm, TIME h:mm AM/PM; SUM makes h:mm:ss [h]:mm:ss. None (null) when two
+  // dates meet (=E1-E1, =MAX(E1,E1), =TODAY()-E1: a number of days), after *, /, ^, %, & or a comparison (=E2*1,
+  // =E2+E2*0), or from any other function (=ABS(E2), =IF(1,E2), =EDATE(E1,1)); a cell of another sheet gives none.
+  function formulaFormat(w,s,formula){
+    let ast;try{ast=F.parse(String(formula??''));}catch(e){return null;}
+    const POISON={},isDay=f=>/[ydg]/.test(String(f).replace(/"[^"]*"/g,'').replace(/\[[^\]]*\]/g,''));
+    const fmtOf=n=>{if(n.sheet!==undefined&&!F.sameText(n.sheet,s.name))return null;const [r1,c1]=coord(n.a),[r2,c2]=coord(n.b||n.a),f=style(w,s,get(s,Math.min(r1,r2),Math.min(c1,c2))).numFmt;return f&&f!=='General'?f:null;};
+    const fold=list=>{let out=null,dates=0;for(const x of list){if(x===POISON)return POISON;if(x===null)continue;if(isDay(x)&&++dates>1)return POISON;if(out===null)out=x;}return out;};
+    const of=n=>{
+      if(n.op==='ref')return fmtOf(n);
+      if(n.op==='unary')return of(n.x);
+      if(n.op==='binary')return n.sign==='+'||n.sign==='-'?fold([of(n.l),of(n.r)]):POISON;
+      if(n.op==='percent')return POISON;
+      if(n.op!=='call')return null;
+      const name=n.name,a=n.args;
+      if(['SUM','AVERAGE','MIN','MAX','MEDIAN'].includes(name)){const f=fold(a.map(of));return name==='SUM'&&f==='h:mm:ss'?'[h]:mm:ss':f;}
+      if(['ROUND','ROUNDUP','ROUNDDOWN','INT','TRUNC','MOD'].includes(name))return a.length?of(a[0]):null;
+      return name==='DATE'||name==='TODAY'?'yyyy/m/d':name==='NOW'?'yyyy/m/d h:mm':name==='TIME'?'h:mm AM/PM':null;
+    };
+    const f=of(ast);return typeof f==='string'?f:null;
+  }
+  return {mapAreas,editText,typedValue,SCHEMA,SIZE_LIMITS,FORMATS,MSO_FORMAT,BORDER_XL,DEFAULT,FONT_ALIAS,CHOICES,CELL_TYPES,FUNCTIONS,FIELDS,stateText,readStateText,selectionArea,splitsMerge,xlCss,excelWouldConvert,blockFormula,generalAlign,
+    fontCharset,cssUnescape,parseDecls,parseRules,cssHex,formatFromMso,borderFromCss,styleFromDecls,valueFromDisplay,clone,esc,colName,addr,coord,rect,range,within,overlap,same,each,get,style,mergeAt,expanded,validate,expand,cautions,borderConflicts,width,height,infer,raw,isErr,calculate,evalFormula,display,css,mapRefs,mapRanges,movedFormula,sheetName,shiftFormula,autoFill,rangeData,clipboard,markdown,parseTSV,paste,mergeStyle,ownStyle,normalizeFormula,formulaFormat,formatOf,EXCEL_FORMAT,formatColor,circularCells,
     isSvg,pictureSrc,svgInfo,pictureProblem,findText,findMatcher,findCells,findNext,replaceText,replaceCell,mapSvgText,bindText,boundSvg,svgBindNames,
     SHAPES:S,shapeStyleProblem,cellRefProblem,shapeText,textBindNames,
+    sheetView,sheetKey,sheetNameInvalid,renameSheetRefs,
     drawingKind,drawings,setDrawings,eachDrawing,defaultDrawingName,drawingNames,isQuarter,boundBox,drawingSize,drawingLayout,anchorAt,seenBox,boxInParent,findDrawing,placeDrawings,groupDrawings,ungroupDrawing,
     removeDrawings,unlinkMissing,reorderDrawings,scaleDrawing,alignDrawings,sitesOf,siteOf,rerouteConnectors,fitConnectors,isQuarter};
 });

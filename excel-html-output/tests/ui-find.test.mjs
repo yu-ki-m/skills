@@ -118,7 +118,7 @@ test('複数のセルを選んでいると、その範囲の中だけをめぐ�
   const seen = [];
   for (let i = 0; i < 4; i++) { await x.press('Enter'); seen.push(await x.activeCell()); }
   assert.deepEqual(seen, ['D5', 'C6', 'B7', 'B5'], 'Excel の測定と同じ順。範囲の外の A6・E7・A8 は見つけない');
-  assert.equal(await x.nameBox(), 'B5:D7', '選んだ範囲は外さない');
+  assert.equal(await x.selection(), 'B5:D7', '選んだ範囲は外さない');
 });
 
 test('「すべて検索」は、次を検索で見つかる順に一致するセルを一覧にして件数を示し、一覧の行を押すとそのセルへ移る', async t => {
@@ -268,4 +268,29 @@ test('リボンの「置換」と「検索」、ダイアログのタブで、�
   assert.deepEqual(await tabs(x), {find: 'true', replace: 'false', replaceRow: false, look: 'values', lookDisabled: false}, '検索に戻ると「値」に戻る');
   await x.press('Control+h');
   assert.equal((await tabs(x)).replace, 'true', 'ダイアログの中でも Ctrl+H で置換のタブへ');
+});
+
+// ダイアログを閉じると、その場でシートにフォーカスが戻る。ダイアログの close イベントは後から（測ると約15ミリ秒後に）届くので、
+// そこでフォーカスを戻すと、閉じた直後に選んだ名前ボックスからフォーカスを奪い、打った範囲がセルに入ってしまう。
+test('ダイアログは閉じたその場でシートにフォーカスを返し、閉じた直後に選んだ名前ボックスからフォーカスを奪わない', async t => {
+  const x = await env.open(t, replaceBook);
+  await x.click('[data-tab="help"]');
+  await x.click('#help-open');
+  await x.waitDialog('help-dialog');
+  const focused = await x.evaluate(async () => {
+    document.getElementById('help-dialog').close();
+    await Promise.resolve();
+    await Promise.resolve();
+    return document.activeElement?.id;
+  });
+  assert.equal(focused, 'cell-editor', '閉じ終えた時点でシートにフォーカスがある（後から届く close イベントを待たない）');
+  await openReplace(x, 'x', 'y');
+  await x.press('Escape');
+  await x.select('B5:D7');
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(await x.selection(), 'B5:D7', '置換を閉じた直後に名前ボックスに打った範囲が選ばれる');
+  assert.equal(await x.text('A1'), '', '範囲の文字がセルに入っていない');
+  await openReplace(x);
+  await x.click('#replace-all');
+  assert.equal((await dialog(x)).status, 'すべて完了しました。4 件を置換しました。', '選んだ範囲の中だけを置き換える');
 });

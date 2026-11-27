@@ -199,29 +199,10 @@ function sections(code) {
 const plain = s => s.replace(/\[\$([^\]-]*)(?:-[0-9A-Fa-f]+)?\]/g, '$1').replace(/\[[^\]]*\]/g, '').replace(/"([^"]*)"/g, '$1')
   .replace(/\\(.)/g, '$1').replace(/_./g, '').replace(/\*./g, '').trim();
 
-/** The page's format for an Excel format code, and whether it shows numbers the same way. */
+/** The page's format for an Excel format code, and whether it shows numbers the same way (core.js formatOf: the same
+    format, or the nearest of the page's formats). */
 function mapFormat(code) {
-  if (/^(General|G\/標準)$/i.test(code.trim())) return {fmt: 'General', exact: true};
-  const parts = sections(code), first = plain(parts[0]);
-  // A colour, a condition or a numeral system ([Red], [>=100], [DBNum1]; not a currency or locale, [$...]) shows numbers
-  // otherwise than the page. Negative numbers: the page puts "-" in front, so a second section shows them the same way
-  // only when it is "-" and the first section.
-  const marked = s => /\[(?!\$)[^\]]*\]/.test(s);
-  const same = !marked(parts[0]) && (parts.length === 1 || parts.length === 2 && plain(parts[1]) === '-' + first && !marked(parts[1]));
-  const known = C.FORMATS.find(f => f === first);
-  if (known) return {fmt: known, exact: same};
-  const lower = first.toLowerCase(), decimals = (/\.(0+)/.exec(first) || [, ''])[1].length;
-  let fmt;
-  if (/[hs]/.test(lower.replace(/"[^"]*"/g, '')) && !/[yd]/.test(lower)) fmt = 'General';
-  else if (/[yd]|m.*d|ge/.test(lower)) fmt = 'yyyy/mm/dd';
-  else if (first.includes('%')) fmt = decimals ? '0.00%' : '0%';
-  else if (/e[+-]/i.test(first) || first.includes('?')) fmt = 'General';
-  else if (first.includes('¥') || first.includes('￥')) fmt = '¥#,##0';
-  else if (first.includes(',')) fmt = decimals ? '#,##0.00' : '#,##0';
-  else if (first.includes('0') || first.includes('#')) fmt = decimals ? '0.00' : '0';
-  else if (first === '@') fmt = '@';
-  else fmt = 'General';
-  return {fmt, exact: false};
+  return C.formatOf(code);
 }
 
 // ---- Styles -----------------------------------------------------------------------------------------------------------
@@ -277,7 +258,7 @@ function readStyles(xml, book) {
 }
 
 // The Excel spelling of the page's formats that differ from it in writing (as scripts/xlsx.cjs writes them).
-const EXCEL_CODE = {'¥#,##0': '"¥"#,##0'};
+const EXCEL_CODE = C.EXCEL_FORMAT; // how Excel writes the page's formats that have no number of their own
 // For a border side: the neighbouring cell (rows, columns away) and its side that is the same line in Excel.
 const NEIGHBOUR_SIDE = {bTop: [-1, 0, 'bBottom'], bBottom: [1, 0, 'bTop'], bLeft: [0, -1, 'bRight'], bRight: [0, 1, 'bLeft']};
 const HORIZONTAL = {general: 'general', left: 'left', center: 'center', right: 'right', fill: 'left', justify: 'left', distributed: 'center', centerContinuous: 'center'};
@@ -292,8 +273,8 @@ function styleOf(styles, index) {
   const a = xf.alignment, notes = [];
   const st = {...C.DEFAULT};
   st.font = font.name;
-  st.size = Math.min(96, Math.max(6, font.size));
-  if (st.size !== font.size) notes.push({field: 'size', reason: `文字の大きさ ${font.size}pt は ${st.size}pt にした（HTMLは6〜96pt）`});
+  st.size = Math.min(409, Math.max(1, font.size));
+  if (st.size !== font.size) notes.push({field: 'size', reason: `文字の大きさ ${font.size}pt は ${st.size}pt にした（HTMLは1〜409pt）`});
   Object.assign(st, {bold: font.bold, italic: font.italic, strike: font.strike, underline: !!font.underline, color: font.color});
   if (font.underline && font.underline !== 'single') notes.push({field: 'underline', reason: `下線（${font.underline}）は一重の下線にした`});
   if (font.vertAlign && font.vertAlign !== 'baseline') notes.push({field: null, reason: '上付き・下付きの文字は、普通の文字にした'});
@@ -388,9 +369,9 @@ function pageKnows(name) {
   return knownFunctions.get(name);
 }
 /** {ok, maxRow, maxCol, functions} for a formula (with "="): ok when the page can read it and knows every function. */
-function formulaSupport(f) {
+function formulaSupport(f, sheet) {
   let ast;
-  try { ast = C.evalFormula(f, null, true); } catch { return {ok: false, why: 'HTMLの数式として読めない（別のシートの参照・名前付きの範囲など）'}; }
+  try { ast = C.evalFormula(f, null, true, {sheet}); } catch { return {ok: false, why: 'HTMLの数式として読めない（別のシートの参照・名前付きの範囲など）'}; }
   const unknown = new Set();
   let maxRow = -1, maxCol = -1;
   const walk = n => {
@@ -469,10 +450,10 @@ function readSheet(parts, book, info, index, report) {
   const links = new Map(), otherLinks = [];
   for (const h of kids(kid(xml, 'hyperlinks'), 'hyperlink')) {
     const q = C.range(h.attrs.ref), target = rels[h.attrs['r:id']]?.target, a = C.addr(q.r1, q.c1);
-    if (target && /^https?:\/\//i.test(target)) links.set(a, target);
-    else { otherLinks.push(`${a}（${target || '#' + (h.attrs.location || '')}）`); noteCell(a, ['hyperlink', 'color', 'underline'], 'http(s) 以外のリンク'); }
+    if (target && /^(https?:\/\/|mailto:)/i.test(target)) links.set(a, target);
+    else { otherLinks.push(`${a}（${target || '#' + (h.attrs.location || '')}）`); noteCell(a, ['hyperlink', 'color', 'underline'], 'http(s)・mailto 以外のリンク'); }
   }
-  if (otherLinks.length) say('link', `次のリンクは、http(s) のリンクでないので移せない: ${ranges(otherLinks)}`);
+  if (otherLinks.length) say('link', `次のリンクは、http(s) や mailto のリンクでないので移せない: ${ranges(otherLinks)}`);
 
   // Formulas: kept when the page can compute them, otherwise the value Excel saved.
   let refRow = -1, refCol = -1;
@@ -486,7 +467,7 @@ function readSheet(parts, book, info, index, report) {
       continue;
     }
     if (!cell.formula) continue;
-    const support = cell.formulaKind === 'array' ? {ok: false, why: '配列数式'} : formulaSupport('=' + cell.formula);
+    const support = cell.formulaKind === 'array' ? {ok: false, why: '配列数式'} : formulaSupport('=' + cell.formula, name);
     if (support.ok) { refRow = Math.max(refRow, support.maxRow); refCol = Math.max(refCol, support.maxCol); continue; }
     valueOnly.push(`${a}（=${cell.formula}：${support.why}）`);
     valueOnlyNote(a);
@@ -540,7 +521,7 @@ function readSheet(parts, book, info, index, report) {
     }
     let value = cell?.value;
     const formula = cell?.formula;
-    if (book.date1904 && value?.t === 'n' && st.numFmt === 'yyyy/mm/dd') value = {...value, v: value.v + 1462};
+    if (book.date1904 && value?.t === 'n' && /d/.test(st.numFmt.replace(/"[^"]*"/g, ''))) value = {...value, v: value.v + 1462}; // a date (not a time alone)
     // A format shows numbers, and only a format with an @ shows text, otherwise than written.
     const shown = formula || value && !(value.t === 's' && value.v === '');
     if (!format.exact && shown && (value?.t === 'n' || formula || format.code.includes('@'))) {
@@ -556,7 +537,7 @@ function readSheet(parts, book, info, index, report) {
     if (value?.font) {
       const {size: runSize, ...rest} = value.font;
       Object.assign(st, rest);
-      if (runSize !== undefined) { st.size = Math.min(96, Math.max(6, runSize)); fontSize = runSize; }
+      if (runSize !== undefined) { st.size = Math.min(409, Math.max(1, runSize)); fontSize = runSize; }
       noteCell(a, FONT_FIELDS, '文字の書式（run）をセルの書式にした');
     }
     // A row without a height of its own fits its tallest text (merged cells over several rows do not count, as in Excel).
@@ -574,6 +555,9 @@ function readSheet(parts, book, info, index, report) {
     else if (value.t === 'e') { entry.t = 's'; entry.v = value.v; noteCell(a, ['value2'], 'エラーの値は、その文字にした'); say('error', `エラーの値（#N/A など）は、その文字の文字列にした（${a} など）`); }
     else { entry.t = value.t; entry.v = value.v; }
     if (links.has(a)) entry.link = links.get(a);
+    // Excel's mark of a text typed with ' (quotePrefix) changes nothing in a cell formatted as text: its value is a text
+    // either way, so the page keeps no mark there (verify_xlsx.py then finds the mark only in the file).
+    if (entry.t === 's' && entry.v !== '' && st.numFmt === '@') noteCell(a, ['prefix'], '表示形式「文字列」のセルは、先頭の \' の印がなくても文字列のままなので、印は読み込まない');
     const diff = Object.fromEntries(Object.entries(st).filter(([k, v]) => base[k] !== v));
     if (Object.keys(diff).length) entry.s = diff;
     if (entry.t === 's' && entry.v === '' && !entry.s && !entry.link) return;
@@ -593,6 +577,11 @@ function readSheet(parts, book, info, index, report) {
     }
   }
   if (hiddenValues.length) say('hidden', `結合で隠れたセル（${ranges(hiddenValues)}）の値は、Excelでも表示されないので読み込まなかった`);
+  // A merged cell is shown with the format of its top-left cell (and the outline of its edge cells): the own formats of
+  // its other cells are not seen in Excel, and the page keeps none (a file may hold them, as when only A1 of A1:F1 was
+  // formatted, while Excel formats the whole merged cell when it is formatted by hand).
+  const HIDDEN_FORMAT = ['numfmt', ...FONT_FIELDS, 'fill', 'halign', 'valign', 'wrap', 'indent'];
+  for (const m of merges) C.each(m, (r, c) => { if (r < rows && c < cols && (r !== m.r1 || c !== m.c1)) noteCell(C.addr(r, c), HIDDEN_FORMAT, '結合セルの左上以外のセルの書式は、Excelでも表示に使われないので読み込まない'); });
   for (const [key, list] of formatNotes) { const [code, fmt] = key.split('→'); say('format:' + key, `表示形式「${code}」はHTMLにないので「${fmt}」にした: ${ranges(list)}`); }
 
   // Sizes: px from Excel's column width (characters of the Normal font's widest digit) and row height (pt).
@@ -639,14 +628,17 @@ function readSheet(parts, book, info, index, report) {
   // View: frozen panes, gridlines, zoom, selection.
   const view = kid(kid(xml, 'sheetViews'), 'sheetView'), pane = kid(view, 'pane'), out2 = {zoom: +(view?.attrs.zoomScale || 100)};
   let freeze;
+  // Frozen panes: xSplit / ySplit count the frozen columns and rows; panes frozen while scrolled start at the sheet view's
+  // topLeftCell (freeze.topRow / leftCol, the rows above and columns left of it not seen while frozen, as in Excel).
+  // A merged cell across the line is kept, as Excel keeps it.
   if (pane && /^frozen/.test(pane.attrs.state || '')) {
-    freeze = {rows: Math.min(rows, Math.round(+(pane.attrs.ySplit || 0))), cols: Math.min(cols, Math.round(+(pane.attrs.xSplit || 0)))};
-    if (view.attrs.topLeftCell && view.attrs.topLeftCell !== 'A1') say('freeze-scroll', '固定した行・列は、表の先頭からの固定にした（Excelでは途中から固定していた）');
-    if (merges.some(m => m.r1 < freeze.rows && m.r2 >= freeze.rows || m.c1 < freeze.cols && m.c2 >= freeze.cols)) {
-      say('freeze-merge', '固定の境目をまたぐ結合セルがあるので、枠の固定は移せなかった');
-      notes.sheet.push({item: 'freeze', reason: '固定の境目をまたぐ結合'});
-      freeze = undefined;
-    }
+    let at = [0, 0];
+    try { if (view.attrs.topLeftCell) at = C.coord(view.attrs.topLeftCell); } catch (e) { at = [0, 0]; }
+    const ySplit = Math.round(+(pane.attrs.ySplit || 0)), xSplit = Math.round(+(pane.attrs.xSplit || 0));
+    const top = ySplit > 0 ? Math.min(at[0], rows - 1) : 0, left = xSplit > 0 ? Math.min(at[1], cols - 1) : 0;
+    freeze = {rows: ySplit > 0 ? Math.min(rows, top + ySplit) : 0, cols: xSplit > 0 ? Math.min(cols, left + xSplit) : 0};
+    if (top && top < freeze.rows) freeze.topRow = top;
+    if (left && left < freeze.cols) freeze.leftCol = left;
   } else if (pane) { say('split', 'ウィンドウの分割は移せない'); }
   const selection = kid(view, 'selection');
   if (selection?.attrs.activeCell) {
@@ -1049,15 +1041,12 @@ function fromXlsx(buffer, {name = 'book.xlsx'} = {}) {
   // The sheet that was open: its position counts every sheet; one that was left out gives the next worksheet (or the last).
   const tab = +(kid(kid(wbXml, 'bookViews'), 'workbookView')?.attrs.activeTab || 0), next = sheetInfos.findIndex(s => s.position >= tab);
   const active = results[next < 0 ? results.length - 1 : next];
-  const zoom = Math.round(active.view.zoom || 100), clampedZoom = Math.min(200, Math.max(50, zoom));
-  if (clampedZoom !== zoom) report.add(active.sheet.name, 'zoom', `倍率 ${zoom}% は ${clampedZoom}% にした（HTMLは50〜200%）`);
-  // The page has one zoom for the whole book: the zoom of the sheet that was open.
+  // Each sheet keeps its own view, as in Excel: its zoom (in the page's 50–200%) and its selection.
   for (const r of results) {
-    const own = Math.round(r.view.zoom || 100);
-    if (own === clampedZoom) continue;
-    if (r === active) { r.notes.sheet.push({item: 'zoom', reason: 'HTMLの倍率は50〜200%'}); continue; } // reported above
-    report.add(r.sheet.name, 'zoom-sheet', `倍率（${own}%）は、ブック全体の倍率（${clampedZoom}%）にした`);
-    r.notes.sheet.push({item: 'zoom', reason: 'HTMLの倍率はブック全体で1つ'});
+    const zoom = Math.round(r.view.zoom || 100), clamped = Math.min(200, Math.max(50, zoom));
+    if (clamped !== zoom) { report.add(r.sheet.name, 'zoom', `倍率 ${zoom}% は ${clamped}% にした（HTMLは50〜200%）`); r.notes.sheet.push({item: 'zoom', reason: 'HTMLの倍率は50〜200%'}); }
+    const {id, name: sheetName, rows, cols, ...rest} = r.sheet; // the view after id, name, rows and cols, as the page's state writes it
+    r.sheet = {id, name: sheetName, rows, cols, view: {zoom: clamped, ...(r.view.active ? {active: r.view.active} : {}), ...(r.view.selection ? {selection: r.view.selection} : {})}, ...rest};
   }
   const coreXml = parts.has('docProps/core.xml') ? parseXml(parts.get('docProps/core.xml').toString('utf8')) : null;
   const stem = path.basename(name).replace(/\.[^.]+$/, '');
@@ -1065,7 +1054,6 @@ function fromXlsx(buffer, {name = 'book.xlsx'} = {}) {
   const workbook = {
     schema: C.SCHEMA, id: ['xlsx', slug, crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 8)].filter(Boolean).join('-'), revision: 'draft',
     title: textOf(kid(coreXml, 'title')).trim() || stem || 'Excel', activeSheet: active.sheet.id, defaultStyle: book.defaultStyle,
-    view: {zoom: clampedZoom, ...(active.view.active ? {active: active.view.active} : {}), ...(active.view.selection ? {selection: active.view.selection} : {})},
     sheets: results.map(r => r.sheet),
   };
   if (Object.keys(book.assets).length) workbook.assets = book.assets;
@@ -1080,7 +1068,7 @@ function fromXlsx(buffer, {name = 'book.xlsx'} = {}) {
       if (!saved) continue;
       const [r, col] = C.coord(a), got = C.calculate(workbook, sheet, r, col, new Set(), cache);
       // A circular reference is no fault of the page's computing; build.py tells of it as one (core.js cautions).
-      if (got === '#CIRC!') continue;
+      if (cache.circular?.has(sheet.id + '!' + a)) continue;
       const same = saved.t === 'n' ? typeof got === 'number' && Math.abs(got - saved.v) <= 1e-9 * Math.max(1, Math.abs(saved.v)) : saved.t === 'e' ? got === saved.v : got === saved.v;
       if (!same) differ.push(`${sheet.name}!${a}（HTML ${JSON.stringify(got)}、Excel ${JSON.stringify(saved.v)}）`);
     }

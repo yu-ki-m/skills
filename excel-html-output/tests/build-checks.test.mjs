@@ -151,11 +151,11 @@ test('罫線の食い違いの文は、画面が描いている線と、見た�
 test('HTMLで計算できない数式（計算できない関数・シートの外の参照・循環参照）は理由と直し方を、それを参照するだけの数式とExcelでもエラーになる数式は分けて、表示形式が文字列の数式とともに注意で知らせる', () => {
   const folder = newFolder('formula-cautions'), json = join(folder, 'b.json');
   writeFileSync(json, JSON.stringify(blankBook({sheet: {rows: 30, cells: {
-    A1: {t: 'f', f: '=SUMSQ(1,2)'}, A2: {t: 'f', f: '=SUM(B1:B40)'}, A3: {t: 'f', f: '=A3+1'}, A4: {t: 'f', f: '=IFERROR(1/0,0)'},
+    A1: {t: 'f', f: '=DEVSQ(1,2)'}, A2: {t: 'f', f: '=SUM(B1:B40)'}, A3: {t: 'f', f: '=A3+1'}, A4: {t: 'f', f: '=IFERROR(1/0,0)'},
     A5: {t: 'f', f: '=1+1', s: {numFmt: '@'}}, A6: {t: 'f', f: '=A1*2'}, A7: {t: 'f', f: '=INDEX(B1:B3,5)'}}}})), 'utf8');
   const result = runBuild(['--input', json, '--output', join(folder, 'b.html')]);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /^注意: HTMLでは計算できない数式があります（Excelでは計算されることがあるので、HTMLとExcelで表示が変わります）: Sheet1!A1 #NAME\?（SUMSQ はHTMLで計算できない関数）、Sheet1!A2 #REF!（B40 はシートの外。シートは30行・12列）、Sheet1!A3 #CIRC!（循環参照）。/m);
+  assert.match(result.stderr, /^注意: HTMLでは計算できない数式があります（Excelでは計算されることがあるので、HTMLとExcelで表示が変わります）: Sheet1!A1 #NAME\?（DEVSQ はHTMLで計算できない関数）、Sheet1!A2 #REF!（B40 はシートの外。シートは30行・12列）、Sheet1!A3 0（循環参照）。/m);
   assert.match(result.stderr, /関数は表にあるもので書き換えるか値を数値で入れ、シートの外の参照は rows・cols を増やすか参照を直し、循環参照はなくしてください。/);
   assert.match(result.stderr, /^注意: エラーのセルを参照していて、同じエラーになっている数式があります: Sheet1!A6 #NAME\?。参照先のセルを直すと直ります。/m);
   assert.match(result.stderr, /^注意: 式の結果がエラーになる数式があります（Excelでも同じエラーになります）: Sheet1!A7 #REF!。/m);

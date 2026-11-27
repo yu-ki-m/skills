@@ -59,7 +59,7 @@ test('数式は数式のまま書き、HTMLが計算した値も一緒に入れ�
   assert.deepEqual(f('B2'), {formula: 'ROUND(A1/A2,2)&"円"', type: 'str', value: '0.67円'}, '関数名と番地は大文字にし、文字列はそのまま');
   assert.deepEqual(f('B3'), {formula: 'A1>A2', type: 'b', value: false});
   assert.deepEqual(f('B4'), {formula: '1/0', type: 'e', value: '#DIV/0!'});
-  assert.deepEqual(f('B5'), {formula: 'B5', type: 'n', value: undefined}, '循環参照はHTMLだけの #CIRC! なので、計算結果を入れない');
+  assert.deepEqual(f('B5'), {formula: 'B5', type: 'n', value: undefined}, '循環参照は、HTMLの 0 を計算結果として入れない（Excelが開くときに循環参照を見つける）');
   assert.deepEqual(f('B6'), {formula: '$A$1+A$2', type: 'n', value: 5});
   assert.deepEqual(f('B7'), {formula: 'IF(A1=2,"はい","いいえ")', type: 'str', value: 'はい'});
   assert.deepEqual(f('B8'), {formula: '"total: "&A1', type: 'str', value: 'total: 2'});
@@ -108,9 +108,11 @@ test('Excelが数値・日付・数式として読む文字列は、Excelで先�
   const s = sheetOf(blankBook({sheet: {cells: {
     A1: {t: 's', v: '00123'}, A2: {t: 's', v: '00123', s: {numFmt: '@'}}, A3: {t: 's', v: '1/2'}, A4: {t: 's', v: 'TRUE'},
     A5: {t: 's', v: '=式ではない'}, A6: {t: 's', v: ' 前後に空白 '}, A7: {t: 's', v: '普通の文字'},
+    // Excel keeps these as texts (measured with Range.FormulaLocal in desktop Excel 16), so it gives them no ' mark.
+    A8: {t: 's', v: '- item'}, A9: {t: 's', v: '-abc'}, A10: {t: 's', v: '+abc'}, A11: {t: 's', v: '@abc'}, A12: {t: 's', v: '- 5'},
   }}}));
-  const prefixed = Object.fromEntries(['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7'].map(a => [a, s.cells[a].style.quotePrefix]));
-  assert.deepEqual(prefixed, {A1: true, A2: false, A3: true, A4: true, A5: true, A6: false, A7: false});
+  const prefixed = Object.fromEntries(['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7', 'A8', 'A9', 'A10', 'A11', 'A12'].map(a => [a, s.cells[a].style.quotePrefix]));
+  assert.deepEqual(prefixed, {A1: true, A2: false, A3: true, A4: true, A5: true, A6: false, A7: false, A8: false, A9: false, A10: false, A11: false, A12: true});
   assert.equal(s.cells.A2.style.numFmt, '@', '表示形式「文字列」のセルには付けない（Excelも付けない）');
   assert.deepEqual(valueOf(s, 'A1'), {type: 's', value: '00123'});
 });
@@ -232,7 +234,7 @@ test('枠の固定・枠線の表示・倍率・最初に開くシート・選�
   assert.equal(x.activeTab, 2);
   assert.deepEqual(x.sheets.map(s => s.view.tabSelected), [false, false, true, false]);
   assert.deepEqual(x.sheets.map(s => s.view.showGridLines), [true, true, false, true]);
-  assert.deepEqual(x.sheets.map(s => s.view.zoomScale), [120, 120, 120, 120], 'HTMLの倍率はブック全体なので、全シートに入れる');
+  assert.deepEqual(x.sheets.map(s => s.view.zoomScale), [120, 120, 120, 120], '古い形のブックの倍率（ブック全体で1つ）は、どのシートにも入れる');
   assert.equal(s1.view.pane, null);
   assert.deepEqual(s2.view.pane, {xSplit: 0, ySplit: 3, topLeftCell: 'A4', activePane: 'bottomLeft', state: 'frozen'});
   assert.deepEqual(s3.view.pane, {xSplit: 1, ySplit: 2, topLeftCell: 'B3', activePane: 'bottomRight', state: 'frozen'});
@@ -249,6 +251,18 @@ test('選択は、アクティブなセルだけ・範囲だけの指定でも�
   assert.deepEqual(b.view.selections, [{pane: 'bottomLeft', activeCell: undefined, sqref: undefined}]);
   const only = read(blankBook({view: {zoom: 100, selection: {r1: 1, c1: 1, r2: 2, c2: 3}}})).sheets[0];
   assert.deepEqual(only.view.selections, [{pane: undefined, activeCell: 'B2', sqref: 'B2:D3'}], '範囲だけなら、左上がアクティブなセル');
+});
+
+test('シートごとの倍率と選択範囲は、それぞれのシートに書き、倍率のないシートはブックの倍率にする', () => {
+  const book = blankBook({activeSheet: 'b', view: {zoom: 90}});
+  const base = book.sheets[0];
+  book.sheets = [{...base, id: 'a', name: 'A', view: {zoom: 150, active: [4, 2], selection: {r1: 4, c1: 2, r2: 6, c2: 3}}},
+    {...base, id: 'b', name: 'B', view: {active: [1, 1]}}, {...base, id: 'c', name: 'C', freeze: {rows: 1, cols: 0}, view: {zoom: 60, selection: {r1: 3, c1: 0, r2: 3, c2: 0}}}];
+  const [a, b, c] = read(book).sheets;
+  assert.deepEqual([a, b, c].map(s => s.view.zoomScale), [150, 90, 60], 'Excel もシートごとに倍率を持つ');
+  assert.deepEqual(a.view.selections, [{pane: undefined, activeCell: 'C5', sqref: 'C5:D7'}], '開いていないシートの選択も書く');
+  assert.deepEqual(b.view.selections, [{pane: undefined, activeCell: 'B2', sqref: 'B2'}]);
+  assert.deepEqual(c.view.selections, [{pane: 'bottomLeft', activeCell: 'A4', sqref: 'A4'}], '固定した枠のシートは、その枠に書く');
 });
 
 test('倍率は整数の%にして書き、100%のときは書かない', () => {

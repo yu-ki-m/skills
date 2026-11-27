@@ -63,7 +63,7 @@ test('Ctrl+B・Ctrl+I・Ctrl+U で太字・斜体・下線を切り替える', a
   const s = (await x.cells()).B5.s;
   assert.deepEqual([s.bold, s.italic, s.underline], [true, true, true]);
   await x.press('Control+b');
-  assert.equal((await x.cells()).B5.s.bold, false);
+  assert.equal((await x.cells()).B5.s?.bold ?? false, false, 'セルには既定と違う書式だけを書く');
   assert.equal(await x.editing(), false, 'ショートカットで編集は始まらない');
 });
 
@@ -88,7 +88,7 @@ test('フォント・サイズ・文字色・塗りつぶし・塗りなし・�
   await x.palette('#fill-color-menu', '塗りつぶしなし');
   cell = await x.cell('B4');
   assert.equal(cell.style.backgroundColor, 'rgba(0, 0, 0, 0)', '塗りなしのセルは透明で、後ろのシートの白が見える');
-  assert.equal((await x.cells()).B4.s.fill, 'none', '白で塗るのではなく「塗りなし」になる（Excelで枠線が消えないように）');
+  assert.equal((await x.cells()).B4.s.fill ?? 'none', 'none', '白で塗るのではなく「塗りなし」になる（Excelで枠線が消えないように）');
   assert.equal(await x.value('font'), 'Meiryo', 'リボンは選んでいるセルの書式を示す');
 });
 
@@ -122,7 +122,7 @@ test('字下げのあるセルでリボンの横位置を「標準」や「中�
     await x.setControl('align', align);
   }
   const cells = await x.cells();
-  assert.deepEqual(['A1', 'A2', 'A3', 'A4'].map(a => [cells[a].s.align, cells[a].s.indent ?? 0]), [['general', 0], ['center', 0], ['left', 2], ['right', 2]]);
+  assert.deepEqual(['A1', 'A2', 'A3', 'A4'].map(a => [cells[a].s?.align ?? 'general', cells[a].s?.indent ?? 0]), [['general', 0], ['center', 0], ['left', 2], ['right', 2]]);
 });
 
 // A cell aligned 標準 with an indent is drawn, copied and saved aligned left, and Excel makes such a cell 左揃え. The
@@ -171,16 +171,16 @@ test('罫線の格子・外枠・下罫線・罫線なしは、選んだ範囲�
   await x.select('F20:G21');
   await x.setControl('border', 'bottom');
   let cells = await x.cells();
-  for (const a of ['B20', 'C20', 'B21', 'C21']) assert.deepEqual(sides(cells[a].s), [line, line, line, line], '格子 ' + a);
+  for (const a of ['B20', 'C20', 'B21', 'C21']) assert.deepEqual(sides(cells[a]?.s ?? {}), [line, line, line, line], '格子 ' + a);
   assert.deepEqual(sides(cells.D20.s), [line, 'none', 'none', line], '外枠の左上');
   assert.deepEqual(sides(cells.E21.s), ['none', line, line, 'none'], '外枠の右下');
-  assert.deepEqual(sides(cells.F20.s ?? {}), ['none', 'none', 'none', 'none'], '下罫線は上の行に引かない');
+  assert.deepEqual(sides(cells.F20?.s ?? {}), ['none', 'none', 'none', 'none'], '下罫線は上の行に引かない');
   assert.deepEqual(sides(cells.G21.s), ['none', 'none', line, 'none'], '下罫線');
   assert.equal(await x.value('border'), '', '選んだ後、罫線の一覧は「罫線」の表示に戻る');
   await x.select('B20:C21');
   await x.setControl('border', 'none');
   cells = await x.cells();
-  for (const a of ['B20', 'C20', 'B21', 'C21']) assert.deepEqual(sides(cells[a].s), ['none', 'none', 'none', 'none'], '罫線なし ' + a);
+  for (const a of ['B20', 'C20', 'B21', 'C21']) assert.deepEqual(sides(cells[a]?.s ?? {}), ['none', 'none', 'none', 'none'], '罫線なし ' + a);
 });
 
 test('隣り合うセルの境界の罫線は、画面では片方のセルの線として1本だけ描かれ、データは変わらない', async t => {
@@ -222,7 +222,7 @@ test('左上以外に値がある範囲の結合は、確認で「キャンセ�
   await x.action('merge');
   const dialog = await x.dialog();
   assert.equal(dialog?.title, 'セルを結合');
-  assert.match(dialog.body, /左上以外のセルの内容は削除されます/);
+  assert.match(dialog.body, /左上の端にある値だけが残り/);
   await x.answer('cancel');
   assert.equal((await x.cell('B4')).colSpan, 1);
   assert.equal(await x.text('C4'), '3');
@@ -313,7 +313,7 @@ test('「行高の自動調整」は、折り返したセルの行数に合わ�
 test('行見出しで複数の行を選び、そのうち1行の見出しの境界をドラッグすると、選んだ行すべてが同じ高さになる', async t => {
   const x = await env.open(t, uneven);
   await selectRows(x, 3, 5);
-  assert.equal(await x.nameBox(), 'A4:J6', '4〜6行目を行全体で選んでいる');
+  assert.equal(await x.selection(), 'A4:J6', '4〜6行目を行全体で選んでいる');
   const from = await grip(x, '[data-resize-row="4"]');
   await x.page.drag(from, {x: from.x, y: from.y + 20});
   const heights = (await x.state()).sheet('main').rowHeights;
@@ -325,7 +325,7 @@ test('行見出しで複数の行を選び、そのうち1行の見出しの境�
 test('列見出しで複数の列を選び、そのうち1列の見出しの境界をドラッグすると、選んだ列すべてが同じ幅になる', async t => {
   const x = await env.open(t, book);
   await selectCols(x, 3, 5);
-  assert.equal(await x.nameBox(), 'D1:F30', 'D〜F列を列全体で選んでいる');
+  assert.equal(await x.selection(), 'D1:F30', 'D〜F列を列全体で選んでいる');
   const from = await grip(x, '[data-resize-col="4"]');
   await x.page.drag(from, {x: from.x + 30, y: from.y});
   const widths = (await x.state()).sheet('main').colWidths;
@@ -349,7 +349,8 @@ test('列見出しで複数の列を選び、そのうち1列の見出しの境�
   await selectCols(x, 3, 5);
   await x.page.dblclick(await grip(x, '[data-resize-col="4"]'));
   const widths = (await x.state()).sheet('main').colWidths.slice(3, 6);
-  assert.ok(widths.every(w => w < 300), `選んだ3列（どれも 300px）とも、中身に合わせて狭くなる: ${widths.join(', ')}`);
+  assert.ok(widths[0] < 300 && widths[1] < 300, `選んだ3列（どれも 300px）のうち、値のあるD列とE列は中身に合わせて狭くなる: ${widths.join(', ')}`);
+  assert.equal(widths[2], 300, '値のないF列は、Excelと同じく幅を変えない（Excelで実測）');
   await x.action('autofit-col');
   assert.deepEqual((await x.state()).sheet('main').colWidths.slice(3, 6), widths, 'リボンの「列幅の自動調整」と同じ幅（自動調整し直しても変わらない）');
 });
@@ -359,7 +360,7 @@ test('リボンの「列幅の自動調整」「行高の自動調整」は、�
   await selectCols(x, 3, 5);
   await x.action('autofit-col');
   const widths = (await x.state()).sheet('main').colWidths.slice(3, 6);
-  assert.ok(widths.every(w => w < 300), `選んだ3列（どれも 300px）とも狭くなる: ${widths.join(', ')}`);
+  assert.ok(widths[0] < 300 && widths[1] < 300 && widths[2] === 300, `選んだ3列（どれも 300px）のうち、値のあるD列とE列が狭くなり、値のないF列はそのまま: ${widths.join(', ')}`);
   assert.deepEqual([await x.text('D6'), await x.text('E9')], ['¥30,000', '¥83,600'], '狭くしても、数値は #### にならずに全部見える');
   await selectRows(x, 3, 5);
   await x.action('autofit-row');
@@ -539,15 +540,13 @@ test('折り返しなしのセルの改行は、行の高さと列幅の自動�
   assert.equal(sheet.colWidths[0], sheet.colWidths[1], '改行を除いた「短い文字列」と同じ幅');
 });
 
-test('結合セルを横切る位置では枠を固定せず、理由を知らせる', async t => {
+test('結合セルを横切る位置でも、Excelと同じく枠を固定する', async t => {
   const x = await env.open(t, book);
   await x.clickCell('C3');
   await x.action('freeze');
-  const dialog = await x.dialog();
-  assert.equal(dialog?.title, '操作を完了できません');
-  assert.match(dialog.body, /結合をまたぐ固定は未対応/, 'A11:C12 の結合が、A〜B列の固定の境目を横切る');
-  await x.answer('ok');
-  assert.equal((await x.state()).sheet('main').freeze, undefined);
+  assert.equal(await x.dialog(), null, 'A11:C12 の結合が A〜B列の固定の境目を横切っても止めない');
+  assert.deepEqual((await x.state()).sheet('main').freeze, {rows: 2, cols: 2});
+  assert.equal(await x.text('A11'), '結合セル');
 });
 
 test('固定した列の文字は、Excelと同じく固定の境目を越えて右の空きセルへはみ出す', async t => {
@@ -575,11 +574,11 @@ test('狭い列の数値は、表示形式があれば #### になり、標準�
   assert.match(j2, /^3\.1\d*$/);
 });
 
-test('リンクのセルは Ctrl+クリックで開き、「リンク」で付け外しができ、http(s) 以外は受け付けない', async t => {
+test('リンクのセルは文字のない所のクリックでは開かず、Ctrl+クリックで開き、「リンク」で付け外しができ、使えないアドレスは受け付けない', async t => {
   const x = await env.open(t, book);
   assert.equal((await x.cell('B16')).link, 'https://example.com/');
   await x.clickCell('B16');
-  assert.deepEqual(await x.evaluate(() => window.__opened), [], '普通のクリックでは開かない');
+  assert.deepEqual(await x.evaluate(() => window.__opened), [], 'セルの文字のない所のクリックでは開かない（セルを選ぶ）');
   await x.clickCell('B16', {ctrl: true});
   assert.deepEqual(await x.evaluate(() => window.__opened), [['https://example.com/', '_blank', 'noopener,noreferrer']]);
   await x.clickCell('B17');
@@ -596,7 +595,7 @@ test('リンクのセルは Ctrl+クリックで開き、「リンク」で付�
   await x.answer('ok', 'javascript:alert(1)');
   const dialog = await x.dialog();
   assert.equal(dialog?.title, '操作を完了できません');
-  assert.match(dialog.body, /リンクはhttp\(s\)のみ/);
+  assert.match(dialog.body, /リンク先のアドレスとして使えません/);
   await x.answer('ok');
   assert.equal((await x.cells()).B17.link, 'https://example.org/page', '受け付けなかったときは元のまま');
 });

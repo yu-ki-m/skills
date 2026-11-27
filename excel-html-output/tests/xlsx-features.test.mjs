@@ -84,7 +84,12 @@ const HORIZONTAL_IN_EXCEL = {general: 'general', left: 'left', center: 'center',
 const VERTICAL_IN_EXCEL = {top: 'top', middle: 'center', bottom: 'bottom'};
 // Each number format: Excel's built-in format of that number, or the format code the file defines (a string); and a value.
 const FORMAT_IN_EXCEL = {'General': [0, 1234.5], '@': [49, '00123'], '0': [1, 1234.5], '0.00': [2, 1234.5], '#,##0': [3, 1234.5], '#,##0.00': [4, 1234.5],
-  '0%': [9, 0.125], '0.00%': [10, 0.125], '¥#,##0': ['"¥"#,##0', 30000], 'yyyy/mm/dd': ['yyyy/mm/dd', 46023]};
+  '0%': [9, 0.125], '0.00%': [10, 0.125], '¥#,##0': ['"¥"#,##0', 30000], 'yyyy/mm/dd': ['yyyy/mm/dd', 46023],
+  '0.0%': ['0.0%', 0.125], '¥#,##0.00': ['"¥"#,##0.00', 1200.5], '#,##0;[赤]-#,##0': ['#,##0;[Red]\\-#,##0', -1234], '#,##0.00;[赤]-#,##0.00': ['#,##0.00;[Red]\\-#,##0.00', -1234.5],
+  '¥#,##0;[赤]¥-#,##0': ['"¥"#,##0;[Red]"¥"\\-#,##0', -1000], '¥#,##0.00;[赤]¥-#,##0.00': ['"¥"#,##0.00;[Red]"¥"\\-#,##0.00', -1000.5], '0.00E+00': [11, 1500], '# ?/?': [12, 1.5],
+  'yyyy/m/d': ['yyyy/m/d', 46027], 'yyyy"年"m"月"d"日"': ['yyyy"年"m"月"d"日"', 46027], 'm"月"d"日"': ['m"月"d"日"', 46027], '[$-411]ggge"年"m"月"d"日"': ['[$-411]ggge"年"m"月"d"日"', 46027],
+  '[$-411]ge.m.d': ['[$-411]ge.m.d', 46027], 'yyyy/m/d h:mm': ['yyyy/m/d h:mm', 46027.5625], 'h:mm': [20, 0.0625], 'h:mm:ss': [21, 0.5730324074074075], 'h:mm AM/PM': [18, 0.5],
+  'h:mm:ss AM/PM': [19, 0.75], '[h]:mm:ss': [46, 1.0416666666666667]};
 const BORDER_IN_EXCEL = {'0.5px solid': 'hair', '1px solid': 'thin', '2px solid': 'medium', '3px solid': 'thick', '1px dashed': 'dashed',
   '2px dashed': 'mediumDashed', '1px dotted': 'dotted', '3px double': 'double'};
 // A formula with each function, and its value (the page's, which desktop Excel 16.0 gives too: each was computed there on
@@ -135,7 +140,11 @@ const FUNCTION_IN_EXCEL = {IF: ['=IF(TRUE,1,2)', 1], IFS: ['=IFS(1>2,"a",2>1,"b"
   NETWORKDAYS: ['=NETWORKDAYS(46024,46031)', 6], 'NETWORKDAYS.INTL': ['=NETWORKDAYS.INTL(46024,46031,11)', 7], WORKDAY: ['=WORKDAY(46024,1)', 46027],
   'WORKDAY.INTL': ['=WORKDAY.INTL(46024,1,11)', 46025], TIME: ['=TIME(12,0,0)', 0.5], HOUR: ['=HOUR(0.75)', 18], MINUTE: ['=MINUTE("12:34")', 34],
   SECOND: ['=SECOND("12:34:56")', 56], DATEVALUE: ['=DATEVALUE("2026/1/2")', 46024], TIMEVALUE: ['=TIMEVALUE("18:00")', 0.75],
-  TODAY: ['=TODAY()>DATE(2000,1,1)', true], NOW: ['=NOW()-TODAY()<1', true]};
+  TODAY: ['=TODAY()>DATE(2000,1,1)', true], NOW: ['=NOW()-TODAY()<1', true],
+  LENB: ['=LENB("aあｱ")', 4], SUMSQ: ['=SUMSQ(1,2,3)', 14], RAND: ['=RAND()<1', true], RANDBETWEEN: ['=RANDBETWEEN(3,3)', 3], PERCENTILE: ['=PERCENTILE(B1:B3,0.5)', 2],
+  'PERCENTILE.INC': ['=PERCENTILE.INC(B1:B3,0.25)', 1.5, '_xlfn.PERCENTILE.INC(B1:B3,0.25)'], 'PERCENTILE.EXC': ['=PERCENTILE.EXC(B1:B3,0.5)', 2, '_xlfn.PERCENTILE.EXC(B1:B3,0.5)'],
+  QUARTILE: ['=QUARTILE(B1:B3,1)', 1.5], 'QUARTILE.INC': ['=QUARTILE.INC(B1:B3,3)', 2.5, '_xlfn.QUARTILE.INC(B1:B3,3)'],
+  'QUARTILE.EXC': ['=QUARTILE.EXC(B1:B3,2)', 2, '_xlfn.QUARTILE.EXC(B1:B3,2)'], DAYS360: ['=DAYS360(46023,46053)', 30], YEARFRAC: ['=YEARFRAC(46023,46204)', 0.5]};
 const TYPE_IN_EXCEL = {boolean: 'b', number: 'n', string: 'str'};
 
 /** A font flag: the cell with it, and a cell without it. */
@@ -151,8 +160,9 @@ const SAMPLES = [
     book: () => bookOf(Object.fromEntries(Object.keys(FONT_IN_EXCEL).map((font, i) => ['A' + (i + 1), {t: 's', v: font, s: {font}}]))),
     excel: x => Object.entries(FONT_IN_EXCEL).forEach(([font, want], i) => { const f = cellOf(x, 'A' + (i + 1)).style.font; assert.deepEqual([f.name, f.charset], want, font); })},
   {name: '文字の大きさ', covers: ['style.size'],
-    book: () => bookOf({A1: {t: 's', v: '6pt', s: {size: 6}}, A2: {t: 's', v: '14pt', s: {size: 14}}, A3: {t: 's', v: '96pt', s: {size: 96}}}),
-    excel: x => assert.deepEqual(['A1', 'A2', 'A3'].map(a => cellOf(x, a).style.font.size), [6, 14, 96])},
+    // Excel's range, 1 to 409 pt, in steps of 0.5.
+    book: () => bookOf({A1: {t: 's', v: '1pt', s: {size: 1}}, A2: {t: 's', v: '10.5pt', s: {size: 10.5}}, A3: {t: 's', v: '409pt', s: {size: 409}}}),
+    excel: x => assert.deepEqual(['A1', 'A2', 'A3'].map(a => cellOf(x, a).style.font.size), [1, 10.5, 409])},
   fontFlag('bold', '太字', [true, false]), fontFlag('italic', '斜体', [true, false]), fontFlag('strike', '取り消し線', [true, false]),
   fontFlag('underline', '下線', ['single', 'none']),
   {name: '文字の色', covers: ['style.color'],
@@ -277,6 +287,11 @@ const SAMPLES = [
     excel: x => assert.deepEqual([1, 2, 3].map(r => x.sheets[0].rows[r]), [{ht: 27, customHeight: true}, {ht: 16.5, customHeight: true}, {ht: 33, customHeight: true}],
       'HTMLのpx×0.75（指定のない行はHTMLの既定の22px）'),
     back: w => assert.deepEqual(w.sheets[0].rowHeights.slice(0, 4), [36, 22, 44, 22])},
+  // Frozen while scrolled, as Excel writes it: the counts of frozen columns and rows, and where the frozen part starts.
+  {name: '途中からの枠の固定', covers: ['freeze.topRow', 'freeze.leftCol'],
+    book: () => bookOf({A1: {t: 's', v: 'x'}}, {sheet: {freeze: {rows: 5, cols: 3, topRow: 2, leftCol: 1}}}),
+    excel: x => { assert.deepEqual(x.sheets[0].view.pane, {xSplit: 2, ySplit: 3, topLeftCell: 'D6', activePane: 'bottomRight', state: 'frozen'}); assert.equal(sheetView(x.sheets[0]).attrs.topLeftCell, 'B3'); },
+    back: w => assert.deepEqual(w.sheets[0].freeze, {rows: 5, cols: 3, topRow: 2, leftCol: 1})},
   {name: '枠の固定', covers: ['sheet.freeze', 'freeze.rows', 'freeze.cols'],
     book: () => bookOf({A1: {t: 's', v: 'x'}}, {sheet: {freeze: {rows: 2, cols: 1}}}),
     excel: x => assert.deepEqual(x.sheets[0].view.pane, {xSplit: 1, ySplit: 2, topLeftCell: 'B3', activePane: 'bottomRight', state: 'frozen'}),
@@ -431,20 +446,28 @@ const SAMPLES = [
       assert.deepEqual({rot: d[1].xfrm.rot, flipH: d[1].xfrm.flipH, flipV: d[1].xfrm.flipV}, {rot: String(30 * 60000), flipH: '1', flipV: '1'}); },
     back: w => { const s = w.sheets[0]; assert.equal(s.images, undefined, '図形の前にある画像は shapes に入る');
       assert.deepEqual(s.shapes.map(p => [p.id, p.rot, p.flipH, p.flipV]), [['shape-1', undefined, undefined, undefined], ['pic-1', 30, true, true], ['shape-2', undefined, undefined, undefined]]); }},
+  // An older book has one view (book.view), of the sheet that opens first; read back, it is that sheet's own view.
   {name: '倍率', covers: ['book.view', 'view.zoom'],
     book: () => bookOf({A1: {t: 's', v: 'x'}}, {view: {zoom: 120}}),
     excel: x => assert.equal(x.sheets[0].view.zoomScale, 120),
-    back: w => assert.equal(w.view.zoom, 120)},
+    back: w => { assert.equal(w.view, undefined); assert.equal(w.sheets[0].view.zoom, 120); }},
   {name: '選択', covers: ['view.active', 'view.selection', 'range.r1', 'range.c1', 'range.r2', 'range.c2'],
     book: () => bookOf({A1: {t: 's', v: 'x'}}, {view: {zoom: 100, active: [2, 1], selection: {r1: 2, c1: 1, r2: 3, c2: 2}}}),
     excel: x => assert.deepEqual(x.sheets[0].view.selections, [{pane: undefined, activeCell: 'B3', sqref: 'B3:C4'}]),
-    back: w => assert.deepEqual(w.view, {zoom: 100, active: [2, 1], selection: {r1: 2, c1: 1, r2: 3, c2: 2}})},
+    back: w => assert.deepEqual(w.sheets[0].view, {zoom: 100, active: [2, 1], selection: {r1: 2, c1: 1, r2: 3, c2: 2}})},
+  // Each sheet keeps its own zoom and selection, as Excel's sheets do (measured: another sheet keeps 100% when one is 150%).
+  {name: 'シートごとの倍率と選択', covers: ['sheet.view'],
+    book: () => { const w = bookOf({A1: {t: 's', v: 'x'}}, {sheet: {view: {zoom: 150, active: [4, 2], selection: {r1: 4, c1: 2, r2: 5, c2: 3}}}});
+      w.sheets.push({id: 'second', name: 'Sheet2', rows: 10, cols: 5, cells: {}, merges: [], rowHeights: [], colWidths: [], view: {zoom: 80, active: [1, 1]}}); return w; },
+    excel: x => { assert.deepEqual(x.sheets.map(s => s.view.zoomScale), [150, 80]);
+      assert.deepEqual(x.sheets.map(s => s.view.selections), [[{pane: undefined, activeCell: 'C5', sqref: 'C5:D6'}], [{pane: undefined, activeCell: 'B2', sqref: 'B2'}]]); },
+    back: w => assert.deepEqual(w.sheets.map(s => s.view), [{zoom: 150, active: [4, 2], selection: {r1: 4, c1: 2, r2: 5, c2: 3}}, {zoom: 80, active: [1, 1], selection: {r1: 1, c1: 1, r2: 1, c2: 1}}])},
   // The scroll position is where the page was when its state was saved, not part of the table. It is not written, so
   // Excel opens the sheet at its top-left cell.
   {name: 'スクロールの位置（xlsxに書かない）', covers: ['view.scrollTop', 'view.scrollLeft'],
     book: () => bookOf({A1: {t: 's', v: 'x'}}, {view: {zoom: 100, scrollTop: 300, scrollLeft: 50}}),
     excel: x => assert.equal(sheetView(x.sheets[0]).attrs.topLeftCell, undefined),
-    back: w => assert.deepEqual(w.view, {zoom: 100})},
+    back: w => assert.deepEqual(w.sheets[0].view, {zoom: 100})},
 ];
 
 test('core.js とリボンにある機能には、どれもxlsxの書き出しと読み込みの見本がある', () => {

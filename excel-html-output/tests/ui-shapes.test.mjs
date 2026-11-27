@@ -301,7 +301,6 @@ test('行を挿入すると図形と結び付けたセルが動き、結び付�
   assert.equal((await shapes(x))[0].text, '値');
   await x.select('A6');
   await x.action('delete-row');
-  await x.answer('ok');
   assert.equal((await saved(x))[0].textLink, '#REF!');
   assert.equal((await shapes(x))[0].text, '#REF!');
 });
@@ -387,7 +386,7 @@ test('Ctrl+C で図形を図（PNG）としてコピーし、このページに�
   await x.press('Control+D');
   const items = await saved(x);
   assert.equal(items.length, 4);
-  assert.deepEqual([items[3].r, items[3].c, items[3].x, items[3].y], [11, 7, 10, 10], 'Ctrl+D の複製は少しずらして置く');
+  assert.deepEqual([items[3].r, items[3].c, items[3].x, items[3].y], [11, 7, 16, 16], 'Ctrl+D の複製は、Excelと同じく右と下へ 12pt（16px）ずらして置く');
   // Another picture of another size is a picture.
   await x.clickCell('B20');
   await x.pastePicture({width: 50, height: 30});

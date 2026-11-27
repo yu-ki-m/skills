@@ -199,6 +199,8 @@ export class ExcelPage {
   value(id) { return this.evaluate(id => document.getElementById(id).value, id); }
   textOf(selector) { return this.evaluate(s => document.querySelector(s)?.textContent ?? null, selector); }
   nameBox() { return this.value('name-box'); }
+  /** The selected range as the selection frame keeps it (B2:C4, or B2 for one cell): the name box, as Excel's, shows only the active cell. */
+  selection() { return this.evaluate(() => document.getElementById('selection').dataset.range); }
   formula() { return this.value('formula'); }
   status() { return this.textOf('#status'); }
   stats() { return this.textOf('#stats'); }
@@ -322,8 +324,8 @@ export class ExcelPage {
       await this.evaluate(() => { const box = document.getElementById('message-input'); box.focus(); box.select(); });
       await this.type(input);
     }
-    // The page acts on the answer in the dialog's close event, which comes after the dialog has closed.
-    // This listener is added after the page's own, so the page has finished by the time it fires. The same dialog
+    // The page acts on the answer as soon as the dialog has closed; the dialog's close event comes a task later, so
+    // the page has finished by the time this listener fires. The same dialog
     // element may open again right away (an error message), so success is judged by this event, not by "open".
     await this.evaluate(() => {
       window.__testDialogClosed = false;
@@ -360,8 +362,8 @@ export class ExcelPage {
    * reads it (assets/core.js readStateText): {raw, state, book, sheet(id)}.
    */
   async state() {
-    // The dialog's close event comes after close() (a task later), and the page then gives the focus back to the sheet;
-    // waiting for it keeps that from taking the focus from what the test does next (typing into the name box).
+    // The page gives the focus back to the sheet as the dialog closes; the close event, waited for here, comes a task
+    // after close(), when the page has finished with the dialog.
     const raw = await this.evaluate(() => new Promise(resolve => {
       const dialog = document.getElementById('handoff-dialog');
       document.getElementById('handoff').click();

@@ -118,13 +118,18 @@ def check_sheet(workbook, sheet, info, source_notes=None, drawings=None):
             differ(f'{r + 1} 行目の高さ（pt）', want, got, row_reason.get(r + 1) or reasons.get('rowHeightAll'))
     freeze = sheet.get('freeze') or {}
     rows, cols = freeze.get('rows', 0), freeze.get('cols', 0)
-    want_freeze = {'freeze': bool(rows or cols), 'splitRow': rows, 'splitColumn': cols} if rows or cols else {'freeze': False}
+    # Excel's SplitRow / SplitColumn count the frozen rows and columns, which start at topRow / leftCol when the panes
+    # were frozen while scrolled.
+    split_row = rows - freeze.get('topRow', 0) if rows else 0
+    split_col = cols - freeze.get('leftCol', 0) if cols else 0
+    want_freeze = {'freeze': bool(rows or cols), 'splitRow': split_row, 'splitColumn': split_col} if rows or cols else {'freeze': False}
     got_freeze = {'freeze': info['freeze'], 'splitRow': info['splitRow'], 'splitColumn': info['splitColumn']} if info['freeze'] else {'freeze': False}
     if got_freeze != want_freeze:
         differ('枠の固定', want_freeze, got_freeze, reasons.get('freeze'))
     if info['gridlines'] != (sheet.get('gridlines') is not False):
         differ('枠線の表示', sheet.get('gridlines') is not False, info['gridlines'])
-    zoom = round((workbook.get('view') or {}).get('zoom', 100))
+    # Each sheet's own zoom; a sheet without one has the book's (older books have one zoom for every sheet): core.js sheetView.
+    zoom = round((sheet.get('view') or {}).get('zoom', (workbook.get('view') or {}).get('zoom', 100)))
     if info['zoom'] != zoom:
         differ('倍率（%）', zoom, info['zoom'], reasons.get('zoom'))
     # Printing (only for files this skill wrote): A4 portrait, every column on one page width, pages down as needed.

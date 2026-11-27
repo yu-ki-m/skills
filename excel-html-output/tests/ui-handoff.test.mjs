@@ -37,8 +37,8 @@ test('Ctrl+S で、ブック全体と表示位置を含む状態テキストを�
   assert.ok(!Number.isNaN(Date.parse(state.exportedAt)));
   assert.doesNotThrow(() => Core.validate(state.workbook), 'そのままブックとして検査を通る');
   assert.equal(state.workbook.sheets[0].cells.B4.v, '点検作業');
-  assert.deepEqual(state.workbook.view.selection, {r1: 3, c1: 2, r2: 4, c2: 3}, '選択範囲も渡す');
-  assert.deepEqual(state.workbook.view.active, [3, 2]);
+  assert.deepEqual(state.workbook.sheets[0].view.selection, {r1: 3, c1: 2, r2: 4, c2: 3}, '選択範囲も、シートごとの表示として渡す');
+  assert.deepEqual(state.workbook.sheets[0].view.active, [3, 2]);
   assert.equal(state.workbook.sheets.length, 2, '全シートを渡す');
 });
 

@@ -90,7 +90,8 @@ function Build-Native($xl, [switch]$NormalFromBook) {
     if ($hidden.ContainsKey($key)) { continue }
     $cell = $s.cells[$key]; $rc = & $coord $key; $x = $ws.Cells.Item($rc[0], $rc[1]); $st = & $styleOf $cell
     $fx = $x; if ($mergeOf.ContainsKey($key)) { $fx = $mergeOf[$key] }
-    if ($st.numFmt -ne 'General') { $fx.NumberFormat = $st.numFmt }
+    # The page writes formats as the Japanese Excel shows them ([赤], ¥): NumberFormatLocal takes them where NumberFormat does not.
+    if ($st.numFmt -ne 'General') { try { $fx.NumberFormat = $st.numFmt } catch { $fx.NumberFormatLocal = $st.numFmt } }
     switch ($cell.t) {
       's' {
         $v = [string]$cell.v; $needPrefix = $false

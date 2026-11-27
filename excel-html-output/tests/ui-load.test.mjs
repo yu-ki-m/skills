@@ -52,7 +52,7 @@ test('保存されていた選択位置・ズーム・スクロール位置で�
   const book = fixture('book');
   book.view = {zoom: 125, active: [3, 2], selection: {r1: 3, c1: 2, r2: 5, c2: 4}, scrollTop: 40, scrollLeft: 0};
   const x = await env.open(t, book);
-  assert.equal(await x.nameBox(), 'C4:E6');
+  assert.equal(await x.selection(), 'C4:E6');
   assert.equal(await x.activeCell(), 'C4');
   assert.equal(await x.textOf('#zoom-label'), '125%');
   assert.equal(await x.evaluate(() => document.getElementById('sheet-surface').style.zoom), '1.25');

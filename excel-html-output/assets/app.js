@@ -7,6 +7,10 @@
  const assets=new Map(Object.entries(book.assets||{}));delete book.assets;
  let baseline=C.clone(book),savedState=JSON.stringify(book);
  let selected={r1:0,c1:0,r2:0,c2:0},anchor=[0,0],active=[0,0],extent=[0,0],editing=false,composing=false,formulaEditing=false,lineBreakTyped=false;
+ // editMode: Excel's 入力 (typing started the entry: the arrow keys end it and move) or 編集 (F2, a double-click, the
+ // formula bar: the arrow keys move the insertion point); F2 switches between them. point: the reference that the arrow
+ // keys or a click put into a formula being entered (Excel's 参照 mode). tabStart: the column where a run of Tab began.
+ let editMode='enter',point=null,tabStart=null,keepTab=false,dragTimer=null,dragEvent=null;
  let history=[],future=[],drag=null,resize=null,fill=null,clipboardLocal=null,renderCache=new Map();
  const grid=$('grid'),viewport=$('viewport'),editor=$('cell-editor');
  const sheet=()=>book.sheets.find(s=>s.id===book.activeSheet);
@@ -18,35 +22,86 @@
  // keeps its line breaks.
  const shownText=(label,st)=>st.wrap?label:label.replace(/[\r\n]/g,'');
  const say=text=>{$('status').textContent=text;};
- const dirty=()=>JSON.stringify(book)!==savedState;
- function message(title,body,{input,confirm=false}={}){const dlg=$('message-dialog');$('message-title').textContent=title;$('message-body').textContent=body;$('message-input').hidden=input===undefined;$('message-input').value=input??'';dlg.showModal();if(input!==undefined){$('message-input').focus();$('message-input').select();}return new Promise(resolve=>{dlg.addEventListener('close',()=>{resolve(dlg.returnValue==='ok'?(input===undefined?true:$('message-input').value):null);focusGrid();},{once:true});});}
+ // The page's controls (ribbon, menus) do not change, so each list of them is looked up once: a search of the page goes
+ // through every cell of the grid as well.
+ const controlLists=new Map(),controls=sel=>{let list=controlLists.get(sel);if(!list)controlLists.set(sel,list=[...document.querySelectorAll(sel)]);return list;};
+ // Each sheet's view (zoom, active cell, selection, scroll) is kept in views, apart from the book, as Excel keeps one per
+ // sheet: looking at another sheet, zooming, selecting or scrolling is no edit (Excel's Saved stays True: measured), and
+ // undo leaves it. book.view holds only the zoom of the sheet in view, which the drawing reads; the state text carries
+ // the views of all sheets (handoffState). A book of older pages has one view (book.view), the open sheet's.
+ const views=new Map(book.sheets.map(s=>[s.id,C.sheetView(book,s)]));for(const s of book.sheets)delete s.view;book.view={zoom:views.get(book.activeSheet).zoom};
+ const content=()=>JSON.stringify({...book,activeSheet:undefined,view:undefined}),dirty=()=>content()!==savedState;savedState=content();
+ // closed(dlg) resolves as soon as the dialog has closed (a MutationObserver of its open attribute, run before any later
+ // event), and every dialog that closes gives the focus back to the sheet then: its close event comes in a later task,
+ // after what the person did next (a click in the name box right after Esc would lose its focus to the sheet).
+ const closing=new Map();new MutationObserver(list=>{for(const {target:d,oldValue} of list){if(d.tagName!=='DIALOG'||d.open||oldValue===null)continue;
+   const fns=closing.get(d)||[];closing.delete(d);for(const fn of fns)fn();focusGrid();}}).observe(document.body,{subtree:true,attributes:true,attributeFilter:['open'],attributeOldValue:true});
+ function closed(dlg){return new Promise(resolve=>{if(!closing.has(dlg))closing.set(dlg,[]);closing.get(dlg).push(resolve);});}
+ function message(title,body,{input,confirm=false}={}){const dlg=$('message-dialog');dlg.returnValue='';$('message-title').textContent=title;$('message-body').textContent=body;$('message-input').hidden=input===undefined;$('message-input').value=input??'';dlg.showModal();if(input!==undefined){$('message-input').focus();$('message-input').select();}return closed(dlg).then(()=>dlg.returnValue==='ok'?(input===undefined?true:$('message-input').value):null);}
  const error=e=>{say(e.message||String(e));void message('操作を完了できません',e.message||String(e));};
- function checkpoint(){return {book:C.clone(book),selected:{...selected},active:[...active],anchor:[...anchor],extent:[...extent]};}
- function syncView(){book.view={...book.view,zoom:book.view?.zoom??100,selection:{...selected},active:[...active],scrollTop:viewport.scrollTop,scrollLeft:viewport.scrollLeft};}
- function transaction(fn){commit();const before=checkpoint(),names=C.drawingNames(sheet()),at=book.activeSheet;try{fn();if(book.activeSheet===at)keepNames(sheet(),names);const s=sheet();C.rerouteConnectors(s,before.book.sheets.find(x=>x.id===s.id));active=[Math.min(s.rows-1,active[0]),Math.min(s.cols-1,active[1])];selected=C.rect([Math.min(s.rows-1,selected.r1),Math.min(s.cols-1,selected.c1)],[Math.min(s.rows-1,selected.r2),Math.min(s.cols-1,selected.c2)]);syncView();C.validate(book,{assetsDetached:true});if(JSON.stringify(before.book)!==JSON.stringify(book)){history.push(before);if(history.length>100)history.shift();future=[];}render();return true;}catch(e){book=before.book;selected=before.selected;active=before.active;anchor=before.anchor;extent=before.extent;render();error(e);return false;}}
+ // key: the book as bookKey wrote it, when the caller has it (the copy is then read from it, with the book's view).
+ function checkpoint(key){const b=key?JSON.parse(key):C.clone(book);if(key)b.view=C.clone(book.view);return {book:b,selected:{...selected},active:[...active],anchor:[...anchor],extent:[...extent]};}
+ // Keeps the view of the sheet in view; its scroll only when leaving it (scroll), since a change made in a transaction
+ // may already show another sheet (an added one) whose scroll is yet to be set.
+ function syncView(scroll=false){const v=views.get(book.activeSheet)||{};views.set(book.activeSheet,{zoom:book.view.zoom,active:[...active],selection:{...selected},scrollTop:scroll?viewport.scrollTop:v.scrollTop??0,scrollLeft:scroll?viewport.scrollLeft:v.scrollLeft??0});}
+ // Shows the view kept for the active sheet (Excel: each sheet opens with its own selection, active cell, scroll and
+ // zoom; a new sheet at A1, 100%); render, then restoreScroll, show it. enterSheet goes to sheet id keeping the view of
+ // the sheet left.
+ function loadView(){const v=views.get(book.activeSheet)||{};book.view={zoom:v.zoom??100};active=v.active?[...v.active]:v.selection?[v.selection.r1,v.selection.c1]:[0,0];selected=v.selection?{...v.selection}:C.rect(active);anchor=[...active];extent=[selected.r1===active[0]?selected.r2:selected.r1,selected.c1===active[1]?selected.c2:selected.c1];}
+ function restoreScroll(){const v=views.get(book.activeSheet)||{};viewport.scrollTop=v.scrollTop??0;viewport.scrollLeft=v.scrollLeft??0;}
+ function enterSheet(id){syncView(true);book.activeSheet=id;loadView();}
+ function fitAnchors(s,old){if(!old||old.rows!==s.rows||old.cols!==s.cols)return;for(const p of C.drawings(s)){const h=C.height(s,p.r),w=C.width(s,p.c);if(h<C.height(old,p.r)&&p.y>h)p.y=h;if(w<C.width(old,p.c)&&p.x>w)p.x=w;}}
+ // A step to undo is kept only when the book changed: the view (selection, scroll, zoom) that syncView writes into it
+ // changes with every click, so it is left out of the comparison (a 「すべて置換」 that finds nothing is no step). A
+ // command ends Excel's copy mode (the moving border of a copied range), except a paste of what was copied.
+ const bookKey=b=>JSON.stringify(b,(k,v)=>k==='view'?undefined:v);
+ function transaction(fn,{keepMarquee=false}={}){if(commit()===false)return false;const key0=bookKey(book),before=checkpoint(key0),names=C.drawingNames(sheet()),at=book.activeSheet;try{fn();if(book.activeSheet===at)keepNames(sheet(),names);const s=sheet();fitAnchors(s,before.book.sheets.find(x=>x.id===s.id));C.rerouteConnectors(s,before.book.sheets.find(x=>x.id===s.id));active=[Math.min(s.rows-1,active[0]),Math.min(s.cols-1,active[1])];selected=C.rect([Math.min(s.rows-1,selected.r1),Math.min(s.cols-1,selected.c1)],[Math.min(s.rows-1,selected.r2),Math.min(s.cols-1,selected.c2)]);syncView();C.validate(book,{assetsDetached:true});if(key0!==bookKey(book)){before.after=selectionOf({selected,active,anchor,extent});history.push(before);if(history.length>100)history.shift();future=[];}if(!keepMarquee)endMarquee();render();return true;}catch(e){book=before.book;selected=before.selected;active=before.active;anchor=before.anchor;extent=before.extent;render();error(e);return false;}}
  // Undo and redo can change the sheet in view (a sheet added or deleted); the sheet then shown opens with its active cell
- // in view, not where the other sheet was scrolled to.
- function undo(redo=false){commit();const from=redo?future:history,to=redo?history:future;if(!from.length)return;to.push(checkpoint());const state=from.pop(),other=state.book.activeSheet!==book.activeSheet,was=[...chosen],had=new Set();C.eachDrawing(sheet(),p=>had.add(p.id));
+ // in view, not where the other sheet was scrolled to. As Excel's, undo selects where the step was made and redo what
+ // the step left selected (the cell an entry went into, the cells moved or pasted): a step keeps the selection it left
+ // (after, from transaction), and the step kept for the other way takes the two the other way round.
+ const selectionOf=v=>({selected:{...v.selected},active:[...v.active],anchor:[...v.anchor],extent:[...v.extent]});
+ // The zoom is a view, which Excel's undo leaves as it is: the sheet keeps its zoom, another sheet shows its own.
+ function undo(redo=false){commit();endMarquee();const from=redo?future:history,to=redo?history:future;if(!from.length)return;const state=from.pop(),other=state.book.activeSheet!==book.activeSheet,was=[...chosen],had=new Set();to.push(other?checkpoint():{...checkpoint(),...selectionOf(state.after||state),after:selectionOf(state)});C.eachDrawing(sheet(),p=>had.add(p.id));if(other)syncView(true);state.book.view={zoom:other?views.get(state.book.activeSheet)?.zoom??100:book.view.zoom};
    chosen=[];book=state.book;selected=state.selected;active=state.active;anchor=state.anchor;extent=state.extent;
    if(!other){const back=C.drawings(sheet()).map(p=>p.id).filter(id=>!had.has(id));chosen=back.length?back:was.filter(id=>C.findDrawing(sheet(),id));}render();if(other){viewport.scrollTo(0,0);reveal(...active);}focusGrid();say(redo?'やり直しました':'元に戻しました');}
  // The height of a cell's content: the row's height less its bottom border as the browser draws it. A border of bw css
  // px is drawn floor(bw x zoom x screen scale) screen pixels wide, and at least one, so under 100% (zoom or screen scale)
  // a 1px line is drawn wider than 1px; taking that from the content keeps the row at its height, under the drawings.
  function cellInner(h,bw){const k=zoomFactor()*(window.devicePixelRatio||1),drawn=bw>0?(bw*k>=1?Math.floor(bw*k+1e-6):1)/k:0;return Math.max(0,h-Math.max(bw,drawn));}
- function used(s=sheet()){let r2=0,c2=0;for(const a of Object.keys(s.cells)){const [r,c]=C.coord(a);r2=Math.max(r2,r);c2=Math.max(c2,c);}for(const m of s.merges){r2=Math.max(r2,m.r2);c2=Math.max(c2,m.c2);}return {r1:0,c1:0,r2,c2};}
+ // The last cell (Ctrl+End): of the cells holding a value, a link or a format of their own, and of the merged cells. A cell
+ // holding only the default format (as older pages wrote formatting whole rows or columns back) does not count.
+ function used(s=sheet()){let r2=0,c2=0;for(const [a,cell] of Object.entries(s.cells)){if(cell.t==='s'&&(cell.v===''||cell.v==null)&&!cell.link&&!C.ownStyle(book,s,C.style(book,s,cell)))continue;const [r,c]=C.coord(a);r2=Math.max(r2,r);c2=Math.max(c2,c);}for(const m of s.merges){r2=Math.max(r2,m.r2);c2=Math.max(c2,m.c2);}return {r1:0,c1:0,r2,c2};}
  // Excel's in-cell layout: text that does not fit spills into empty neighbours (gridlines under it vanish);
  // General numbers drop decimals, then go exponential; other numbers that do not fit show ####.
  const measureCtx=document.createElement('canvas').getContext('2d'),measureCache=new Map();
  function textWidth(text,st){const font=(st.italic?'italic ':'')+(st.bold?'700 ':'400 ')+st.size+'pt "'+st.font+'", sans-serif',key=font+'\u0000'+text;let w=measureCache.get(key);if(w===undefined){measureCtx.font=font;w=Math.max(0,...String(text).split('\n').map(l=>measureCtx.measureText(l).width));if(measureCache.size>20000)measureCache.clear();measureCache.set(key,w);}return w;}
- function fitNumber(value,st,avail){
-   const label=C.display(value,st.numFmt);if(textWidth(label,st)<=avail)return label;
-   if(st.numFmt==='General'){for(let p=10;p>=1;p--){const t=String(Number(value.toPrecision(p)));if(!/e/i.test(t)&&textWidth(t,st)<=avail)return t;}for(let p=6;p>=1;p--){const t=value.toExponential(p-1).toUpperCase().replace(/E([+-])(\d)$/,'E$10$2').replace(/\.?0+E/,'E');if(textWidth(t,st)<=avail)return t;}}
-   return '#'.repeat(Math.max(1,Math.floor(avail/Math.max(1,textWidth('#',st)))));
+ // What a value shows when it does not fit its column, as Excel 16.0 shows it (measured at every width from 13px to
+ // 124px). A General number, and a number in a cell formatted @, becomes the text nearest the value that fits, with
+ // fewer decimals or as 1.2E-06 (0.123 in a narrow column is 0, -0.5 is -1, -0.0000123 is -0, 0.00005 is 5E-05). A
+ // number in another format, TRUE and FALSE, and an error show # across the cell, as many as the column holds of Excel's
+ // 8px digits (4 in 40px), as does a date out of Excel's days (display gives ########). Excel lays a General number
+ // out in 8px slots (a leading minus 6px) and its glyphs must fit too (E and + are wider than a digit); TRUE, FALSE and
+ // the errors fit by their own widths (XL_TEXT). All are for Excel's default 11pt font, scaled by the cell's size.
+ const XL_TEXT={TRUE:38,FALSE:45,'#N/A':35,'#DIV/0!':52,'#VALUE!':60,'#REF!':40,'#NAME?':58,'#NUM!':47,'#NULL!':51};
+ const xlFits=(t,avail,k)=>{let slot=0,real=0;[...t].forEach((ch,i)=>{slot+=ch==='-'&&!i?6:8;real+=ch==='-'?6.4:ch==='E'?10.5:ch==='+'?10:ch==='.'?3.8:7.4;});return Math.max(slot,real)*k<=avail;};
+ const hashes=(width,st)=>'#'.repeat(Math.max(1,Math.floor((width-5)/(8*st.size/11))));
+ function fitNumber(value,st,width){
+   const label=C.display(value,st.numFmt),k=st.size/11;
+   if(st.numFmt==='General'||st.numFmt==='@'){if(xlFits(label,width-5,k))return label;
+     const sign=value<0?'-':'',a=Math.abs(value),list=[];
+     for(let d=12;d>=0;d--)list.push(sign+C.display(a,d?'0.'+'0'.repeat(d):'0').replace(/(\.\d*?)0+$/,'$1').replace(/\.$/,''));
+     for(let p=10;p>=1;p--)list.push(sign+C.display(a,(p>1?'0.'+'0'.repeat(p-1):'0')+'E+00').replace(/\.?0+E/,'E'));
+     const fit=list.filter(t=>t.length<=label.length&&xlFits(t,width-5,k)).sort((x,y)=>Math.abs(Number(x)-value)-Math.abs(Number(y)-value));
+     return fit.length?fit[0]:hashes(width,st);}
+   return !/^#+$/.test(label)&&textWidth(label,st)<=width-6?label:hashes(width,st);
  }
  function layoutRow(s,info){
    for(let c=0;c<info.length;c++){const x=info[c];if(!x||x.merged||!x.label)continue;
-     const avail=C.width(s,c)-6-x.st.indent*9;
-     if(typeof x.value==='number'){const t=fitNumber(x.value,x.st,avail);if(t!==x.label)x.span.textContent=t;continue;}
+     const avail=C.width(s,c)-6-x.st.indent*9,width=avail+6;
+     if(typeof x.value==='number'){const t=fitNumber(x.value,x.st,width);if(t!==x.label)x.span.textContent=t;continue;}
+     // TRUE and FALSE, and errors, do not spill into the next cell: what does not fit is # across the cell, as in Excel.
+     if(typeof x.value==='boolean'||C.isErr(x.value)){const w=XL_TEXT[x.label];if(w!==undefined?w*x.st.size/11>width-5:textWidth(x.label,x.st)>avail)x.span.textContent=hashes(width,x.st);continue;}
      if(x.st.wrap||typeof x.value!=='string'||C.isErr(x.value))continue;
      let extra=textWidth(x.label,x.st)-avail;if(extra<=0)continue;
      const free=cc=>cc>=0&&cc<info.length&&info[cc]&&!info[cc].merged&&info[cc].empty&&info[cc].frozen===x.frozen;
@@ -67,57 +122,110 @@
  }
  // Excel keeps one line per cell edge, but each cell here draws its own borders. A left or top border is therefore handed to the
  // neighbour's right or bottom side (unless the neighbour has its own), so that the edge is drawn once and not twice.
- function joinBorders(td,st,q,edges,own){own.set(td,{right:st.borderRight!=='none',bottom:st.borderBottom!=='none'});
-   const hand=(side,list,key,prop)=>{let all=true;for(const a of list){const n=edges.get(a);if(!n){all=false;continue;}const o=own.get(n);if(!o[key]){n.style[prop]=st[side];o[key]=true;}}return all;};
-   if(st.borderLeft!=='none'&&q.c1>0&&hand('borderLeft',Array.from({length:q.r2-q.r1+1},(_,i)=>C.addr(q.r1+i,q.c1-1)),'right','borderRight'))td.style.borderLeft='';
-   if(st.borderTop!=='none'&&q.r1>0&&hand('borderTop',Array.from({length:q.c2-q.c1+1},(_,i)=>C.addr(q.r1-1,q.c1+i)),'bottom','borderBottom'))td.style.borderTop='';}
- function render(){
-   renderCache=new Map();const s=sheet();document.title=book.title;$('book-title').value=book.title;
+ function joinBorders(td,st,q,edges){td._own={right:st.borderRight!=='none',bottom:st.borderBottom!=='none'};
+   if(st.borderLeft!=='none'&&q.c1>0&&handBorder(st,'borderLeft',Array.from({length:q.r2-q.r1+1},(_,i)=>C.addr(q.r1+i,q.c1-1)),'right','borderRight',edges))td.style.borderLeft='';
+   if(st.borderTop!=='none'&&q.r1>0&&handBorder(st,'borderTop',Array.from({length:q.c2-q.c1+1},(_,i)=>C.addr(q.r1-1,q.c1+i)),'bottom','borderBottom',edges))td.style.borderTop='';}
+ function handBorder(st,side,list,key,prop,edges){let all=true;for(const a of list){const n=edges.get(a);if(!n){all=false;continue;}const o=n._own;if(!o[key]){n.style[prop]=st[side];o[key]=true;}}return all;}
+ // The grid is built once; after that only the rows whose cells changed are built again, with the row above each (the
+ // rows hand each other their borders) and all the rows of a merged cell among them. A sheet of 500 x 100 cells took
+ // seconds to build after each entry. A change of the sheet's size, rows' heights, columns' widths, merges, frozen
+ // panes, gridlines, default format, the zoom or the screen scale builds the whole grid.
+ let drawn=null;
+ function gridKey(s){return JSON.stringify([s.id,s.rows,s.cols,s.merges,s.colWidths,s.rowHeights,s.freeze,s.gridlines,s.defaultStyle,book.defaultStyle,zoomFactor(),window.devicePixelRatio||1]);}
+ function rowKeys(s){const keys=new Array(s.rows).fill('');for(const a in s.cells){const cell=s.cells[a],[r,c]=C.coord(a);if(r<s.rows&&c<s.cols)keys[r]+=c+JSON.stringify(cell)+(cell.t==='f'?'\u0001'+String(valueAt(r,c)):'')+'\u0002';}return keys;}
+ function gridContext(s,fresh,whole){const mergeMap=new Map(),tops=[24],lefts=[42];for(const m of s.merges)C.each(m,(r,c)=>mergeMap.set(C.addr(r,c),m));for(let r=0;r<s.rows;r++)tops.push(tops[r]+C.height(s,r));for(let c=0;c<s.cols;c++)lefts.push(lefts[c]+C.width(s,c));
+   const fz=freezeOf(s),split=new Map(),partsOf=m=>{if(!split.has(m))split.set(m,mergeParts(m,fz));return split.get(m);};
+   // Cells of rows not built again are the ones in the page (a merged cell drawn in parts: the part holding the cell).
+   const live=a=>{const m=mergeMap.get(a);if(!m)return $('cell-'+a)||undefined;const parts=partsOf(m),[r,c]=C.coord(a),p=parts&&parts.find(q=>C.within(r,c,q));return (p&&p!==parts[0]?$('part-'+C.addr(p.r1,p.c1)):$('cell-'+C.addr(m.r1,m.c1)))||undefined;};
+   return {mergeMap,tops,lefts,fz,partsOf,edges:{get:a=>fresh.get(a)||(whole?undefined:live(a)),set:(a,td)=>fresh.set(a,td)}};}
+ // The frozen panes of sheet s: rows top..rows-1 and columns left..cols-1 stay in view. offY / offX: the height of the rows
+ // above the frozen part and the width of the columns left of it, which are not seen while frozen (panes Excel froze
+ // while scrolled: its top pane cannot be scrolled).
+ function freezeOf(s){const f=s.freeze||{},rows=f.rows||0,cols=f.cols||0,top=rows?f.topRow||0:0,left=cols?f.leftCol||0:0;let offY=0,offX=0;for(let r=0;r<top;r++)offY+=C.height(s,r);for(let c=0;c<left;c++)offX+=C.width(s,c);return {rows,cols,top,left,offY,offX};}
+ // A merged cell across the line of frozen panes (Excel allows it) is drawn in parts, one in each pane, each showing its
+ // share of the whole merged cell, so that the part in the frozen pane stays while the rest moves with its rows or
+ // columns, as Excel draws it. null when the merged cell lies in one pane.
+ function mergeParts(m,z){const cut=(a,b,at)=>{const out=[];let from=a;for(const p of at)if(p>a&&p<=b){out.push([from,p-1]);from=p;}out.push([from,b]);return out;};
+   const rs=cut(m.r1,m.r2,z.rows?[z.top,z.rows]:[]),cs=cut(m.c1,m.c2,z.cols?[z.left,z.cols]:[]);if(rs.length===1&&cs.length===1)return null;return rs.flatMap(([r1,r2])=>cs.map(([c1,c2])=>({r1,c1,r2,c2})));}
+ // Excel draws a thin dark line along the edges of frozen panes, also over lines of cells and text running across.
+ const FREEZE_LINE='#8c8c8c';
+ function buildRow(s,r,ctx){const z=ctx.fz,top=ctx.tops[r]-z.offY,fr=r>=z.top&&r<z.rows,tr=document.createElement('tr');tr.style.height=C.height(s,r)+'px';const rh=document.createElement('th');rh.className='row-head';rh.dataset.row=r;rh.scope='row';rh.setAttribute('aria-label',(r+1)+'行');rh.innerHTML=(r+1)+'<span class="row-resize" data-resize-row="'+r+'"></span>';if(fr){rh.style.top=top+'px';rh.style.zIndex='18';}tr.append(rh);
+   const rowInfo=[];
+   for(let c=0;c<s.cols;c++){const a=C.addr(r,c),m=ctx.mergeMap.get(a),left=ctx.lefts[c]-z.offX,parts=m&&ctx.partsOf(m),p=parts&&parts.find(q=>q.r1===r&&q.c1===c);if(m&&!(parts?p:m.r1===r&&m.c1===c)){rowInfo[c]={merged:true};continue;}
+     const main=!parts||p===parts[0],q=p||m||{r1:r,c1:c,r2:r,c2:c},[vr,vc]=m?[m.r1,m.c1]:[r,c],cell=C.get(s,vr,vc),ms=m?C.mergeStyle(book,s,m):stAt(r,c),value=valueAt(vr,vc),td=document.createElement('td');
+     const st=p?{...ms,borderTop:p.r1===m.r1?ms.borderTop:'none',borderBottom:p.r2===m.r2?ms.borderBottom:'none',borderLeft:p.c1===m.c1?ms.borderLeft:'none',borderRight:p.c2===m.c2?ms.borderRight:'none'}:ms,label=C.display(value,st.numFmt);td.dataset.r=r;td.dataset.c=c;
+     if(main){td.id='cell-'+C.addr(vr,vc);td.setAttribute('role','gridcell');td.setAttribute('aria-label',C.addr(vr,vc)+(label?' '+label:''));}else{td.id='part-'+a;td.setAttribute('aria-hidden','true');const head=ctx.edges.get(C.addr(m.r1,m.c1));if(head)head._parts=[...(head._parts||[]),td];}td.title=cell.link?cell.link+' - クリックするとリンク先に移動します。クリックしたままにすると、セルを選択できます。':cell.t==='f'?cell.f:label;
+     td.style.cssText=C.css(st,value);if(cell.link)linkLook(td,cell,st);C.each(q,(rr,cc)=>ctx.edges.set(C.addr(rr,cc),td));joinBorders(td,st,q,ctx.edges);let hh=0;for(let rr=q.r1;rr<=q.r2;rr++)hh+=C.height(s,rr);if(m){td.rowSpan=q.r2-r+1;td.colSpan=q.c2-c+1;}
+     const div=document.createElement('div');let box=div;div.style.justifyContent=st.valign==='top'?'flex-start':st.valign==='middle'?'center':'flex-end';
+     // Each part of a merged cell drawn in parts holds the whole merged cell, moved to the part's place in it.
+     if(parts){let fh=0,fw=0;for(let rr=m.r1;rr<=m.r2;rr++)fh+=C.height(s,rr);for(let cc=m.c1;cc<=m.c2;cc++)fw+=C.width(s,cc);div.style.height=cellInner(hh,1)+'px';box=document.createElement('div');
+       Object.assign(box.style,{display:'flex',flexDirection:'column',flex:'none',justifyContent:div.style.justifyContent,height:cellInner(fh,1)+'px',width:Math.max(0,fw-(parseFloat(td.style.paddingLeft)||0)-(parseFloat(td.style.paddingRight)||0))+'px',marginTop:-(ctx.tops[r]-ctx.tops[m.r1])+'px',marginLeft:-(ctx.lefts[c]-ctx.lefts[m.c1])+'px'});div.style.justifyContent='flex-start';div.append(box);td._split=true;}
+     else{div.style.height=cellInner(hh,1)+'px';td._height=hh;}
+     const text=document.createElement('span');text.className='cell-text';text.textContent=shownText(label,st);if(st.wrap){text.style.whiteSpace='pre-wrap';text.style.overflowWrap='anywhere';}else text.style.whiteSpace='pre';box.append(text);td.append(div);rowInfo[c]={td,span:text,label:text.textContent,value,st,merged:!!m,frozen:c>=z.left&&c<z.cols,empty:cell.t!=='f'&&(cell.v===''||cell.v==null)};
+     const fc=c>=z.left&&c<z.cols;if(fr||fc){td.style.position='sticky';td.style.zIndex=fr&&fc?'6':'4';if(st.fill==='none')td.style.backgroundColor='#fff';if(fr)td.style.top=top+'px';if(fc)td.style.left=left+'px';}if(cell.link)td.dataset.link=cell.link;
+     if(z.rows>z.top&&q.r2===z.rows-1&&st.borderBottom==='none')td.style.borderBottomColor=FREEZE_LINE;else if(p&&q.r2<m.r2)td.style.borderBottomColor='transparent';
+     if(z.cols>z.left&&q.c2===z.cols-1&&st.borderRight==='none')td.style.borderRightColor=FREEZE_LINE;else if(p&&q.c2<m.c2)td.style.borderRightColor='transparent';tr.append(td);
+   }layoutRow(s,rowInfo);return tr;}
+ // A row is as tall as its height, as in Excel, also where a cell has a bottom border wider than the 1px gridline (its
+ // own, or one handed to it by the cell below): the cell's content is that much lower.
+ function fitBottom(td){const bw=parseFloat(td.style.borderBottomWidth);if(Number.isFinite(bw)&&bw!==1&&td._height)td.firstChild.style.height=cellInner(td._height,bw)+'px';}
+ function buildGrid(s,key,keys){
    const frag=document.createDocumentFragment(),cols=document.createElement('colgroup');let cg='<col style="width:42px">';for(let c=0;c<s.cols;c++)cg+='<col style="width:'+C.width(s,c)+'px">';cols.innerHTML=cg;frag.append(cols);
    const thead=document.createElement('thead'),header=document.createElement('tr');header.innerHTML='<th class="corner" data-corner="true" aria-label="すべて選択">◢</th>';
-   let left=42;for(let c=0;c<s.cols;c++){const th=document.createElement('th');th.scope='col';th.dataset.col=c;th.setAttribute('aria-label',C.colName(c)+'列');th.innerHTML=C.colName(c)+'<span class="col-resize" data-resize-col="'+c+'"></span>';if(c<(s.freeze?.cols||0)){th.style.left=left+'px';th.style.zIndex='18';}left+=C.width(s,c);header.append(th);}thead.append(header);frag.append(thead);
-   const body=document.createElement('tbody');let top=24;const mergeMap=new Map(),edges=new Map(),own=new Map();for(const m of s.merges)C.each(m,(r,c)=>mergeMap.set(C.addr(r,c),m));
-   for(let r=0;r<s.rows;r++){const tr=document.createElement('tr');tr.style.height=C.height(s,r)+'px';const rh=document.createElement('th');rh.className='row-head';rh.dataset.row=r;rh.scope='row';rh.setAttribute('aria-label',(r+1)+'行');rh.innerHTML=(r+1)+'<span class="row-resize" data-resize-row="'+r+'"></span>';if(r<(s.freeze?.rows||0)){rh.style.top=top+'px';rh.style.zIndex='18';}tr.append(rh);left=42;
-     const rowInfo=[];
-     for(let c=0;c<s.cols;c++){const a=C.addr(r,c),m=mergeMap.get(a),cw=C.width(s,c);if(m&&(m.r1!==r||m.c1!==c)){rowInfo[c]={merged:true};left+=cw;continue;}
-       const cell=C.get(s,r,c),st=stAt(r,c),value=valueAt(r,c),label=C.display(value,st.numFmt),td=document.createElement('td');td.dataset.r=r;td.dataset.c=c;td.id='cell-'+a;td.setAttribute('role','gridcell');td.setAttribute('aria-label',a+(label?' '+label:''));td.title=cell.t==='f'?cell.f:label;
-       td.style.cssText=C.css(st,value);const q=m||{r1:r,c1:c,r2:r,c2:c};C.each(q,(rr,cc)=>edges.set(C.addr(rr,cc),td));joinBorders(td,st,q,edges,own);let hh=C.height(s,r);if(m){td.rowSpan=m.r2-r+1;td.colSpan=m.c2-c+1;hh=0;for(let rr=r;rr<=m.r2;rr++)hh+=C.height(s,rr);}
-       const div=document.createElement('div');div.style.height=cellInner(hh,1)+'px';td._height=hh;div.style.justifyContent=st.valign==='top'?'flex-start':st.valign==='middle'?'center':'flex-end';const text=document.createElement('span');text.className='cell-text';text.textContent=shownText(label,st);if(st.wrap){text.style.whiteSpace='pre-wrap';text.style.overflowWrap='anywhere';}else text.style.whiteSpace='pre';div.append(text);td.append(div);rowInfo[c]={td,span:text,label:text.textContent,value,st,merged:!!m,frozen:c<(s.freeze?.cols||0),empty:cell.t!=='f'&&(cell.v===''||cell.v==null)};
-       const fr=r<(s.freeze?.rows||0),fc=c<(s.freeze?.cols||0);if(fr||fc){td.style.position='sticky';td.style.zIndex=fr&&fc?'6':'4';if(st.fill==='none')td.style.backgroundColor='#fff';if(fr)td.style.top=top+'px';if(fc)td.style.left=left+'px';}if(cell.link)td.dataset.link=cell.link;tr.append(td);left+=cw;
-     }layoutRow(s,rowInfo);body.append(tr);top+=C.height(s,r);
-   }
-   // A row is as tall as its height, as in Excel, also where a cell has a bottom border wider than the 1px gridline (its
-   // own, or one handed to it by the cell below): the cell's content is that much lower.
-   for(const td of body.querySelectorAll('td')){const bw=parseFloat(td.style.borderBottomWidth);if(Number.isFinite(bw)&&bw!==1&&td._height)td.firstChild.style.height=cellInner(td._height,bw)+'px';}
-   frag.append(body);grid.replaceChildren(frag);grid.style.width=(42+s.colWidths.reduce((_,v)=>_,0)+Array.from({length:s.cols},(_,c)=>C.width(s,c)).reduce((a,b)=>a+b,0))+'px';grid.classList.toggle('no-grid',s.gridlines===false);renderPictures();
-   $('sheet-tabs').replaceChildren();for(const sh of book.sheets){const b=document.createElement('button');b.textContent=sh.name;b.dataset.sheet=sh.id;b.setAttribute('role','tab');b.setAttribute('aria-selected',String(sh.id===s.id));b.classList.toggle('active',sh.id===s.id);$('sheet-tabs').append(b);}
+   const fz=freezeOf(s);let left=42;for(let c=0;c<s.cols;c++){const th=document.createElement('th');th.scope='col';th.dataset.col=c;th.setAttribute('aria-label',C.colName(c)+'列');th.innerHTML=C.colName(c)+'<span class="col-resize" data-resize-col="'+c+'"></span>';if(c>=fz.left&&c<fz.cols){th.style.left=(left-fz.offX)+'px';th.style.zIndex='18';}left+=C.width(s,c);header.append(th);}thead.append(header);frag.append(thead);
+   const body=document.createElement('tbody'),ctx=gridContext(s,new Map(),true);for(let r=0;r<s.rows;r++)body.append(buildRow(s,r,ctx));
+   for(const td of body.querySelectorAll('td'))fitBottom(td);
+   frag.append(body);grid.replaceChildren(frag);grid.style.width=(42+Array.from({length:s.cols},(_,c)=>C.width(s,c)).reduce((a,b)=>a+b,0))+'px';drawn={key,keys};}
+ function patchRows(s,keys,body){const old=drawn.keys,again=new Set();
+   for(let r=0;r<s.rows;r++)if(keys[r]!==old[r]){again.add(r);if(r>0)again.add(r-1);}
+   drawn.keys=keys;if(!again.size)return;
+   for(let grew=true;grew;){grew=false;for(const m of s.merges){let hit=false;for(let r=m.r1;r<=m.r2&&!hit;r++)hit=again.has(r);if(hit)for(let r=m.r1;r<=m.r2;r++)if(!again.has(r)){again.add(r);grew=true;}}}
+   const rows=[...again].sort((a,b)=>a-b),ctx=gridContext(s,new Map(),false),built=rows.map(r=>[r,buildRow(s,r,ctx)]);
+   // The row under a row built again hands it its top borders, as when the whole grid is built.
+   for(const r of rows){const below=r+1;if(below>=s.rows||again.has(below))continue;for(let c=0;c<s.cols;c++){const a=C.addr(below,c),m=ctx.mergeMap.get(a);if(m&&(m.r1!==below||m.c1!==c))continue;const st=stAt(below,c),q=m||{r1:below,c1:c,r2:below,c2:c};if(st.borderTop!=='none')handBorder(st,'borderTop',Array.from({length:q.c2-q.c1+1},(_,i)=>C.addr(q.r1-1,q.c1+i)),'bottom','borderBottom',ctx.edges);}}
+   for(const [r,tr] of built){for(const td of tr.querySelectorAll('td'))fitBottom(td);body.replaceChild(tr,body.rows[r]);}}
+ function render(){
+   renderCache=new Map();const s=sheet();document.title=book.title;$('book-title').value=book.title;
+   const key=gridKey(s),keys=rowKeys(s),body=grid.tBodies[0];if(drawn&&drawn.key===key&&body&&body.rows.length===s.rows)patchRows(s,keys,body);else buildGrid(s,key,keys);
+   {const circ=C.circularCells(book,s,renderCache);$('circular').hidden=!circ.length;$('circular').textContent=circ.length?'循環参照があります（セル '+circ.slice(0,5).join('、')+(circ.length>5?' など':'')+'）。計算結果は 0 になります。':'';} // F-16
+   clampScroll();grid.classList.toggle('no-grid',s.gridlines===false);renderPictures();
+   drawTabs();
    $('sheet-surface').style.zoom=(book.view?.zoom??100)/100;$('sheet-surface').style.setProperty('--hz',String(100/(book.view?.zoom??100)));$('zoom').value=book.view?.zoom??100;$('zoom-label').textContent=(book.view?.zoom??100)+'%';
    const clamp=p=>[Math.max(0,Math.min(s.rows-1,p[0])),Math.max(0,Math.min(s.cols-1,p[1]))];active=clamp(active);anchor=clamp(anchor);selected=C.selectionArea(s,C.rect(clamp([selected.r1,selected.c1]),clamp([selected.r2,selected.c2])));paintSelection();
-   document.querySelectorAll('[data-action="undo"]').forEach(b=>b.disabled=!history.length);document.querySelectorAll('[data-action="redo"]').forEach(b=>b.disabled=!future.length);
+   controls('[data-action="undo"]').forEach(b=>b.disabled=!history.length);controls('[data-action="redo"]').forEach(b=>b.disabled=!future.length);
    $('dirty-state').textContent=dirty()?'編集あり · AIへ書き出し':'書き出し済み / 元の状態';
  }
  function cellElement(r,c){const m=C.mergeAt(sheet(),r,c);return $('cell-'+C.addr(m?m.r1:r,m?m.c1:c));}
  // Places el over the rows and columns of q, measured on their headers (which stay with frozen cells): a corner cell
  // hidden in a merged cell would put the edge at that merged cell's edge, outside q when q holds only part of it.
  function positionRect(el,q){const head=sel=>grid.querySelector(sel)?.getBoundingClientRect(),l=head('th[data-col="'+q.c1+'"]'),r=head('th[data-col="'+q.c2+'"]'),t=head('th[data-row="'+q.r1+'"]'),b=head('th[data-row="'+q.r2+'"]');if(!l||!r||!t||!b)return;const sr=$('sheet-surface').getBoundingClientRect(),z=(book.view?.zoom??100)/100;Object.assign(el.style,{left:(l.left-sr.left)/z+'px',top:(t.top-sr.top)/z+'px',width:(r.right-l.left)/z+'px',height:(b.bottom-t.top)/z+'px'});}
+ // The cells and headers painted as selected are kept, so that painting another selection takes the paint off them
+ // alone (searching the grid for them took a tenth of a second on a sheet of 500 x 100 cells, at each arrow key).
+ let painted=[];
  function paintSelection(){
-   grid.querySelectorAll('.selected-cell,.active-cell,.selected-head').forEach(el=>el.classList.remove('selected-cell','active-cell','selected-head'));
-   C.each(selected,(r,c)=>{const el=cellElement(r,c);if(el)el.classList.add('selected-cell');});cellElement(...active)?.classList.add('active-cell');
-   grid.querySelectorAll('[data-col]').forEach(el=>el.classList.toggle('selected-head',+el.dataset.col>=selected.c1&&+el.dataset.col<=selected.c2));grid.querySelectorAll('[data-row]').forEach(el=>el.classList.toggle('selected-head',+el.dataset.row>=selected.r1&&+el.dataset.row<=selected.r2));
-   $('name-box').value=C.same(selected,C.rect(active))?C.addr(...active):C.addr(selected.r1,selected.c1)+':'+C.addr(selected.r2,selected.c2);$('formula').value=C.raw(C.get(sheet(),...active));
+   for(const el of painted)el.classList.remove('selected-cell','active-cell','selected-head');painted=[];const mark=(el,k)=>{if(el)for(const x of [el,...(el._parts||[])]){x.classList.add(k);painted.push(x);}};
+   C.each(selected,(r,c)=>mark(cellElement(r,c),'selected-cell'));mark(cellElement(...active),'active-cell');
+   const heads=grid.tHead?.rows[0]?.cells,body=grid.tBodies[0];for(let c=selected.c1;c<=selected.c2;c++)mark(heads?.[c+1],'selected-head');for(let r=selected.r1;r<=selected.r2;r++)mark(body?.rows[r]?.cells[0],'selected-head');
+   // The name box shows the active cell (a merged cell's top left), as Excel's does; the selection's range is kept on the
+   // selection frame.
+   $('name-box').value=C.addr(...active);$('selection').dataset.range=C.addr(selected.r1,selected.c1)+(selected.r1===selected.r2&&selected.c1===selected.c2?'':':'+C.addr(selected.r2,selected.c2));$('formula').value=editTextAt(...active);
    // A cell aligned 標準 with an indent is drawn, copied and saved aligned left, and Excel makes such a cell 左揃え; the
    // ribbon shows it so too, which makes choosing 標準 there a change that takes the indent away.
-   for(const el of document.querySelectorAll(CELL_ONLY+','+TEXT_FORMATS))el.disabled=false;const st=stAt(...active);show('font',st.font);show('font-size',st.size);show('align',st.align==='general'&&st.indent>0?'left':st.align);show('valign',st.valign);show('number-format',st.numFmt);show('column-width',C.width(sheet(),active[1]));show('row-height',C.height(sheet(),active[0]));
-   document.querySelectorAll('[data-style]').forEach(b=>b.setAttribute('aria-pressed',String(!!st[b.dataset.style])));
-   const nums=[];let count=0;C.each(selected,(r,c)=>{const v=valueAt(r,c);if(v!=='')count++;if(typeof v==='number')nums.push(v);});$('stats').textContent=nums.length?'平均: '+C.display(nums.reduce((a,b)=>a+b,0)/nums.length)+'　データの個数: '+count+'　合計: '+C.display(nums.reduce((a,b)=>a+b,0)):count?'データの個数: '+count:'';
+   for(const el of controls(CELL_ONLY+','+TEXT_FORMATS))el.disabled=false;const st=stAt(...active);show('font',st.font);show('font-size',st.size);show('align',st.align==='general'&&st.indent>0?'left':st.align);show('valign',st.valign);show('number-format',st.numFmt);show('column-width',C.width(sheet(),active[1]));show('row-height',C.height(sheet(),active[0]));
+   controls('[data-style]').forEach(b=>b.setAttribute('aria-pressed',String(!!st[b.dataset.style])));
+   // セルを結合して中央揃え shows pressed on a merged cell, where it takes the merge away (as Excel's).
+   {const one=String(sheet().merges.some(m=>C.same(m,selected)));controls('[data-action="merge"]').forEach(b=>b.setAttribute('aria-pressed',one));}
+   // Excel's statistics: none for a single cell; the count of cells that hold something (a formula giving "" too), and
+   // with numbers their average and sum in the active cell's number format; with an error among them, the count alone.
+   {const s=sheet(),one=C.same(selected,C.expanded(s,C.rect(active)));let count=0,sum=0,n=0,bad=false;if(!one)C.each(selected,(r,c)=>{const m=C.mergeAt(s,r,c);if(m&&(m.r1!==r||m.c1!==c))return;const cell=C.get(s,r,c);if(cell.t!=='f'&&(cell.v===''||cell.v==null))return;count++;const v=valueAt(r,c);if(C.isErr(v))bad=true;else if(typeof v==='number'){sum+=v;n++;}});const f=stAt(...active).numFmt,fmt=f==='@'?'General':f;$('stats').textContent=one||!count?'':n&&!bad?'平均: '+C.display(sum/n,fmt)+'　データの個数: '+count+'　合計: '+C.display(sum,fmt):'データの個数: '+count;}
    $('selection-size').textContent=(selected.r2-selected.r1+1)+'行 × '+(selected.c2-selected.c1+1)+'列';positionRect($('selection'),selected);if(!editing){editor.hidden=false;editor.value='';editor.style.opacity='0';editor.style.pointerEvents='none';positionRect(editor,C.expanded(sheet(),C.rect(active)));}
-    if(chosen.length)paintPicked();
+    if(chosen.length)paintPicked();paintMarquee();
  }
  // A dialog that holds the page until it is closed. The find dialog is not one: as Excel's, it stays open while cells are
  // chosen, edited, copied and pasted.
  function modalOpen(){return !!document.querySelector('dialog[open]:not(#find-dialog)');}
  function focusGrid(){if(!modalOpen()&&!editing){if(chosen.length)$('shape-editor').focus({preventScroll:true});else editor.focus({preventScroll:true});}}
- function select(a,b=a,{focus=true,scroll=false}={}){commit();if(chosen.length){if(shapeTyping)finishTyping();chosen=[];renderPictures();}const s=sheet();a=[Math.min(s.rows-1,Math.max(0,a[0])),Math.min(s.cols-1,Math.max(0,a[1]))];b=[Math.min(s.rows-1,Math.max(0,b[0])),Math.min(s.cols-1,Math.max(0,b[1]))];anchor=a;extent=b;const m=C.mergeAt(s,...a);active=m?[m.r1,m.c1]:a;selected=C.selectionArea(s,C.rect(a,b));paintSelection();if(scroll)reveal(...extent);if(focus)focusGrid();}
+ function select(a,b=a,{focus=true,scroll=false}={}){if(commit()===false)return;if(!keepTab)tabStart=null;if(chosen.length){if(shapeTyping)finishTyping();chosen=[];renderPictures();}const s=sheet();a=[Math.min(s.rows-1,Math.max(0,a[0])),Math.min(s.cols-1,Math.max(0,a[1]))];b=[Math.min(s.rows-1,Math.max(0,b[0])),Math.min(s.cols-1,Math.max(0,b[1]))];anchor=a;extent=b;const m=C.mergeAt(s,...a);active=m?[m.r1,m.c1]:a;selected=C.selectionArea(s,C.rect(a,b));paintSelection();if(scroll)reveal(...extent);if(focus)focusGrid();}
  // The column headers, the row numbers and the frozen rows and columns stay over the sheet's top and left edges, so the
  // cell at r,c is seen only below and right of them: where that part of the view starts, or null in a direction the cell
  // is frozen in (a frozen cell is always in view).
@@ -128,39 +236,197 @@
  // Excel brings the active cell into view when editing starts in it: a cell scrolled under the column headers or the row
  // numbers comes out from under them, so the cell being edited (drawn behind the headers, as the cells are) is seen.
  function placeEditor(){reveal(...active);positionRect(editor,C.expanded(sheet(),C.rect(active)));}
- function begin(value,selectAll=false){if(editing)return;editing=true;formulaEditing=false;editor.hidden=false;editor.style.opacity='1';editor.style.pointerEvents='auto';placeEditor();const st=stAt(...active);Object.assign(editor.style,{fontFamily:st.font,fontSize:st.size+'pt',fontWeight:st.bold?'700':'400',fontStyle:st.italic?'italic':'normal',color:st.color,textAlign:st.align==='general'?'left':st.align,backgroundColor:st.fill==='none'?'#ffffff':st.fill});editor.value=value===undefined?C.raw(C.get(sheet(),...active)):value;editor.focus({preventScroll:true});if(selectAll)editor.select();else editor.setSelectionRange(editor.value.length,editor.value.length);fitEditor();say('編集　Enterで確定 / Escで取消');}
- function fitEditor(){positionRect(editor,C.expanded(sheet(),C.rect(active)));if(!editor.value.includes('\n'))return;const h=parseFloat(editor.style.height)||0,k=h/(editor.offsetHeight||h||1),need=(editor.scrollHeight+editor.offsetHeight-editor.clientHeight+2)*k;if(need>h)editor.style.height=Math.ceil(need)+'px';}
- function commit(cancel=false){if(shapeTyping)finishTyping();if(formulaEditing==='shape'){formulaEditing=false;if(cancel)paintSelection();else linkShape($('formula').value);return;}if(!editing&&!formulaEditing)return;const input=formulaEditing?$('formula').value:editor.value,broke=lineBreakTyped;lineBreakTyped=false;editing=false;formulaEditing=false;editor.style.opacity='0';editor.style.pointerEvents='none';if(!cancel&&input!==C.raw(C.get(sheet(),...active)).replace(/\r\n?/g,'\n')){const before=checkpoint(),s=sheet(),[r,c]=active,grow=broke&&input.includes('\n');s.cells[C.addr(r,c)]=C.infer(input,{...C.get(s,r,c),s:grow?{...stAt(r,c),wrap:true}:stAt(r,c)});history.push(before);future=[];render();if(grow&&!C.mergeAt(s,r,c)&&growRow(r,c)){C.rerouteConnectors(s,before.book.sheets.find(x=>x.id===s.id));render();}}else paintSelection();say(cancel?'編集を取り消しました':'準備完了');}
- function growRow(r,c){const span=cellElement(r,c)?.querySelector('.cell-text'),box=span?.parentElement;if(!span||!box.clientHeight)return false;const s=sheet(),h=C.height(s,r),need=Math.min(C.SIZE_LIMITS.rowHeight[1],Math.ceil(span.scrollHeight*(h-1)/box.clientHeight)+3);if(need<=h)return false;s.rowHeights[r]=need;return true;}
+ // The editor takes the cell's look: its font and colours, and its alignment (a number being edited stays right, as
+ // Excel draws it; a value being typed into a cell aligned 標準 starts at the left).
+ function styleEditor(edit){const st=stAt(...active),v=valueAt(...active);Object.assign(editor.style,{fontFamily:st.font,fontSize:st.size+'pt',fontWeight:st.bold?'700':'400',fontStyle:st.italic?'italic':'normal',textDecoration:[st.underline?'underline':'',st.strike?'line-through':''].filter(Boolean).join(' ')||'none',color:st.color,textAlign:st.align==='general'?(edit?C.generalAlign(v):'left'):st.align,backgroundColor:st.fill==='none'?'#ffffff':st.fill,whiteSpace:st.wrap?'pre-wrap':'pre'});}
+ function begin(value,selectAll=false,mode='edit',caret){if(editing)return;endMarquee();editing=true;editMode=mode;point=null;formulaEditing=false;editor.hidden=false;editor.style.opacity='1';editor.style.pointerEvents='auto';editor.value=value===undefined?C.editText(book,sheet(),...active):value;placeEditor();styleEditor(mode==='edit'&&value===undefined);editor.focus({preventScroll:true});if(selectAll)editor.select();else{const at=Math.min(editor.value.length,caret??editor.value.length);editor.setSelectionRange(at,at);}fitEditor();say(mode==='edit'?'編集':'入力');}
+ // Typing into a selected cell starts Excel's 入力 mode with what is typed.
+ function startEntry(clear){endMarquee();editing=true;editMode='enter';point=null;formulaEditing=false;if(clear)editor.value='';placeEditor();editor.style.opacity='1';editor.style.pointerEvents='auto';styleEditor(false);say('入力');}
+ // The editor covers the cell; text that does not wrap widens it to the right as far as the view goes, and lines that do
+ // not fit make it taller, as Excel's does. Text shorter than the cell sits where the cell aligns it vertically.
+ function fitEditor(){const st=stAt(...active),z=zoomFactor();positionRect(editor,C.expanded(sheet(),C.rect(active)));editor.style.paddingTop='';editor.style.minHeight='0';
+   const w=parseFloat(editor.style.width)||0,h=parseFloat(editor.style.height)||0,k=h/(editor.offsetHeight||h||1);
+   if(!st.wrap){const need=Math.max(...editor.value.split('\n').map(line=>textWidth(line,st)))+12+st.indent*9,vr=viewport.getBoundingClientRect(),er=editor.getBoundingClientRect(),room=(vr.left+viewport.clientLeft+viewport.clientWidth-er.left)/z-2;if(need>w)editor.style.width=Math.max(w,Math.min(need,room))+'px';editor.style.whiteSpace=need>room?'pre-wrap':'pre';}
+   const cs=getComputedStyle(editor),frame=(parseFloat(cs.borderTopWidth)+parseFloat(cs.borderBottomWidth))/k;editor.style.height='0px';const need=(editor.scrollHeight+frame)*k;editor.style.height=h+'px';
+   if(need>h+0.5)editor.style.height=Math.ceil(need+1)+'px';else if(st.valign!=='top'&&need<h){const room=h-need;editor.style.paddingTop=(1+(st.valign==='middle'?room/2:room))+'px';}}
+ // A formula Excel would not take (=1+, =)) is not entered: the editing goes on after the message, as in Excel. A formula
+ // short of closing parentheses gets them, as Excel adds them. Returns the text to enter, or null.
+ function checkEntry(input){if(input==='='||input==='＝')return "'"+input;if(!/^[=＝]/.test(input))return input;const n=C.normalizeFormula(input,book);if(n)return n;
+   // Whole columns and rows (A:A, 3:3), which Excel takes and this page does not compute, are entered as they are.
+   const bare=input.replace(/"[^"]*"/g,'""');if(bare.split('"').length%2===1&&!/[-+*/^&=<>,:(]\s*$/.test(input)&&/\$?\b[A-Za-z]{1,3}\s*:\s*\$?[A-Za-z]{1,3}\b|\$?\b\d+\s*:\s*\$?\d+\b|\[/.test(bare))return input;return null;}
+ function badEntry(){if(!modalOpen())void message('数式の入力','この数式には問題があります。数式を入力しない場合は、最初の文字を等号（=）にしないでください。');}
+ // The cell's text in the editor and the formula bar, as Excel shows it there.
+ const editTextAt=(r,c)=>C.editText(book,sheet(),r,c).replace(/\r\n?/g,'\n');
+ // An entry of nothing empties the cell: one without a format of its own is removed from the sheet.
+ function enterValue(s,r,c,input,grow){const a=C.addr(r,c),old=C.get(s,r,c);if(input===''){if(old.s||old.link)s.cells[a]={t:'s',v:'',...(old.s?{s:C.clone(old.s)}:{}),...(old.link?{link:old.link}:{})};else delete s.cells[a];return;}const cell=C.infer(input,{...old,s:grow?{...stAt(r,c),wrap:true}:stAt(r,c)});
+   // As Excel, a formula entered into a cell 標準 gets the format its result implies (=TODAY() a date, a sum of ¥ cells ¥).
+   if(cell.t==='f'&&(cell.s?.numFmt??'General')==='General'){const fmt=C.formulaFormat(book,s,cell.f);if(fmt&&fmt!=='General')cell.s={...cell.s,numFmt:fmt};}
+   // The cell keeps only what differs from the sheet's default format (not the whole format of every typed cell).
+   const own=C.ownStyle(book,s,cell.s);if(own)cell.s=own;else delete cell.s;if(old.link)cell.link=old.link;s.cells[a]=cell;}
+ // Returns false when the entry stays open (a formula Excel would not take).
+ function commit(cancel=false){if(shapeTyping)finishTyping();if(formulaEditing==='shape'){formulaEditing=false;if(cancel)paintSelection();else linkShape($('formula').value);return true;}if(!editing&&!formulaEditing)return true;let input=(formulaEditing?$('formula').value:editor.value).replace(/\r\n?/g,'\n');
+   if(!cancel){const fixed=checkEntry(input);if(fixed===null){badEntry();return false;}input=fixed;}
+   const broke=lineBreakTyped;lineBreakTyped=false;editing=false;formulaEditing=false;point=null;hidePoint();editor.style.opacity='0';editor.style.pointerEvents='none';if(!cancel&&input!==editTextAt(...active)){const before=checkpoint(),s=sheet(),[r,c]=active,grow=broke&&input.includes('\n');enterValue(s,r,c,input,grow);history.push(before);future=[];render();if(grow&&!C.mergeAt(s,r,c)&&growRow(r,c)){C.rerouteConnectors(s,before.book.sheets.find(x=>x.id===s.id));render();}}else paintSelection();say(cancel?'編集を取り消しました':'準備完了');return true;}
+ // Ctrl+Enter enters the same into every cell of the selection (a formula's relative references move with each cell,
+ // as Excel's do) and keeps the selection.
+ function fillEntry(){let input=(formulaEditing===true?$('formula').value:editor.value).replace(/\r\n?/g,'\n');const fixed=checkEntry(input);if(fixed===null){badEntry();return;}input=fixed;const q={...selected},[ar,ac]=active;
+   lineBreakTyped=false;editing=false;formulaEditing=false;point=null;hidePoint();editor.style.opacity='0';editor.style.pointerEvents='none';
+   transaction(()=>{const s=sheet();C.each(q,(r,c)=>{const m=C.mergeAt(s,r,c);if(m&&(m.r1!==r||m.c1!==c))return;enterValue(s,r,c,input,false);const cell=s.cells[C.addr(r,c)];if(cell?.t==='f'&&(r!==ar||c!==ac))cell.f=C.shiftFormula(cell.f,r-ar,c-ac);});});
+   selected=q;active=[ar,ac];paintSelection();focusGrid();say('準備完了');}
+ // Excel's point mode: in a formula, right after =, an operator, ( or , (or the reference just pointed at), a click on a
+ // cell or an arrow key (in 入力 mode) puts that cell's address at the insertion point; Shift or a drag makes it a range.
+ const pointFrame=document.createElement('div');pointFrame.id='point-frame';pointFrame.hidden=true;$('sheet-surface').append(pointFrame);
+ function hidePoint(){pointFrame.hidden=true;}
+ function pointing(input){return !!point&&point.input===input&&input.selectionStart===point.end&&input.selectionEnd===point.end;}
+ function canPoint(input){const v=input.value,at=input.selectionStart;if(!v.startsWith('=')||at!==input.selectionEnd)return false;return pointing(input)||/[=+\-*/^&(,<>:;]\s*$/.test(v.slice(0,at));}
+ function pointAt(input,from,to){const s=sheet(),start=pointing(input)?point.start:input.selectionStart,q=C.selectionArea(s,C.rect(from,to)),m=C.mergeAt(s,...to),one=C.same(q,m?{r1:m.r1,c1:m.c1,r2:m.r2,c2:m.c2}:C.rect(to)),ref=one?C.addr(q.r1,q.c1):C.addr(q.r1,q.c1)+':'+C.addr(q.r2,q.c2);
+   input.setRangeText(ref,start,input.selectionEnd,'end');point={input,start,end:start+ref.length,anchor:from,cur:to};if(input===editor)$('formula').value=editor.value;else if(editing)editor.value=input.value;if(editing)fitEditor();positionRect(pointFrame,q);pointFrame.hidden=false;say('参照');}
+ function pointKey(input,e,[dr,dc]){if(!(editMode==='enter'||pointing(input))||!canPoint(input))return false;const s=sheet(),on=pointing(input),from=on?point.cur:active;let to=e.ctrlKey||e.metaKey?edgeFrom(from,dr,dc):[from[0]+dr,from[1]+dc];to=[Math.max(0,Math.min(s.rows-1,to[0])),Math.max(0,Math.min(s.cols-1,to[1]))];pointAt(input,e.shiftKey?(on?point.anchor:from):to,to);reveal(...to);return true;}
+ function pointCell(e){const td=e.target.closest('td'),input=formulaEditing===true?$('formula'):editing?editor:null;if(!input||e.button!==0||!td||!canPoint(input))return false;e.preventDefault();const p=[+td.dataset.r,+td.dataset.c];pointAt(input,e.shiftKey&&pointing(input)?point.anchor:p,p);drag={kind:'point',input};input.focus({preventScroll:true});return true;}
+ // F4 in a formula turns the reference at the insertion point through $A$1, A$1, $A1 and A1, as in Excel.
+ function cycleRef(input){const v=input.value;if(!v.startsWith('='))return;const at=input.selectionStart,re=/(?<![A-Za-z0-9_.$])(\$?)([A-Za-z]{1,3})(\$?)(\d+)(?::(\$?)([A-Za-z]{1,3})(\$?)(\d+))?(?![A-Za-z0-9_(])/g;let m,hit=null;while((m=re.exec(v))){if((v.slice(0,m.index).split('"').length-1)%2)continue;if(m.index<=at&&at<=m.index+m[0].length){hit=m;break;}}if(!hit)return;
+   const state=(hit[1]?2:0)+(hit[3]?1:0),[c$,r$]={0:['$','$'],3:['','$'],1:['$',''],2:['','']}[state],part=(col,row)=>c$+col.toUpperCase()+r$+row,text=part(hit[2],hit[4])+(hit[6]?':'+part(hit[6],hit[8]):'');
+   input.setRangeText(text,hit.index,hit.index+hit[0].length,'end');if(point&&point.input===input&&point.start===hit.index)point.end=hit.index+text.length;if(input===editor){$('formula').value=editor.value;fitEditor();}else if(editing){editor.value=input.value;fitEditor();}}
+ // Ctrl+; enters today's date and Ctrl+: the time, as Excel's do.
+ function nowText(time){const d=new Date();return time?d.getHours()+':'+String(d.getMinutes()).padStart(2,'0'):d.getFullYear()+'/'+(d.getMonth()+1)+'/'+d.getDate();}
+ // Ctrl+arrow's end: across filled cells to the last before an empty one, from an empty cell to the next filled one,
+ // else to the sheet's edge.
+ function edgeFrom([r,c],dr,dc){const s=sheet(),nonempty=(rr,cc)=>C.raw(C.get(s,rr,cc))!=='',nr=r+dr,nc=c+dc,filled=nr>=0&&nc>=0&&nr<s.rows&&nc<s.cols&&nonempty(r,c)&&nonempty(nr,nc);while(r+dr>=0&&c+dc>=0&&r+dr<s.rows&&c+dc<s.cols){if(filled&&!nonempty(r+dr,c+dc))break;r+=dr;c+=dc;if(!filled&&nonempty(r,c))break;}return [r,c];}
+ // Excel's current region (Ctrl+A): the block around the active cell bounded by empty rows and columns.
+ function currentRegion(s,[r,c]){const has=(r1,c1,r2,c2)=>{for(let rr=Math.max(0,r1);rr<=Math.min(s.rows-1,r2);rr++)for(let cc=Math.max(0,c1);cc<=Math.min(s.cols-1,c2);cc++)if(C.raw(C.get(s,rr,cc))!=='')return true;return false;};let q=C.expanded(s,C.rect([r,c]));
+   for(let grew=true;grew;){grew=false;if(q.r1>0&&has(q.r1-1,q.c1-1,q.r1-1,q.c2+1)){q.r1--;grew=true;}if(q.r2<s.rows-1&&has(q.r2+1,q.c1-1,q.r2+1,q.c2+1)){q.r2++;grew=true;}if(q.c1>0&&has(q.r1-1,q.c1-1,q.r2+1,q.c1-1)){q.c1--;grew=true;}if(q.c2<s.cols-1&&has(q.r1-1,q.c2+1,q.r2+1,q.c2+1)){q.c2++;grew=true;}if(grew)q=C.selectionArea(s,q);}
+   return has(q.r1,q.c1,q.r2,q.c2)&&!(q.r1===q.r2&&q.c1===q.c2&&!C.mergeAt(s,r,c))?q:null;}
+ // Selects q keeping the active cell where it is (Ctrl+A, Ctrl+Space, Shift+Space).
+ function selectAround(q){const keep=[...active];select([q.r1,q.c1],[q.r2,q.c2]);active=keep;paintSelection();}
+ // PageDown / PageUp move by the rows in view and scroll as far, so the active cell stays where it is on the screen;
+ // with Alt, by the columns in view, sideways.
+ function page(dir,across,extend){const s=sheet(),z=zoomFactor(),from=extend?extent:active,i0=across?from[1]:from[0],size=i=>across?C.width(s,i):C.height(s,i),limit=across?s.cols:s.rows,frozen=across?(s.freeze?.cols||0):(s.freeze?.rows||0);
+   let fixed=0;for(let i=across?freezeOf(s).left:freezeOf(s).top;i<frozen;i++)fixed+=size(i);const room=Math.max(1,(across?viewport.clientWidth:viewport.clientHeight)/z-(across?42:24)-fixed);let n=0,sum=0;for(let i=dir>0?i0:i0-1;i>=0&&i<limit;i+=dir){if(n&&sum+size(i)>room)break;sum+=size(i);n++;}
+   if(across)viewport.scrollLeft+=dir*sum*z;else viewport.scrollTop+=dir*sum*z;move(across?0:dir*Math.max(1,n),across?dir*Math.max(1,n):0,extend);}
+ function growRow(r,c){const span=cellElement(r,c)?.querySelector('.cell-text'),box=span?.parentElement;if(!span||!box.clientHeight)return false;const s=sheet(),h=C.height(s,r),need=Math.min(C.SIZE_LIMITS.rowHeight[1],Math.ceil(span.scrollHeight*(h-1)/box.clientHeight)+3);if(need<=h)return false;setSize(s,'rowHeights',r,need);return true;}
+ // Sets the width of column i (key colWidths) or the height of row i (rowHeights). The sizes before it that the sheet has
+ // none for become null (the default size), so that the list never has holes: a hole was taken for the size of a column
+ // inserted after it, which the book's check then refused.
+ function setSize(s,key,i,v){const list=s[key];for(let k=0;k<i;k++)if(list[k]===undefined)list[k]=null;list[i]=v;}
  // A box or list of the ribbon or the pane acts on what was chosen when the person went to it: Chrome sends a number
  // box's change when it loses focus, after the click that took the person elsewhere has chosen another cell or shape.
  // While the person types in a box, painting the ribbon for a new choice leaves what was typed.
  // The commands of the ribbon for cells only, and the formats of text (with the colours of ホーム).
- const CELL_ONLY='[data-action="clear"],[data-action="merge"],[data-action="sum"],[data-action="copy-markdown"],[data-style="wrap"],#number-format,#border,#border-line,#border-color,[data-action="insert-row"],[data-action="delete-row"],[data-action="insert-col"],[data-action="delete-col"],#column-width,#row-height,[data-action="autofit-col"],[data-action="autofit-row"],[data-action="link"]';
+ const CELL_ONLY='[data-action="clear"],[data-action="clear-menu"],[data-action="insert-cells"],[data-action="delete-cells"],[data-action="row-height"],[data-action="col-width"],[data-action="merge"],[data-action="sum"],[data-action="copy-markdown"],[data-style="wrap"],#number-format,#border,#border-line,#border-color,[data-action="insert-row"],[data-action="delete-row"],[data-action="insert-col"],[data-action="delete-col"],#column-width,#row-height,[data-action="autofit-col"],[data-action="autofit-row"],[data-action="link"]';
  const TEXT_FORMATS='#font,#font-size,#align,#valign,[data-style]:not([data-style="wrap"]),#font-color,#font-color-menu,#fill-color,#fill-color-menu';
  let held=null,forceShow=false;
  function targetNow(){return {sheet:book.activeSheet,chosen:[...chosen],selected:{...selected},active:[...active]};}
  function targetOf(el){return held&&held.el===el&&held.target.sheet===book.activeSheet?held.target:targetNow();}
- function show(id,v){const el=$(id);if(forceShow||el!==document.activeElement)el.value=v;}
+ function show(id,v){const el=$(id);if(forceShow||el!==document.activeElement){if(CHOICE_LISTS.has(id))showChoice(el,id,v);else el.value=v;}}
+ // The lists of the ribbon show the value of the active cell (or shape) in a hidden option of their own, put just before the
+ // option of that value: choosing any option is then a change, the one shown too, and Excel applies a choice to every
+ // selected cell also when the box already shows it. A font or a format not in the list shows its name there (a format:
+ // ユーザー定義, as Excel's box).
+ const CHOICE_LISTS=new Set(['font','align','valign','number-format']);
+ function showChoice(el,id,v){let cur=el._current;if(!cur){cur=el._current=document.createElement('option');cur.hidden=true;}const twin=[...el.options].find(o=>o!==cur&&o.value===String(v));cur.value=String(v);cur.textContent=twin?twin.textContent:id==='number-format'?'ユーザー定義':String(v);if(cur.parentNode!==el||cur.nextSibling!==(twin||el.firstChild))el.insertBefore(cur,twin||el.firstChild);el.selectedIndex=cur.index;}
  document.addEventListener('focusin',e=>{if(e.target.matches?.('.ribbon input,.ribbon select,#shape-pane input,#shape-pane select'))held={el:e.target,target:targetNow(),value:e.target.value};},true);
  // Enter in a box of the ribbon gives the keys back to the sheet once its change is in; Esc puts back what was in the
  // box and does the same, so that what was typed is not applied (Excel). A box left shows the value as it now is.
  const BOXES='.ribbon input,#shape-pane input';
  window.addEventListener('focusin',e=>{if(e.target.matches?.(BOXES))e.target._applied=e.target.value;},true);
- window.addEventListener('keydown',e=>{const el=e.target;if(!el.matches?.(BOXES))return;
+ window.addEventListener('keydown',e=>{const el=e.target;if(!el.matches?.(BOXES))return;if(e.key==='Enter'&&el.id==='font-size'&&el.value===el._applied)applySize(el);
    if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();if(el._applied!==undefined)el.value=el._applied;focusGrid();}else if(e.key==='Enter'&&el.closest('.ribbon'))requestAnimationFrame(()=>{if(document.activeElement===el)focusGrid();});},true);
  document.addEventListener('focusout',e=>{if(e.target.matches?.('.ribbon input,#shape-pane input'))requestAnimationFrame(()=>paintSelection());});
  // What Esc goes back to is the value last applied (a step of ↑ ↓ or an Enter), not the one the box had when entered.
  window.addEventListener('change',e=>{if(e.target.matches?.(BOXES))e.target._applied=e.target.value;});
  function format(patch,t=targetNow(),{focus=true}={}){if(t.sheet!==book.activeSheet)return;if(t.chosen.length){shapeFormat(patch,t.chosen,{focus});return;}
-   transaction(()=>C.each(t.selected,(r,c)=>{const cell=C.clone(C.get(sheet(),r,c)),st={...cell.s,...patch};for(const [k,v] of Object.entries(patch))if(v===null)delete st[k];if(Object.keys(st).length)cell.s=st;else delete cell.s;sheet().cells[C.addr(r,c)]=cell;}));if(focus)focusGrid();}
+   transaction(()=>C.each(t.selected,(r,c)=>restyle(sheet(),r,c,patch)));if(focus)focusGrid();}
+ // A cell's own style changed by patch (null takes a property away). The cell keeps only what differs from the sheet's
+ // default style (C.ownStyle), and one left without a value, a link or a style is taken out of the sheet, so that
+ // formatting whole rows, columns or the sheet back to the default leaves no cells behind (nor a used range).
+ function restyle(s,r,c,patch){const a=C.addr(r,c),cell=C.clone(C.get(s,r,c)),st={...C.style(book,s,cell),...patch};for(const [k,v] of Object.entries(patch))if(v===null)delete st[k];const own=C.ownStyle(book,s,st);if(own)cell.s=own;else delete cell.s;if(cell.t==='s'&&cell.v===''&&!cell.s&&!cell.link)delete s.cells[a];else s.cells[a]=cell;}
+ // 罫線: Excel keeps one line per cell edge, so a line set on a side of the selection replaces the line the cell across
+ // that edge has there (罫線なし on A11 takes A10's bottom line away; a grid on C11:D12 makes C10's red bottom the grid's
+ // line; measured in desktop Excel 16.0); a neighbour without a line there is left as it is. The edge of a merged cell is
+ // one line here: it goes on every cell along the edge, as Excel keeps it, and the line a book written by hand gives the
+ // merged cell's top-left cell for that edge (C.mergeStyle reads it when the edge's cells have none) is taken away. A side
+ // inside a merged cell is not drawn by Excel and is left alone.
+ function setBorders(s,q,mode,line){const v=mode==='none'?'none':line,done=new Set(),OPP={Top:'Bottom',Bottom:'Top',Left:'Right',Right:'Left'},STEP={Top:[-1,0],Bottom:[1,0],Left:[0,-1],Right:[0,1]};
+   const put=(r,c,k)=>{const m=C.mergeAt(s,r,c);if(!m){restyle(s,r,c,{['border'+k]:v});return;}if(k==='Top'&&r!==m.r1||k==='Bottom'&&r!==m.r2||k==='Left'&&c!==m.c1||k==='Right'&&c!==m.c2)return;const key=m.r1+','+m.c1+k;if(done.has(key))return;done.add(key);
+     const along=k==='Top'||k==='Bottom'?Array.from({length:m.c2-m.c1+1},(_,i)=>[k==='Top'?m.r1:m.r2,m.c1+i]):Array.from({length:m.r2-m.r1+1},(_,i)=>[m.r1+i,k==='Left'?m.c1:m.c2]);
+     if(!along.some(([rr,cc])=>rr===m.r1&&cc===m.c1))restyle(s,m.r1,m.c1,{['border'+k]:'none'});for(const [rr,cc] of along)restyle(s,rr,cc,{['border'+k]:v});};
+   const across=(r,c,k)=>{const m=C.mergeAt(s,r,c),now=(m?C.mergeStyle(book,s,m):stAt(r,c))['border'+k];if(now!=='none'&&now!==v)put(r,c,k);};
+   C.each(q,(r,c)=>{const outline={Top:r===q.r1,Bottom:r===q.r2,Left:c===q.c1,Right:c===q.c2};for(const k of ['Top','Right','Bottom','Left']){if(!(mode==='all'||mode==='none'||mode==='outer'&&outline[k]||mode==='bottom'&&k==='Bottom'&&outline.Bottom))continue;put(r,c,k);const [dr,dc]=STEP[k],nr=r+dr,nc=c+dc;if(outline[k]&&nr>=0&&nc>=0&&nr<s.rows&&nc<s.cols)across(nr,nc,OPP[k]);}});}
  // Like Excel, the values of a selection that holds only part of a merged cell are not cleared (nor cut).
  const MERGE_PART='この操作は結合したセルには行えません。';
- function clear(){if(C.splitsMerge(sheet(),selected)){error(Error(MERGE_PART));return false;}transaction(()=>C.each(selected,(r,c)=>{const cell=C.get(sheet(),r,c);sheet().cells[C.addr(r,c)]={t:'s',v:'',...(cell.s?{s:C.clone(cell.s)}:{})};}));focusGrid();return true;}
- async function merge(){commit();const s=sheet(),q={...selected};if(s.merges.some(m=>C.overlap(m,q))){transaction(()=>{s.merges=s.merges.filter(m=>!C.overlap(m,q));});return;}if(q.r1===q.r2&&q.c1===q.c2)return;
-   let other=false;C.each(q,(r,c)=>{if(r===q.r1&&c===q.c1)return;const v=C.get(s,r,c);if(v.t==='f'||v.v!=='')other=true;});if(other&&!await message('セルを結合','左上以外のセルの内容は削除されます。結合しますか？',{confirm:true}))return;
-   transaction(()=>{C.each(q,(r,c)=>{if(r!==q.r1||c!==q.c1){const old=C.get(s,r,c);s.cells[C.addr(r,c)]={t:'s',v:'',s:old.s||{}};}});s.merges.push(q);active=[q.r1,q.c1];});focusGrid();
+ function clear(){if(C.splitsMerge(sheet(),selected)){error(Error(MERGE_PART));return false;}transaction(()=>C.each(selected,(r,c)=>{const cell=C.get(sheet(),r,c),a=C.addr(r,c);if(cell.s)sheet().cells[a]={t:'s',v:'',s:C.clone(cell.s)};else delete sheet().cells[a];}));focusGrid();return true;}
+ // Excel's セルを結合して中央揃え. On a merged cell (the selection is that merged cell) it takes the merge away; any other
+ // selection of more than one cell becomes one merged cell, also over the merged cells inside it (Excel merges C1:E2
+ // holding the merged D1:E1), aligned centre. The value kept is the first one along the rows (of A1:B2 holding B1 and
+ // A2, B1's); Excel asks first only when more than one cell holds a value. The merged cell takes the format of the cell
+ // whose value it keeps (the top-left's when none holds one), with the line of each edge along which every cell had the
+ // same line, and no other lines (measured in desktop Excel 16.0).
+ async function merge(){commit();const s=sheet(),q={...selected},one=s.merges.find(m=>C.same(m,q));if(one){transaction(()=>unmerge(s,one));focusGrid();return;}if(q.r1===q.r2&&q.c1===q.c2)return;
+   if(C.splitsMerge(s,q)){error(Error(MERGE_PART));return;}
+   const filled=[];C.each(q,(r,c)=>{const cell=C.get(s,r,c);if(cell.t==='f'||cell.v!==''&&cell.v!=null)filled.push([r,c]);});
+   if(filled.length>1&&!await message('セルを結合','セルを結合すると、左上の端にある値だけが残り、ほかの値は消えます。結合しますか？',{confirm:true}))return;
+   transaction(()=>{const [kr,kc]=filled[0]||[q.r1,q.c1],kept=C.clone(C.get(s,kr,kc)),look=kept.s||{},lineOf=(r,c,k)=>{const m=C.mergeAt(s,r,c);return (m?C.mergeStyle(book,s,m):stAt(r,c))[k];};
+     const edge=(k,cells)=>{const lines=cells.map(([r,c])=>lineOf(r,c,k));return lines.every(x=>x===lines[0])?lines[0]:'none';},cols=Array.from({length:q.c2-q.c1+1},(_,i)=>[q.c1+i]),rows=Array.from({length:q.r2-q.r1+1},(_,i)=>[q.r1+i]);
+     const outline={borderTop:edge('borderTop',cols.map(([c])=>[q.r1,c])),borderBottom:edge('borderBottom',cols.map(([c])=>[q.r2,c])),borderLeft:edge('borderLeft',rows.map(([r])=>[r,q.c1])),borderRight:edge('borderRight',rows.map(([r])=>[r,q.c2]))};
+     s.merges=s.merges.filter(m=>!C.overlap(m,q));
+     C.each(q,(r,c)=>{const a=C.addr(r,c),cell=r===q.r1&&c===q.c1?{t:kept.t,...(kept.t==='f'?{f:kept.f}:{v:kept.v}),...(kept.link?{link:kept.link}:{})}:{t:'s',v:''};
+       const own=C.ownStyle(book,s,{...C.style(book,s,{s:look}),align:'center',indent:0,borderTop:r===q.r1?outline.borderTop:'none',borderBottom:r===q.r2?outline.borderBottom:'none',borderLeft:c===q.c1?outline.borderLeft:'none',borderRight:c===q.c2?outline.borderRight:'none'});
+       if(own)cell.s=own;if(cell.t==='s'&&cell.v===''&&!cell.s&&!cell.link)delete s.cells[a];else s.cells[a]=cell;});
+     s.merges.push(q);active=[q.r1,q.c1];});focusGrid();
  }
+ // Taking a merge away leaves every cell with the merged cell's format and its own sides of the outline, as Excel keeps
+ // them (measured: after UnMerge, an outline set on the merged cell stays around the cells, and each cell keeps the fill).
+ function unmerge(s,m){const ms=C.mergeStyle(book,s,m),look=C.get(s,m.r1,m.c1).s||{};s.merges=s.merges.filter(x=>x!==m);
+   C.each(m,(r,c)=>{const a=C.addr(r,c),cell=C.clone(C.get(s,r,c)),own=C.ownStyle(book,s,{...C.style(book,s,{s:look}),borderTop:r===m.r1?ms.borderTop:'none',borderBottom:r===m.r2?ms.borderBottom:'none',borderLeft:c===m.c1?ms.borderLeft:'none',borderRight:c===m.c2?ms.borderRight:'none'});
+     if(own)cell.s=own;else delete cell.s;if(cell.t==='s'&&cell.v===''&&!cell.s&&!cell.link)delete s.cells[a];else s.cells[a]=cell;});}
+ // 選択セルで枠を固定, as Excel's 「ウィンドウ枠の固定」 (measured in desktop Excel 16.0): the rows from the top row in view down
+ // to the active cell's row and the columns from the left column in view to the active cell's column stay; the rows and
+ // columns scrolled out above and left of them are not seen while frozen (Excel's top pane cannot be scrolled), and the
+ // scrolling part starts at the active cell. An active cell above (left of) the view freezes from row 1 (column A), as
+ // Excel does. Frozen panes too high (wide) to leave the active cell in view start lower (further right). With no row
+ // above and no column left of the active cell in view Excel splits the window in its middle; a browser window's middle
+ // is no line of the table, so nothing is frozen and the status bar says what to choose. A merged cell may lie across
+ // the line (Excel allows it).
+ function freezePanes(){if(commit()===false)return;const s=sheet(),k=zoomFactor(),[ar,ac]=active,old=freezeOf(s);
+   const first=(y,size,n)=>{let i=0;for(;i<n-1&&y>=size(i)/2;i++)y-=size(i);return i;},hRow=r=>C.height(s,r),wCol=c=>C.width(s,c);
+   let T=old.rows?old.top:first(viewport.scrollTop/k,hRow,s.rows),L=old.cols?old.left:first(viewport.scrollLeft/k,wCol,s.cols);if(ar<T)T=0;if(ac<L)L=0;
+   const roomY=viewport.clientHeight/k-24,roomX=viewport.clientWidth/k-42;let h=0,w=0;for(let r=T;r<=ar;r++)h+=hRow(r);while(T<ar&&h>roomY){h-=hRow(T);T++;}for(let c=L;c<=ac;c++)w+=wCol(c);while(L<ac&&w>roomX){w-=wCol(L);L++;}
+   if(ar===T&&ac===L){say('固定する行も列もありません。固定したい行の下、列の右のセルを選んでから「選択セルで枠を固定」を押してください');focusGrid();return;}
+   if(!transaction(()=>{const f={rows:ar>T?ar:0,cols:ac>L?ac:0};if(f.rows&&T)f.topRow=T;if(f.cols&&L)f.leftCol=L;sheet().freeze=f;}))return;
+   const z=freezeOf(sheet());if(z.rows)viewport.scrollTop=z.offY*k;if(z.cols)viewport.scrollLeft=z.offX*k;say('準備完了');focusGrid();}
+ // リンク, as Excel's ハイパーリンクの挿入 (Ctrl+K): every cell of the selection gets the link (a merged cell once), and the
+ // active cell, when empty, shows the address (measured: Hyperlinks.Add on F1:F3 links the three and writes the address
+ // in F1). An empty answer takes the links away and leaves the text.
+ async function linkCells(){if(commit()===false)return;if(chosen.length){say('図形や画像を選んでいる間は、セルの操作はできません');return;}const s=sheet(),q={...selected},[ar,ac]=active;
+   const v=await message('リンクの挿入','リンク先のアドレスを入力してください（https://…、example.com、mailto:…）。空欄にすると、選んだセルのリンクを外します。',{input:C.get(s,ar,ac).link||''});if(v===null)return;
+   const url=v.trim()===''?'':linkAddress(v.trim());if(url===null){error(Error('リンク先のアドレスとして使えません。https:// や http:// で始まるアドレス、example.com のようなアドレス、mailto: で始まるメールアドレスを入力してください。'));return;}
+   transaction(()=>C.each(q,(r,c)=>{const m=C.mergeAt(s,r,c);if(m&&(m.r1!==r||m.c1!==c))return;const a=C.addr(r,c),cell=C.clone(C.get(s,r,c));if(url){cell.link=url;if(r===ar&&c===ac&&cell.t==='s'&&cell.v==='')cell.v=url;}else delete cell.link;if(cell.t==='s'&&cell.v===''&&!cell.s&&!cell.link)delete s.cells[a];else s.cells[a]=cell;}));focusGrid();}
+ // An address typed for a link, taken as Excel's dialog takes it: http(s):// and mailto: as typed, a mail address with
+ // mailto:, and a web address without its scheme with http:// (example.com is http://example.com/). null: an address a
+ // link may not have here (javascript:, file: ...).
+ function linkAddress(v){if(/^(https?:\/\/|mailto:)\S+$/i.test(v))return v;if(/^[^\s@:/]+@[^\s@:/]+\.[^\s@:/]+$/.test(v))return 'mailto:'+v;if(/^[^\s:/?#@]+\.[^\s:/?#@]+(?:[/?#]\S*)?$/.test(v))return 'http://'+v+(/[/?#]/.test(v)?'':'/');return null;}
+ // A cell with a link is drawn in Excel's Hyperlink style, blue (unless the cell has a colour of its own) and underlined;
+ // the stored format is not changed.
+ function linkLook(td,cell,st){if(cell.s?.color===undefined)td.style.color='#0563c1';td.style.textDecoration=st.strike?'underline line-through':'underline';}
+ // Whether the pointer of e is over the letters of the cell's text (not the empty part of the cell).
+ function overLinkText(td,e){const span=td.querySelector('.cell-text');if(!span?.textContent)return false;const range=document.createRange();range.selectNodeContents(span);return [...range.getClientRects()].some(r=>e.clientX>=r.left&&e.clientX<=r.right&&e.clientY>=r.top&&e.clientY<=r.bottom);}
+ // Excel follows a link on a click on its text and selects the cell when the button is held down: after LINK_HOLD ms, or
+ // once the pointer moves away (a drag then selects as usual). Over the text the pointer is a hand.
+ const LINK_HOLD=1000;let linkPress=null,linkHover=null;const linkCursor=document.createElement('style');document.head.append(linkCursor);
+ function pressLink(open){const lp=linkPress;if(!lp)return;clearTimeout(lp.timer);linkPress=null;if(open){window.open(lp.url,'_blank','noopener,noreferrer');say('リンク先を開きました: '+lp.url);return;}select(lp.p,lp.p);drag={anchor:[...anchor],kind:'cells'};}
+ grid.addEventListener('pointermove',e=>{const td=e.buttons?null:e.target.closest('td[data-link]'),over=td&&overLinkText(td,e)?td.id:null;if(over!==linkHover){linkHover=over;linkCursor.textContent=over?'#grid #'+CSS.escape(over)+'{cursor:pointer}':'';}});
+ // Ctrl++ / Ctrl+- and the cells' 挿入... / 削除...: whole rows selected insert or delete rows, whole columns columns; for a
+ // range of cells Excel asks which, as here (rows or columns: the page does not shift cells).
+ async function insertOrDelete(remove){if(commit()===false)return;const s=sheet(),q=selected,axis=q.c1===0&&q.c2===s.cols-1?'row':q.r1===0&&q.r2===s.rows-1?'col':await askChoice(remove?'削除':'挿入',[['row','行全体'],['col','列全体']]);if(axis)await structural(axis,remove);}
+ // A dialog with choices, as Excel's 挿入 / 削除 of cells. Resolves to the value chosen, or null.
+ function askChoice(title,options){let dlg=$('choice-dialog');if(!dlg){dlg=document.createElement('dialog');dlg.id='choice-dialog';dlg.innerHTML='<form method="dialog"><h2></h2><fieldset style="border:0;margin:8px 0 12px;padding:0;display:flex;flex-direction:column;gap:6px"></fieldset><div class="dialog-actions"><button value="cancel">キャンセル</button><button value="ok" class="primary">OK</button></div></form>';document.body.append(dlg);}
+   dlg.querySelector('h2').textContent=title;const set=dlg.querySelector('fieldset');set.replaceChildren(...options.map(([v,label],i)=>{const l=document.createElement('label'),input=document.createElement('input');input.type='radio';input.name='choice';input.value=v;input.checked=i===0;l.append(input,' '+label);return l;}));
+   dlg.returnValue='';dlg.showModal();set.querySelector('input:checked')?.focus();return closed(dlg).then(()=>dlg.returnValue==='ok'?set.querySelector('input:checked')?.value??null:null);}
+ // クリア of Excel (measured in desktop Excel 16.0): すべてクリア takes the values, the formats and the links away, 書式のクリア the
+ // formats (values and links stay); both take the merged cells in the selection apart, as Excel's Clear and ClearFormats
+ // do. 数式と値のクリア is Delete (clear).
+ function clearKind(kind){if(commit()===false)return false;if(C.splitsMerge(sheet(),selected)){error(Error(MERGE_PART));return false;}const q={...selected};
+   transaction(()=>{const s=sheet();s.merges=s.merges.filter(m=>!C.overlap(m,q));C.each(q,(r,c)=>{const a=C.addr(r,c),cell=s.cells[a];if(!cell)return;if(kind==='all'||cell.t==='s'&&cell.v===''&&!cell.link)delete s.cells[a];else{const keep={...cell};delete keep.s;s.cells[a]=keep;}});});focusGrid();return true;}
  function payload(){commit();return C.clipboard(book,sheet(),selected);}
  async function writeClipboard(p){
    try{await navigator.clipboard.write([new ClipboardItem({'text/html':new Blob([p.html],{type:'text/html'}),'text/plain':new Blob([p.text],{type:'text/plain'})})]);return true;}catch(_){
@@ -168,8 +434,21 @@
      document.addEventListener('copy',handler,{capture:true,once:true});const ok=document.execCommand('copy');document.removeEventListener('copy',handler,true);if(ok&&done)return true;throw Error('ブラウザーが書式付きコピーを許可しませんでした。シートをクリックしてCtrl+Cを使ってください。');
    }
  }
- async function copy(){const p=payload();try{await writeClipboard(p);clipboardLocal=p;$('selection').classList.add('copying');say('選択範囲をコピーしました。Excelで左上のセルを選んでCtrl+V。');}catch(e){error(e);}focusGrid();}
- async function copyMarkdown(){commit();const md=C.markdown(book,sheet(),selected);if(md.empty){say('選択範囲に値がありません');focusGrid();return;}try{await writeText(md.text);$('selection').classList.remove('copying');say('選択範囲を Markdown の表としてコピーしました（'+md.rows+'行 × '+md.cols+'列、1行目が見出し）');}catch(e){error(e);}focusGrid();}
+ // Excel's copy mode: the range copied (or cut) keeps a moving dashed border, while the selection keeps its own, until
+ // Esc, an edit, another command or a new copy ends it. A cut takes nothing away until it is pasted, and that paste
+ // moves the cells (moveCells); Enter pastes into the selection once and ends the mode. Once a cut has been pasted or
+ // given up, the same block on the clipboard pastes nothing (spent), as Excel's clipboard is then empty.
+ let marquee=null,spent=null;const copyFrame=document.createElement('div');copyFrame.id='copy-frame';copyFrame.hidden=true;$('sheet-surface').append(copyFrame);
+ const COPIED='選択範囲をコピーしました。Excelで左上のセルを選んでCtrl+V。',CUT='切り取りました。移動先を選んで Enter か Ctrl+V を押すと移動します（Esc で取り消し）。';
+ function paintMarquee(){const on=!!marquee&&marquee.sheet===book.activeSheet;copyFrame.hidden=!on;if(on)positionRect(copyFrame,marquee.q);}
+ function startMarquee(kind,p){marquee={kind,sheet:book.activeSheet,q:{...selected},p};spent=null;paintMarquee();say(kind==='cut'?CUT:COPIED);}
+ function endMarquee(){if(!marquee)return;if(marquee.kind==='cut')spent=marquee;marquee=null;paintMarquee();}
+ // Whether pasted data is the block of copy mode m (the clipboard HTML says where it was copied from).
+ const fromBlock=(data,m)=>!!m&&!!data.source&&data.source.book===book.id&&data.source.sheet===m.sheet&&data.source.r===m.q.r1&&data.source.c===m.q.c1&&data.rows===m.q.r2-m.q.r1+1&&data.cols===m.q.c2-m.q.c1+1;
+ async function copy(){const p=payload();try{await writeClipboard(p);startMarquee('copy',p);}catch(e){error(e);}focusGrid();}
+ // 切り取り (Ctrl+X): a range that holds only part of a merged cell cannot be cut (Excel's message).
+ async function cut(){if(commit()===false)return;if(C.splitsMerge(sheet(),selected)){error(Error(MERGE_PART));return;}const p=payload();try{await writeClipboard(p);startMarquee('cut',p);}catch(e){error(e);}focusGrid();}
+ async function copyMarkdown(){commit();const md=C.markdown(book,sheet(),selected);if(md.empty){say('選択範囲に値がありません');focusGrid();return;}try{await writeText(md.text);endMarquee();say('選択範囲を Markdown の表としてコピーしました（'+md.rows+'行 × '+md.cols+'列、1行目が見出し）');}catch(e){error(e);}focusGrid();}
  async function writeText(text){try{await navigator.clipboard.writeText(text);}catch(_){let done=false;const handler=e=>{if(e.clipboardData){e.clipboardData.setData('text/plain',text);e.preventDefault();done=true;}};document.addEventListener('copy',handler,{capture:true,once:true});const ok=document.execCommand('copy');document.removeEventListener('copy',handler,true);if(!ok||!done)throw Error('ブラウザーがコピーを許可しませんでした。もう一度お試しください。');}}
  // Reads HTML from Excel (class-based <style> rules and inline Excel-dialect CSS), web pages and this template.
  // The imported document is never attached to the live page: only text, x:* attributes, links and styles are read.
@@ -183,7 +462,8 @@
    const textOf=td=>{let out='';const walk=n=>{for(const ch of n.childNodes){if(ch.nodeType===3)out+=ch.data.replace(/[\t\r\n ]+/g,' ');else if(ch.nodeType===1){const tag=ch.tagName.toLowerCase();if(tag==='br')out+='\n';else if(['script','style','iframe','object','template','noscript'].includes(tag))continue;else if(tag==='span'&&/mso-spacerun\s*:\s*yes/i.test(ch.getAttribute('style')||''))out+=ch.textContent.replace(/[\t\r\n]/g,'').replace(/ /g,'\u0001');else walk(ch);}}};walk(td);return out.split('\n').map(l=>l.replace(/^ +| +$/g,'')).join('\n').replace(/\u0001/g,' ').replace(/\u00a0/g,' ');};
    const data={version:1,rows:0,cols:0,cells:{},merges:[]},occupied=new Set();let r=0,formulas=false;
    for(const row of table.rows){let c=0;for(const td of row.cells){while(occupied.has(C.addr(r,c)))c++;const decls=declsOf(td),overflow=/colspan/i.test(decls['mso-ignore']||''),rs=Math.max(1,td.rowSpan),cs=Math.max(1,td.colSpan);if(r+rs>500||c+cs>100)throw Error('貼り付けは500行 / 100列までです');
-       const st=C.styleFromDecls(decls);if(wraps(td,'b,strong'))st.bold=true;if(wraps(td,'i,em'))st.italic=true;if(wraps(td,'u'))st.underline=true;if(wraps(td,'s,strike,del'))st.strike=true;
+       // A header cell of a web table (<th>) is bold, as the browser draws it and Excel pastes it, unless its style says otherwise.
+       const st=C.styleFromDecls(decls);if(td.tagName==='TH'&&st.bold===undefined)st.bold=true;if(wraps(td,'b,strong'))st.bold=true;if(wraps(td,'i,em'))st.italic=true;if(wraps(td,'u'))st.underline=true;if(wraps(td,'s,strike,del'))st.strike=true;
        const raw=textOf(td),text=raw==='　'&&td.getAttribute('x:str')===null?'':raw,xnum=td.getAttribute('x:num'),xstr=td.getAttribute('x:str'),xbool=td.getAttribute('x:bool'),xfmla=td.getAttribute('x:fmla');let cell;
        if(xnum!==null&&xnum.trim()!==''&&Number.isFinite(+xnum))cell={t:'n',v:+xnum};
        else if(xbool!==null&&/^(true|false)$/i.test(xbool))cell={t:'b',v:/^true$/i.test(xbool)};
@@ -191,50 +471,107 @@
        else if(st.numFmt==='@')cell={t:'s',v:text};
        else{const n=st.numFmt&&st.numFmt!=='General'?C.valueFromDisplay(text,st.numFmt):null;cell=n!==null?{t:'n',v:n}:C.infer(text);if(cell.t==='f'||text.startsWith("'"))cell={t:'s',v:text};}
        if(xfmla&&xfmla.startsWith('=')){cell={t:'f',f:xfmla};formulas=true;}
-       cell.s=st;const link=td.querySelector('a[href]')?.getAttribute('href');if(/^https?:\/\//i.test(link||''))cell.link=link;data.cells[C.addr(r,c)]=cell;
+       // The format a typed value brings (12% 0%, 1,200 #,##0, a date) stays unless the source states one.
+       cell.s={...cell.s,...st};const link=td.querySelector('a[href]')?.getAttribute('href');if(/^(https?:\/\/|mailto:)/i.test(link||''))cell.link=link;data.cells[C.addr(r,c)]=cell;
        if((rs>1||cs>1)&&!overflow){const m={r1:r,c1:c,r2:r+rs-1,c2:c+cs-1};data.merges.push(m);C.each(m,(rr,cc)=>occupied.add(C.addr(rr,cc)));}
        data.rows=Math.max(data.rows,r+rs);c+=cs;data.cols=Math.max(data.cols,c);
      }r++;}
    if(formulas)data.source={book:'clipboard',sheet:'',r:0,c:0};
    return data;
  }
- function pastePayload(html,text){commit();let data;try{data=html?importHTML(html):null;if(!data){const rows=C.parseTSV(text),cols=Math.max(...rows.map(r=>r.length));data={version:1,rows:rows.length,cols,cells:{},merges:[]};rows.forEach((row,r)=>row.forEach((v,c)=>{data.cells[C.addr(r,c)]=C.infer(v);}));}
-     if(data.rows===1&&data.cols===1&&(selected.r1!==selected.r2||selected.c1!==selected.c2)&&!sheet().merges.some(m=>C.overlap(m,selected))){const one=data.cells.A1;transaction(()=>C.each(selected,(r,c)=>{const cell=C.clone(one);if(cell.t==='f'&&data.source)cell.f=C.shiftFormula(cell.f,r-data.source.r,c-data.source.c);sheet().cells[C.addr(r,c)]=cell;}));}
-     else transaction(()=>{selected=C.paste(sheet(),data,selected.r1,selected.c1);active=[selected.r1,selected.c1];anchor=[...active];});
-     say(data.source?'貼り付けました':'貼り付けました。Excelなど外部からの値は、コピー元に表示されていた値になります。');focusGrid();
-   }catch(e){error(e);}
+ // Pastes data at the selection as Excel does (measured with Range.Copy): a block whose rows (columns) go a whole number
+ // of times into the selection's is repeated over it, merges too (a merged cell selected alone counts as one cell); one
+ // cell fills the whole selection, and a merged cell keeps its merge, with the value in its top left. The pasted cells
+ // are then selected. The block of a cut is moved there instead (moveCells). Returns whether it pasted.
+ function pastePayload(html,text){commit();let data;try{data=html?importHTML(html):null;if(!data){const rows=C.parseTSV(text),cols=Math.max(...rows.map(r=>r.length));data={version:1,rows:rows.length,cols,cells:{},merges:[]};rows.forEach((row,r)=>row.forEach((v,c)=>{data.cells[C.addr(r,c)]=C.infer(v);}));}}catch(e){error(e);return false;}
+   const s=sheet(),q={...selected};
+   if(marquee?.kind==='cut'&&fromBlock(data,marquee)){const m=marquee,from=book.sheets.find(x=>x.id===m.sheet),note=from&&from!==s&&refersInto(from,m.q)?'。別のシートへの移動なので、シートをまたぐ数式の参照は書き換えていません（このページの数式は、ほかのシートを参照できません）':'';
+     const ok=!!from&&transaction(()=>{const d=moveCells(from,m.q,s,q.r1,q.c1);selected=d;active=[d.r1,d.c1];anchor=[...active];extent=[d.r2,d.c2];});if(ok)say('移動しました'+note);focusGrid();return ok;}
+   if(!marquee&&fromBlock(data,spent)){say('切り取りは終わっています。貼り付けるには、もう一度切り取るかコピーしてください。');focusGrid();return false;}
+   const keepMarquee=fromBlock(data,marquee),single=C.same(q,C.expanded(s,C.rect([q.r1,q.c1])));let ok;
+   if(data.rows===1&&data.cols===1){const one=data.cells.A1||{t:'s',v:''};ok=transaction(()=>{if(C.splitsMerge(s,q))throw Error(MERGE_PART);C.each(q,(r,c)=>{const m=C.mergeAt(s,r,c),a=C.addr(r,c);if(m&&(m.r1!==r||m.c1!==c)){if(one.s)s.cells[a]={t:'s',v:'',s:C.clone(one.s)};else delete s.cells[a];return;}const cell=C.clone(one);if(cell.t==='f'&&data.source)cell.f=C.shiftFormula(cell.f,r-data.source.r,c-data.source.c);s.cells[a]=cell;});},{keepMarquee});}
+   else{const h=q.r2-q.r1+1,w=q.c2-q.c1+1,nr=single||h%data.rows?1:h/data.rows,nc=single||w%data.cols?1:w/data.cols,area={r1:q.r1,c1:q.c1,r2:q.r1+nr*data.rows-1,c2:q.c1+nc*data.cols-1};
+     ok=transaction(()=>{room(s,area);if(C.splitsMerge(s,area))throw Error(MERGE_PART);s.merges=s.merges.filter(m=>!C.overlap(m,area));for(let i=0;i<nr;i++)for(let j=0;j<nc;j++)C.paste(s,data,area.r1+i*data.rows,area.c1+j*data.cols);selected=area;active=[area.r1,area.c1];anchor=[...active];extent=[area.r2,area.c2];},{keepMarquee});}
+   if(ok)say(data.source?'貼り付けました':'貼り付けました。Excelなど外部からの値は、コピー元に表示されていた値になります。');focusGrid();return ok;
  }
+ // A paste or a move that runs past the sheet's last row or column makes the sheet larger (Excel's sheet has far more
+ // rows and columns than any table), as far as this page's sheets go.
+ function room(s,q){if(q.r2>=500||q.c2>=100)throw Error('貼り付け先がシートの上限（500行 × 100列）を超えます');s.rows=Math.max(s.rows,q.r2+1);s.cols=Math.max(s.cols,q.c2+1);}
+ // Excel's move of cells (a cut and its paste, or a drag of the selection's border): the cells of q on sheet `from` go,
+ // with their values, formats and merges, to the block at r,c of sheet `to`, and q is left empty, without formats too
+ // (measured). Formulas that refer to the moved cells follow them, the moved formulas keep their references, and those
+ // to the cells written over become #REF! (core.js movedFormula); shapes and pictures bound to cells follow the same
+ // way. A block that would split a merged cell is refused. Returns the block written.
+ function moveCells(from,q,to,r,c){const d={r1:r,c1:c,r2:r+q.r2-q.r1,c2:c+q.c2-q.c1},move={from:from.name,to:to.name,q,dr:r-q.r1,dc:c-q.c1},whole=(m,a)=>C.within(m.r1,m.c1,a)&&C.within(m.r2,m.c2,a);
+   if(from===to&&C.same(d,q))return d;room(to,d);
+   const moving=from.merges.filter(m=>whole(m,q));if((from===to?to.merges.filter(m=>!whole(m,q)):to.merges).some(m=>C.overlap(m,d)&&!whole(m,d)))throw Error(MERGE_PART);
+   const cells=[];C.each(q,(rr,cc)=>{const cell=from.cells[C.addr(rr,cc)];if(cell)cells.push([rr+move.dr,cc+move.dc,C.clone(cell)]);});
+   for(const [,,cell] of cells)if(cell.t==='f')cell.f=C.movedFormula(cell.f,from.name,move,true);
+   for(const x of book.sheets){for(const cell of Object.values(x.cells))if(cell.t==='f')cell.f=C.movedFormula(cell.f,x.name,move);
+     const at=ref=>ref==='#REF!'?ref:C.movedFormula('='+ref,x.name,move).slice(1);C.eachDrawing(x,p=>{if(p.textLink!==undefined)p.textLink=at(p.textLink);for(const k of Object.keys(p.bind||{}))p.bind[k]=at(p.bind[k]);});}
+   C.each(q,(rr,cc)=>{delete from.cells[C.addr(rr,cc)];});from.merges=from.merges.filter(m=>!whole(m,q));
+   to.merges=to.merges.filter(m=>!C.overlap(m,d));C.each(d,(rr,cc)=>{delete to.cells[C.addr(rr,cc)];});
+   for(const [rr,cc,cell] of cells)to.cells[C.addr(rr,cc)]=cell;for(const m of moving)to.merges.push({r1:m.r1+move.dr,c1:m.c1+move.dc,r2:m.r2+move.dr,c2:m.c2+move.dc});
+   return d;}
+ // Whether a formula on sheet s, or a moved one, would need a reference to another sheet after the cells of q moved away.
+ function refersInto(s,q){return Object.entries(s.cells).some(([a,cell])=>{if(cell.t!=='f')return false;if(C.within(...C.coord(a),q))return true;let hit=false;C.mapRanges(cell.f,ref=>{if((ref.sheet===undefined||ref.sheet.toLowerCase()===s.name.toLowerCase())&&C.within(ref.r1,ref.c1,q)&&C.within(ref.r2,ref.c2,q))hit=true;});return hit;});}
  async function pasteButton(){let html='',text='',image=null;try{const items=await navigator.clipboard.read();for(const item of items){if(item.types.includes('text/html'))html=await(await item.getType('text/html')).text();if(item.types.includes('text/plain'))text=await(await item.getType('text/plain')).text();const t=item.types.find(t=>PICTURE_TYPE.test(t));if(t&&!image)image=await item.getType(t);}if(!html&&!text&&!image)throw Error('貼り付ける内容がありません');}catch(_){say('貼り付け先を選んでCtrl+Vを押してください。ブラウザーの読み取り許可が必要です。');focusGrid();return;}if(image&&isPictureOnly(html,text)){pasteImage(image);return;}if(chosen.length)unpick();pastePayload(html,text);}
  // Shift+arrow (extend) moves the edge of the selection by one cell, as in Excel. While the moving end is in the rows or
  // columns a merged cell has widened the selection to, one step leaves the selection as it is; the end then goes on until
  // the selection changes or it reaches the sheet's edge (a step past the edge, as PageDown or PageUp near it takes, stops
  // at the edge), so a press never stops at the hidden cells of a merged cell.
- function move(dr,dc,extend=false){commit();const s=sheet(),start=extend?extent:active,m=C.mergeAt(s,...start);let dest=[start[0]+dr,start[1]+dc];if(m&&!extend){if(dr>0)dest[0]=m.r2+1;if(dc>0)dest[1]=m.c2+1;}if(extend){const edge=([r,c])=>[Math.max(0,Math.min(s.rows-1,r)),Math.max(0,Math.min(s.cols-1,c))];dest=edge(dest);for(let next=edge([dest[0]+dr,dest[1]+dc]);(next[0]!==dest[0]||next[1]!==dest[1])&&C.same(C.selectionArea(s,C.rect(anchor,dest)),selected);next=edge([dest[0]+dr,dest[1]+dc]))dest=next;}select(extend?anchor:dest,dest,{scroll:true});}
- function advance(key,reverse=false){commit();const q=selected,m=C.mergeAt(sheet(),...active);if((q.r1!==q.r2||q.c1!==q.c2)&&!(m&&C.same(m,q))){let [r,c]=active;const step=reverse?-1:1;for(let i=0;i<(q.r2-q.r1+1)*(q.c2-q.c1+1);i++){if(key==='Enter'){r+=step;if(r>q.r2){r=q.r1;c++;}if(r<q.r1){r=q.r2;c--;}if(c>q.c2)c=q.c1;if(c<q.c1)c=q.c2;}else{c+=step;if(c>q.c2){c=q.c1;r++;}if(c<q.c1){c=q.c2;r--;}if(r>q.r2)r=q.r1;if(r<q.r1)r=q.r2;}const merge=C.mergeAt(sheet(),r,c);if(!merge||merge.r1===r&&merge.c1===c)break;}active=[r,c];paintSelection();reveal(r,c);focusGrid();return;}move(key==='Enter'?(reverse?-1:1):0,key==='Tab'?(reverse?-1:1):0);}
- function keydown(e){if(composing||e.isComposing)return;const cmd=e.ctrlKey||e.metaKey;
+ function move(dr,dc,extend=false){if(commit()===false)return;const s=sheet(),start=extend?extent:active,m=C.mergeAt(s,...start);let dest=[start[0]+dr,start[1]+dc];if(m&&!extend){if(dr>0)dest[0]=m.r2+1;if(dc>0)dest[1]=m.c2+1;}if(extend){const edge=([r,c])=>[Math.max(0,Math.min(s.rows-1,r)),Math.max(0,Math.min(s.cols-1,c))];dest=edge(dest);for(let next=edge([dest[0]+dr,dest[1]+dc]);(next[0]!==dest[0]||next[1]!==dest[1])&&C.same(C.selectionArea(s,C.rect(anchor,dest)),selected);next=edge([dest[0]+dr,dest[1]+dc]))dest=next;}select(extend?anchor:dest,dest,{scroll:true});}
+ // Tab moves along a row; the Enter that ends the run of Tabs goes to the next row below the cell where it began, as in
+ // Excel (entering a table row by row).
+ function advance(key,reverse=false){if(commit()===false)return;const q=selected,m=C.mergeAt(sheet(),...active);if((q.r1!==q.r2||q.c1!==q.c2)&&!(m&&C.same(m,q))){let [r,c]=active;const step=reverse?-1:1;for(let i=0;i<(q.r2-q.r1+1)*(q.c2-q.c1+1);i++){if(key==='Enter'){r+=step;if(r>q.r2){r=q.r1;c++;}if(r<q.r1){r=q.r2;c--;}if(c>q.c2)c=q.c1;if(c<q.c1)c=q.c2;}else{c+=step;if(c>q.c2){c=q.c1;r++;}if(c<q.c1){c=q.c2;r--;}if(r>q.r2)r=q.r1;if(r<q.r1)r=q.r2;}const merge=C.mergeAt(sheet(),r,c);if(!merge||merge.r1===r&&merge.c1===c)break;}active=[r,c];paintSelection();reveal(r,c);focusGrid();return;}if(key==='Tab'){if(tabStart===null)tabStart=active[1];keepTab=true;try{move(0,reverse?-1:1);}finally{keepTab=false;}return;}
+   if(key==='Enter'&&!reverse&&tabStart!==null){const c=tabStart,mm=C.mergeAt(sheet(),...active),r=Math.min(sheet().rows-1,(mm?mm.r2:active[0])+1);tabStart=null;select([r,c],[r,c],{scroll:true});return;}
+   move(key==='Enter'?(reverse?-1:1):0,0);}
+ const ARROWS={ArrowUp:[-1,0],ArrowDown:[1,0],ArrowLeft:[0,-1],ArrowRight:[0,1]};
+ function keydown(e){if(composing||e.isComposing)return;const cmd=e.ctrlKey||e.metaKey;if(e.altKey&&!cmd&&(e.key==='ArrowLeft'||e.key==='ArrowRight')){e.preventDefault();return;}
+   if(cmd&&e.altKey&&e.key==='5'&&!editing){e.preventDefault();const first=C.drawings(sheet())[0];if(first)choose([first.id]);return;}
     if(chosen.length){shapeKeydown(e);return;}if(drawingItem&&e.key==='Escape'){e.preventDefault();endDrawing();say('図形の挿入を取り消しました');return;}
-   if(editing){if(e.key==='Escape'){e.preventDefault();commit(true);focusGrid();}else if(e.key==='Enter'&&e.altKey){e.preventDefault();editor.setRangeText('\n',editor.selectionStart,editor.selectionEnd,'end');lineBreakTyped=true;$('formula').value=editor.value;fitEditor();}else if(e.key==='Enter'||e.key==='Tab'){e.preventDefault();advance(e.key,e.shiftKey);}return;}
+   if(editing){if(e.key==='Escape'){e.preventDefault();commit(true);focusGrid();}else if(e.key==='Enter'&&e.altKey){e.preventDefault();editor.setRangeText('\n',editor.selectionStart,editor.selectionEnd,'end');lineBreakTyped=true;point=null;hidePoint();$('formula').value=editor.value;fitEditor();}else if(e.key==='Enter'&&cmd){e.preventDefault();fillEntry();}else if(e.key==='Enter'||e.key==='Tab'){e.preventDefault();advance(e.key,e.shiftKey);}
+     else if(e.key==='F2'&&!cmd&&!e.altKey){e.preventDefault();editMode=editMode==='edit'?'enter':'edit';point=null;hidePoint();say(editMode==='edit'?'編集':'入力');}else if(e.key==='F4'&&!cmd&&!e.altKey&&!e.shiftKey){e.preventDefault();cycleRef(editor);}
+     else if(ARROWS[e.key]&&!e.altKey){if(pointKey(editor,e,ARROWS[e.key]))e.preventDefault();else if(editMode==='enter'){e.preventDefault();if(commit()!==false)keydown(e);}}
+     else if(cmd&&!e.altKey&&(e.key===';'||e.key===':')){e.preventDefault();editor.setRangeText(nowText(e.key===':'),editor.selectionStart,editor.selectionEnd,'end');$('formula').value=editor.value;fitEditor();}return;}
    if(cmd&&['c','v','x'].includes(e.key.toLowerCase()))return;
-   if(cmd){const k=e.key.toLowerCase();if(['z','y','b','i','u','a','s','f','h','d','r'].includes(k))e.preventDefault();switch(k){case 'z':undo(e.shiftKey);return;case 'y':undo(true);return;case 'b':format({bold:!stAt(...active).bold});return;case 'i':format({italic:!stAt(...active).italic});return;case 'u':format({underline:!stAt(...active).underline});return;case 'a':{const u=used();select([0,0],C.same(selected,u)?[sheet().rows-1,sheet().cols-1]:[u.r2,u.c2]);return;}case 's':openHandoff();return;case 'f':find(false);return;case 'h':find(true);return;case 'd':fillSelection('down');return;case 'r':fillSelection('right');return;}
+   // Excel's Ctrl+2 / 3 / 4 / 5 (太字・斜体・下線・取り消し線), and Ctrl++ / Ctrl+- (挿入 / 削除).
+   if(cmd&&!e.altKey&&!e.shiftKey&&e.key.length===1&&'2345'.includes(e.key)){e.preventDefault();const k={'2':'bold','3':'italic','4':'underline','5':'strike'}[e.key];format({[k]:!stAt(...active)[k]});return;}
+   if(cmd&&!e.altKey&&(e.key==='+'||e.key==='-'||e.code==='NumpadAdd'||e.code==='NumpadSubtract')){e.preventDefault();insertOrDelete(e.key==='-'||e.code==='NumpadSubtract');return;}
+   if(cmd){const k=e.key.toLowerCase();if(['z','y','b','i','u','a','s','f','h','d','r','k'].includes(k))e.preventDefault();switch(k){case 'k':linkCells();return;case 'z':undo(e.shiftKey);return;case 'y':undo(true);return;case 'b':format({bold:!stAt(...active).bold});return;case 'i':format({italic:!stAt(...active).italic});return;case 'u':format({underline:!stAt(...active).underline});return;case 'a':{const s=sheet(),all=C.rect([0,0],[s.rows-1,s.cols-1]),region=currentRegion(s,active);selectAround(region&&!C.same(selected,region)?region:all);return;}case 's':openHandoff();return;case 'f':find(false);return;case 'h':find(true);return;case 'd':fillSelection('down');return;case 'r':fillSelection('right');return;}
    }
-   const arrows={ArrowUp:[-1,0],ArrowDown:[1,0],ArrowLeft:[0,-1],ArrowRight:[0,1]};if(arrows[e.key]){e.preventDefault();const [dr,dc]=arrows[e.key];if(cmd){const s=sheet();let [r,c]=active;const nonempty=(rr,cc)=>C.raw(C.get(s,rr,cc))!=='';const nr=r+dr,nc=c+dc,filled=nr>=0&&nc>=0&&nr<s.rows&&nc<s.cols&&nonempty(r,c)&&nonempty(nr,nc);while(r+dr>=0&&c+dc>=0&&r+dr<s.rows&&c+dc<s.cols){if(filled&&!nonempty(r+dr,c+dc))break;r+=dr;c+=dc;if(!filled&&nonempty(r,c))break;}select(e.shiftKey?anchor:[r,c],[r,c],{scroll:true});}else move(dr,dc,e.shiftKey);return;}
+   // Ctrl+Shift+arrow moves the selection's far edge (not the active cell) to the next edge of the data, on that axis
+   // only, as in Excel: B2:B6 and Ctrl+Shift+→ give the table's B2:E6.
+   if(ARROWS[e.key]){e.preventDefault();const [dr,dc]=ARROWS[e.key];if(cmd){if(e.shiftKey){const [r,c]=edgeFrom([dr?extent[0]:active[0],dc?extent[1]:active[1]],dr,dc),to=[dr?r:extent[0],dc?c:extent[1]],keep=[...active];select(anchor,to,{scroll:true});active=keep;paintSelection();}else{const p=edgeFrom(active,dr,dc);select(p,p,{scroll:true});}}else move(dr,dc,e.shiftKey);return;}
+   // Ctrl+Space selects the selection's columns, Shift+Space its rows, Ctrl+Shift+Space the whole sheet.
+   if(e.key===' '&&(cmd||e.shiftKey)&&!e.altKey){e.preventDefault();const s=sheet(),q=selected;selectAround(cmd&&e.shiftKey?C.rect([0,0],[s.rows-1,s.cols-1]):cmd?{r1:0,c1:q.c1,r2:s.rows-1,c2:q.c2}:{r1:q.r1,c1:0,r2:q.r2,c2:s.cols-1});return;}
+   if(e.altKey&&!cmd&&e.key==='='){e.preventDefault();sum();return;}
+   if(cmd&&!e.altKey&&(e.key===';'||e.key===':')){e.preventDefault();begin(nowText(e.key===':'),false,'enter');return;}
    if(e.key==='Enter'&&e.altKey){e.preventDefault();say('セル内の改行は、F2 かダブルクリックで編集を始めてから Alt+Enter');return;}
+   // In copy mode Enter pastes into the selection, once: the mode ends and the active cell stays (Excel).
+   if(e.key==='Enter'&&marquee&&!e.shiftKey&&!cmd){e.preventDefault();const m=marquee;if(pastePayload(m.p.html,m.p.text))endMarquee();return;}
    if(e.key==='Enter'||e.key==='Tab'){e.preventDefault();advance(e.key,e.shiftKey);return;}
    // Shift+F4 is Excel's 「次を検索」 with the find dialog closed: the next cell for the text last looked for.
    if(e.key==='F4'&&e.shiftKey&&!cmd&&!e.altKey){e.preventDefault();findNextCell(false);return;}
-   if(e.key==='F2'){e.preventDefault();begin();return;}if(e.key==='Delete'||e.key==='Backspace'){e.preventDefault();if(clear()&&e.key==='Backspace')begin('');return;}
+   if(e.key==='F2'){e.preventDefault();begin();return;}
+   if(e.key==='F9'){e.preventDefault();render();return;} // F9 computes again, as in Excel: NOW, TODAY and RAND change
+   // Delete empties the selection; Backspace starts an entry of nothing in the active cell alone (Esc leaves it as it was).
+   if(e.key==='Delete'){e.preventDefault();clear();return;}if(e.key==='Backspace'){e.preventDefault();begin('',false,'enter');return;}
    // Ctrl+Home goes to A1, or, with frozen panes, to the first cell below and right of them as in Excel (the scrolled
    // part then shows its start). With every row (column) frozen nothing scrolls that way, and it goes to the first row
    // (column) as without frozen panes. Ctrl+Shift+Home still extends to A1.
    if(e.key==='Home'){e.preventDefault();const s=sheet(),fr=s.freeze?.rows||0,fc=s.freeze?.cols||0,p=cmd?(e.shiftKey?[0,0]:[fr<s.rows?fr:0,fc<s.cols?fc:0]):[active[0],0];select(e.shiftKey?anchor:p,p,{scroll:true});return;}if(e.key==='End'&&cmd){e.preventDefault();const u=used(),p=[u.r2,u.c2];select(e.shiftKey?anchor:p,p,{scroll:true});return;}
-   if(e.key==='PageDown'||e.key==='PageUp'){e.preventDefault();move((e.key==='PageDown'?1:-1)*Math.max(1,Math.floor(viewport.clientHeight/(22*(book.view?.zoom??100)/100))-2),0,e.shiftKey);return;}
-   if(e.key==='Escape'){$('selection').classList.remove('copying');$('context-menu').hidden=true;return;}
+   // Ctrl+PageDown / PageUp go to the next / previous sheet as in Excel; Chrome keeps those keys for its own tabs, so
+   // Excel for the web's Ctrl+Alt+PageDown / PageUp do it too. Alt alone pages sideways.
+   if(e.key==='PageDown'||e.key==='PageUp'){e.preventDefault();if(cmd){if(!e.shiftKey)stepSheet(e.key==='PageDown'?1:-1);return;}page(e.key==='PageDown'?1:-1,e.altKey,e.shiftKey);return;}
+   if(e.key==='ContextMenu'||e.key==='F10'&&e.shiftKey&&!cmd&&!e.altKey){e.preventDefault();openSelectionMenu();return;}
+   if(e.key==='Escape'){endMarquee();$('context-menu').hidden=true;return;}
  }
  editor.addEventListener('keydown',keydown);viewport.addEventListener('keydown',e=>{if(e.target===viewport)keydown(e);});
- editor.addEventListener('beforeinput',e=>{if(!editing&&e.inputType.startsWith('insert')){editing=true;placeEditor();editor.style.opacity='1';editor.style.pointerEvents='auto';editor.value='';const st=stAt(...active);editor.style.fontFamily=st.font;editor.style.fontSize=st.size+'pt';}});
- editor.addEventListener('compositionstart',()=>{composing=true;if(!editing){editing=true;placeEditor();editor.style.opacity='1';editor.style.pointerEvents='auto';}});editor.addEventListener('compositionend',()=>{composing=false;});editor.addEventListener('input',()=>{$('formula').value=editor.value;if(editing)fitEditor();});
- document.addEventListener('copy',e=>{if(e.defaultPrevented||editing||formulaEditing||modalOpen()||!['cell-editor','viewport'].includes(document.activeElement?.id))return;const p=payload();e.clipboardData.setData('text/html',p.html);e.clipboardData.setData('text/plain',p.text);e.preventDefault();clipboardLocal=p;$('selection').classList.add('copying');say('選択範囲をコピーしました。Excelで左上のセルを選んでCtrl+V。');});
- document.addEventListener('cut',e=>{if(editing||formulaEditing||modalOpen()||!['cell-editor','viewport'].includes(document.activeElement?.id))return;if(C.splitsMerge(sheet(),selected)){e.preventDefault();error(Error(MERGE_PART));return;}const p=payload();e.clipboardData.setData('text/html',p.html);e.clipboardData.setData('text/plain',p.text);e.preventDefault();clear();say('切り取りました。参照元の数式は自動追従しません。');});
+ editor.addEventListener('beforeinput',e=>{if(!editing&&e.inputType.startsWith('insert'))startEntry(true);});
+ editor.addEventListener('compositionstart',()=>{composing=true;if(!editing)startEntry(false);});editor.addEventListener('compositionend',()=>{composing=false;});editor.addEventListener('input',()=>{point=null;hidePoint();$('formula').value=editor.value;if(editing)fitEditor();});editor.addEventListener('pointerdown',()=>{point=null;hidePoint();});
+ document.addEventListener('copy',e=>{if(e.defaultPrevented||editing||formulaEditing||modalOpen()||!['cell-editor','viewport'].includes(document.activeElement?.id))return;const p=payload();e.clipboardData.setData('text/html',p.html);e.clipboardData.setData('text/plain',p.text);e.preventDefault();startMarquee('copy',p);});
+ document.addEventListener('cut',e=>{if(editing||formulaEditing||modalOpen()||!['cell-editor','viewport'].includes(document.activeElement?.id))return;if(C.splitsMerge(sheet(),selected)){e.preventDefault();error(Error(MERGE_PART));return;}const p=payload();e.clipboardData.setData('text/html',p.html);e.clipboardData.setData('text/plain',p.text);e.preventDefault();startMarquee('cut',p);});
  document.addEventListener('paste',e=>{if(editing||formulaEditing||modalOpen()||!['cell-editor','viewport'].includes(document.activeElement?.id))return;e.preventDefault();const html=e.clipboardData.getData('text/html'),text=e.clipboardData.getData('text/plain'),image=[...e.clipboardData.files].find(f=>PICTURE_TYPE.test(f.type));if(image&&isPictureOnly(html,text)){pasteImage(image);return;}pastePayload(html,text);});
  // A shape's text link typed in the formula bar (Excel's way: = and then a click on the cell): a click on a cell right
  // after the = puts the cell's address there ($H$10) and keeps the shape chosen; any other click first ends the typing,
@@ -243,23 +580,43 @@
    if(!m)return false;const r=+td.dataset.r,c=+td.dataset.c,ref='$'+C.colName(c)+'$'+(r+1),start=at-(m[1]?.length||0);f.setRangeText(ref,start,at,'end');e.preventDefault();return true;}
  grid.addEventListener('pointerdown',e=>{
    if(drawingItem){if(e.button===0&&e.target.closest('td')){startDraw(e);return;}endDrawing();}
-   if(pointLink(e))return;if(formulaEditing==='shape')commit();
+   if(pointLink(e)||pointCell(e))return;if(formulaEditing==='shape')commit();
    if(chosen.length){if(shapeTyping)finishTyping();chosen=[];renderPictures();say('準備完了');}
    if(objectSelect&&e.button===0&&e.target.closest('td')){e.preventDefault();commit();const pp=panePoint(e);shapeDrag={kind:'marquee',start:pp,now:pp,pane:pp.pane,moved:false};return;}
-   if(e.button!==0)return;const rs=e.target.closest('[data-resize-row],[data-resize-col]');if(rs){commit();e.preventDefault();const axis=rs.dataset.resizeCol!==undefined?'col':'row',index=+(rs.dataset.resizeCol??rs.dataset.resizeRow),[first,last]=boundarySpan(axis,index);resize={axis,index,first,last,start:axis==='col'?e.clientX:e.clientY,value:axis==='col'?C.width(sheet(),index):C.height(sheet(),index),before:checkpoint()};return;}
+   if(e.button!==0)return;const rs=e.target.closest('[data-resize-row],[data-resize-col]');if(rs){commit();e.preventDefault();const axis=rs.dataset.resizeCol!==undefined?'col':'row',index=+(rs.dataset.resizeCol??rs.dataset.resizeRow),[first,last]=boundarySpan(axis,index);resize={axis,index,first,last,start:axis==='col'?e.clientX:e.clientY,value:axis==='col'?C.width(sheet(),index):C.height(sheet(),index),before:checkpoint()};showSizeTip(e,axis==='col',resize.value);return;}
    const cell=e.target.closest('td'),rh=e.target.closest('[data-row]'),ch=e.target.closest('[data-col]');e.preventDefault();
-   if(cell){const p=[+cell.dataset.r,+cell.dataset.c];if(e.ctrlKey&&cell.dataset.link){window.open(cell.dataset.link,'_blank','noopener,noreferrer');return;}select(e.shiftKey?anchor:p,p);drag={anchor:[...anchor],kind:'cells'};}
+   if(cell){const p=[+cell.dataset.r,+cell.dataset.c];if(e.ctrlKey&&cell.dataset.link){window.open(cell.dataset.link,'_blank','noopener,noreferrer');return;}if(cell.dataset.link&&!e.shiftKey&&!e.altKey&&!e.metaKey&&overLinkText(cell,e)){linkPress={url:cell.dataset.link,p,x:e.clientX,y:e.clientY,timer:setTimeout(()=>pressLink(false),LINK_HOLD)};return;}select(e.shiftKey?anchor:p,p);drag={anchor:[...anchor],kind:'cells'};}
    else if(rh){const r=+rh.dataset.row;select(e.shiftKey?[anchor[0],0]:[r,0],[r,sheet().cols-1]);drag={anchor:[...anchor],kind:'rows'};}
    else if(ch){const c=+ch.dataset.col;select(e.shiftKey?[0,anchor[1]]:[0,c],[sheet().rows-1,c]);drag={anchor:[...anchor],kind:'cols'};}
    else if(e.target.closest('[data-corner]'))select([0,0],[sheet().rows-1,sheet().cols-1]);
  });
- grid.addEventListener('dblclick',e=>{const col=e.target.closest('[data-resize-col]'),row=e.target.closest('[data-resize-row]');if(col){autofit('col',+col.dataset.resizeCol);return;}if(row){autofit('row',+row.dataset.resizeRow);return;}if(e.target.closest('td'))begin();});
+ grid.addEventListener('dblclick',e=>{const col=e.target.closest('[data-resize-col]'),row=e.target.closest('[data-resize-row]');if(col){autofit('col',+col.dataset.resizeCol);return;}if(row){autofit('row',+row.dataset.resizeRow);return;}if(e.target.closest('td'))begin(undefined,false,'edit',caretAt(e));});
+ // A double-click puts the insertion point where it was made, in a cell whose text is shown as it is edited.
+ function caretAt(e){const span=e.target.closest('td')?.querySelector('.cell-text'),cell=C.get(sheet(),...active);if(!span||cell.t!=='s'||span.textContent!==editTextAt(...active))return undefined;const p=document.caretPositionFromPoint?.(e.clientX,e.clientY);if(p&&span.contains(p.offsetNode))return p.offset;const r=document.caretRangeFromPoint?.(e.clientX,e.clientY);return r&&span.contains(r.startContainer)?r.startOffset:undefined;}
+ // While an edge is dragged, the columns' widths or the rows' heights are set on the grid as it is; text that runs into
+ // the next cells and numbers that no longer fit are drawn again when the button is released. Frozen rows and columns
+ // are placed by the sizes before them, so dragging one of their edges builds the grid.
+ function resizePreview(){const s=sheet(),col=resize.axis==='col',body=grid.tBodies[0];if(resize.first<((col?s.freeze?.cols:s.freeze?.rows)||0)||!body){render();return;}
+   if(col){const cols=grid.querySelector('colgroup')?.children;for(let i=resize.first;i<=resize.last;i++)if(cols?.[i+1])cols[i+1].style.width=C.width(s,i)+'px';grid.style.width=(42+Array.from({length:s.cols},(_,c)=>C.width(s,c)).reduce((a,b)=>a+b,0))+'px';}
+   else for(let i=resize.first;i<=resize.last;i++){const tr=body.rows[i];if(!tr)continue;const h=C.height(s,i);tr.style.height=h+'px';for(const td of tr.querySelectorAll('td'))if(td.rowSpan===1&&!td._split){td._height=h;td.firstChild.style.height=cellInner(h,1)+'px';fitBottom(td);}}
+   renderPictures();paintSelection();}
+ // While a boundary is dragged, the size is shown by the pointer as Excel shows it: 幅: 12.63 (106 ピクセル), the width in
+ // digits of the standard font (8px each for Yu Gothic 11pt, after 5px of padding), or 高さ: 18.75 (25 ピクセル), in pt.
+ const sizeTip=document.createElement('div');sizeTip.id='size-tip';sizeTip.hidden=true;Object.assign(sizeTip.style,{position:'fixed',zIndex:'70',pointerEvents:'none',background:'#fff',border:'1px solid #767676',boxShadow:'0 1px 3px #0003',padding:'2px 6px',fontSize:'12px',color:'#242424',whiteSpace:'nowrap'});document.body.append(sizeTip);
+ function showSizeTip(e,col,px){sizeTip.textContent=col?'幅: '+((px-5)/8).toFixed(2)+' ('+px+' ピクセル)':'高さ: '+(px*.75).toFixed(2)+' ('+px+' ピクセル)';sizeTip.style.left=(e.clientX+14)+'px';sizeTip.style.top=Math.max(0,e.clientY-30)+'px';sizeTip.hidden=false;}
  document.addEventListener('pointermove',e=>{
-   if(resize){const z=(book.view?.zoom??100)/100,v=resize.value+((resize.axis==='col'?e.clientX:e.clientY)-resize.start)/z;const s=sheet(),col=resize.axis==='col',sizes=col?s.colWidths:s.rowHeights,[min,max]=col?C.SIZE_LIMITS.colWidth:C.SIZE_LIMITS.rowHeight,size=Math.round(Math.max(min,Math.min(max,v)));for(let i=resize.first;i<=resize.last;i++)sizes[i]=size;C.rerouteConnectors(s,resize.before.book.sheets.find(x=>x.id===s.id));render();return;}
+   if(linkPress&&Math.hypot(e.clientX-linkPress.x,e.clientY-linkPress.y)>4)pressLink(false);
+   if(resize){const z=(book.view?.zoom??100)/100,v=resize.value+((resize.axis==='col'?e.clientX:e.clientY)-resize.start)/z;const s=sheet(),col=resize.axis==='col',sizes=col?s.colWidths:s.rowHeights,[min,max]=col?C.SIZE_LIMITS.colWidth:C.SIZE_LIMITS.rowHeight,size=Math.round(Math.max(min,Math.min(max,v)));showSizeTip(e,col,size);let same=true;for(let i=resize.first;i<=resize.last;i++)if(sizes[i]!==size){setSize(s,col?'colWidths':'rowHeights',i,size);same=false;}if(same)return;C.rerouteConnectors(s,resize.before.book.sheets.find(x=>x.id===s.id));resizePreview();return;}
    // The sheet scrolls up (left) while the pointer is past the top (left) edge of the cells: over the column headers (row
    // numbers), whose size follows the zoom, or beyond them. A drag over the column headers selects whole columns and so
    // scrolls only sideways, and one over the row numbers only up and down, as in Excel.
-   if(!drag&&!fill)return;const vp=viewport.getBoundingClientRect(),corner=grid.tHead.rows[0].cells[0].getBoundingClientRect(),down=drag?.kind!=='cols',across=drag?.kind!=='rows';if(down&&e.clientY>vp.bottom-20)viewport.scrollTop+=25;if(down&&e.clientY<corner.bottom)viewport.scrollTop-=25;if(across&&e.clientX>vp.right-20)viewport.scrollLeft+=25;if(across&&e.clientX<corner.right)viewport.scrollLeft-=25;
+   dragMove(e);
+ });
+ // While a drag is past an edge of the view, the sheet scrolls on (and the selection grows) without the pointer moving,
+ // as in Excel.
+ function dragMove(e){
+   if(!drag&&!fill){clearInterval(dragTimer);dragTimer=null;return;}dragEvent=e;const vp=viewport.getBoundingClientRect(),corner=grid.tHead.rows[0].cells[0].getBoundingClientRect(),down=drag?.kind!=='cols',across=drag?.kind!=='rows';const past=down&&(e.clientY>vp.bottom-20||e.clientY<corner.bottom)||across&&(e.clientX>vp.right-20||e.clientX<corner.right);if(down&&e.clientY>vp.bottom-20)viewport.scrollTop+=25;if(down&&e.clientY<corner.bottom)viewport.scrollTop-=25;if(across&&e.clientX>vp.right-20)viewport.scrollLeft+=25;if(across&&e.clientX<corner.right)viewport.scrollLeft-=25;
+   if(past&&!dragTimer)dragTimer=setInterval(()=>dragMove(dragEvent),60);else if(!past&&dragTimer){clearInterval(dragTimer);dragTimer=null;}
    // The selection runs to the row and column under the pointer, read from the row numbers and the column headers. Past
    // the edges of the cells in view (over the headers, the formula bar, the corner or the status bar, or past the end of
    // a table that ends inside the view) it runs to the row (column) in view at that edge, so, as in Excel, it reaches the
@@ -267,37 +624,104 @@
    // The fill handle lies partly over the cells right of and below the selection's corner; while the pointer is still on
    // it, the fill stays as it is, so a press on the handle that moves a pixel or two fills nothing.
    if(fill&&document.elementFromPoint(e.clientX,e.clientY)?.closest('#fill-handle'))return;
-   const g=grid.getBoundingClientRect(),x=Math.max(corner.right+1,Math.min(e.clientX,Math.min(vp.left+viewport.clientLeft+viewport.clientWidth,g.right)-1)),y=Math.max(corner.bottom+1,Math.min(e.clientY,Math.min(vp.top+viewport.clientTop+viewport.clientHeight,g.bottom)-1)),rh=document.elementFromPoint(corner.left+1,y)?.closest('[data-row]'),ch=document.elementFromPoint(x,corner.top+1)?.closest('[data-col]');if(!rh||!ch)return;let r=+rh.dataset.row,c=+ch.dataset.col;if(fill){fill.end=[r,c];selected=C.selectionArea(sheet(),C.rect([Math.min(fill.q.r1,r),Math.min(fill.q.c1,c)],[Math.max(fill.q.r2,r),Math.max(fill.q.c2,c)]));paintSelection();return;}
+   const g=grid.getBoundingClientRect(),x=Math.max(corner.right+1,Math.min(e.clientX,Math.min(vp.left+viewport.clientLeft+viewport.clientWidth,g.right)-1)),y=Math.max(corner.bottom+1,Math.min(e.clientY,Math.min(vp.top+viewport.clientTop+viewport.clientHeight,g.bottom)-1)),rh=document.elementFromPoint(corner.left+1,y)?.closest('[data-row]'),ch=document.elementFromPoint(x,corner.top+1)?.closest('[data-col]');if(!rh||!ch)return;let r=+rh.dataset.row,c=+ch.dataset.col;if(fill){fillTo(r,c);return;}
+   if(drag.kind==='move'){moveTo(e,r,c);return;}
+   if(drag.kind==='point'){if(point)pointAt(drag.input,point.anchor,[r,c]);return;}
    if(drag.kind==='rows')c=sheet().cols-1;if(drag.kind==='cols')r=sheet().rows-1;extent=[r,c];active=[...drag.anchor];selected=C.selectionArea(sheet(),C.rect(drag.anchor,[r,c]));paintSelection();
- });
+   // While selecting, the name box shows the size (3R x 2C), as Excel's does.
+   if(selected.r1!==selected.r2||selected.c1!==selected.c2)$('name-box').value=(selected.r2-selected.r1+1)+'R x '+(selected.c2-selected.c1+1)+'C';
+ }
  // A click on a boundary that changed no size must not redraw the table: the redraw replaces the header under the
  // pointer, and the double-click (autofit) would then never arrive.
- document.addEventListener('pointerup',()=>{drag=null;if(resize){const changed=JSON.stringify(resize.before.book)!==JSON.stringify(book);if(changed){history.push(resize.before);future=[];}resize=null;if(changed)render();focusGrid();}if(fill){const src=fill.q,end=fill.end;fill=null;if(end)applyFill(src,selected);else selected=src;render();focusGrid();}});
- $('fill-handle').addEventListener('pointerdown',e=>{e.preventDefault();e.stopPropagation();commit();fill={q:{...selected},end:null};});
- function applyFill(src,dst){if(C.same(src,dst))return;if(sheet().merges.some(m=>C.overlap(m,dst))){selected=src;error(Error('結合セルを含むオートフィルは、先に結合を解除してください'));return;}const data=C.rangeData(book,sheet(),src);transaction(()=>{C.each(dst,(r,c)=>{if(C.within(r,c,src))return;const rr=((r-src.r1)%data.rows+data.rows)%data.rows,cc=((c-src.c1)%data.cols+data.cols)%data.cols,cell=C.clone(data.cells[C.addr(rr,cc)]);if(cell.t==='f')cell.f=C.shiftFormula(cell.f,r-(src.r1+rr),c-(src.c1+cc));if(src.c1===src.c2&&data.rows===2&&data.cells.A1.t==='n'&&data.cells.A2.t==='n')cell.v=data.cells.A1.v+(data.cells.A2.v-data.cells.A1.v)*(r-src.r1);sheet().cells[C.addr(r,c)]=cell;});});}
- function fillSelection(dir){const dst={...selected},src={...dst};if(dir==='down')src.r2=src.r1;else src.c2=src.c1;applyFill(src,dst);focusGrid();}
+ document.addEventListener('pointerup',e=>{if(linkPress)pressLink(true);clearInterval(dragTimer);dragTimer=null;if(drag?.kind==='move'){endMove(e);return;}if(drag&&drag.kind!=='point'&&!chosen.length)paintSelection();drag=null;sizeTip.hidden=true;if(resize){fitAnchors(sheet(),resize.before.book.sheets.find(x=>x.id===book.activeSheet));const changed=JSON.stringify(resize.before.book)!==JSON.stringify(book);if(changed){history.push(resize.before);future=[];}resize=null;if(changed)render();focusGrid();}if(fill)endFill(e);});
+ $('fill-handle').addEventListener('pointerdown',e=>{e.preventDefault();e.stopPropagation();commit();fill={q:{...selected},dst:null,clear:null};});
+ // The fill handle, as Excel's: the fill runs one way, along the side the pointer is furthest past (down, up, right or
+ // left), in whole repeats of a source that holds merged cells. Dragged back inside the selection, it shades the cells
+ // it will clear. Released with Ctrl, it makes a series of what it would copy and copies the rest (core.js autoFill).
+ const fillShade=document.createElement('div');fillShade.id='fill-shade';fillShade.hidden=true;$('sheet-surface').append(fillShade);
+ function fillTo(r,c){const q=fill.q,s=sheet(),past={down:r-q.r2,up:q.r1-r,right:c-q.c2,left:q.c1-c},way=Object.keys(past).reduce((a,b)=>past[b]>past[a]?b:a);fill.dst=fill.clear=null;
+   if(past[way]>0){const across=way==='left'||way==='right',n=across?q.c2-q.c1+1:q.r2-q.r1+1,size=across?s.cols:s.rows,step=s.merges.some(m=>C.overlap(m,q))?n:1,reach=Math.ceil(past[way]/step)*step,d={...q};
+     if(way==='down')d.r2=Math.min(q.r2+reach,size-1-(size-1-q.r2)%step);else if(way==='up')d.r1=Math.max(q.r1-reach,q.r1%step);else if(way==='right')d.c2=Math.min(q.c2+reach,size-1-(size-1-q.c2)%step);else d.c1=Math.max(q.c1-reach,q.c1%step);
+     if(!C.same(d,q))fill.dst=d;}
+   else{const rows=q.r2-Math.max(q.r1,r),cols=q.c2-Math.max(q.c1,c);if(rows>0&&rows>=cols)fill.clear={r1:Math.max(q.r1,r)+1,c1:q.c1,r2:q.r2,c2:q.c2};else if(cols>0)fill.clear={r1:q.r1,c1:Math.max(q.c1,c)+1,r2:q.r2,c2:q.c2};}
+   selected=fill.dst||{...q};paintSelection();fillShade.hidden=!fill.clear;if(fill.clear)positionRect(fillShade,fill.clear);}
+ function endFill(e){const f=fill;fill=null;fillShade.hidden=true;selected=f.q;
+   if(f.clear){const keep=f.clear.r1>f.q.r1?{...f.q,r2:f.clear.r1-1}:{...f.q,c2:f.clear.c1-1};if(C.splitsMerge(sheet(),f.clear)){render();error(Error(MERGE_PART));return;}
+     transaction(()=>{const s=sheet();C.each(f.clear,(r,c)=>{const cell=C.get(s,r,c),a=C.addr(r,c);if(cell.s)s.cells[a]={t:'s',v:'',s:C.clone(cell.s)};else delete s.cells[a];});selected=keep;});}
+   else if(f.dst)applyFill(f.q,f.dst,{flip:e.ctrlKey||e.metaKey});else render();focusGrid();}
+ // Fills dst from src (core.js autoFill) as one step, and selects dst. The merged cells of the source are repeated; the
+ // cells filled lose their own merges, and one that reaches out of them stops the fill with Excel's message.
+ const FILL_MERGE='この操作を行うには、すべての結合セルを同じサイズにする必要があります。';
+ function applyFill(src,dst,{flip=false,copy=false,select=dst}={}){if(C.same(src,dst))return;const s=sheet(),area=dst.r2>src.r2?{...src,r1:src.r2+1,r2:dst.r2}:dst.r1<src.r1?{...src,r1:dst.r1,r2:src.r1-1}:dst.c2>src.c2?{...src,c1:src.c2+1,c2:dst.c2}:{...src,c1:dst.c1,c2:src.c1-1};
+   if(C.splitsMerge(s,area)){render();error(Error(FILL_MERGE));return;}
+   transaction(()=>{const f=C.autoFill(book,s,src,dst,{flip,copy});s.merges=s.merges.filter(m=>!C.overlap(m,area));for(const [r,c,cell] of f.cells){const a=C.addr(r,c);if(cell)s.cells[a]=cell;else delete s.cells[a];}s.merges.push(...f.merges);selected={...select};});}
+ // Ctrl+D (Ctrl+R) copies the top row (left column) of the selection over it, as Excel's FillDown (FillRight); with one
+ // row (column) selected, the row above (the column left of it) is copied into it (measured).
+ function fillSelection(dir){const q={...selected},src={...q},dst={...q};if(dir==='down'){if(q.r1===q.r2){if(!q.r1){focusGrid();return;}src.r1=src.r2=dst.r1=q.r1-1;}else src.r2=q.r1;}else{if(q.c1===q.c2){if(!q.c1){focusGrid();return;}src.c1=src.c2=dst.c1=q.c1-1;}else src.c2=q.c1;}
+   applyFill(src,dst,{copy:true,select:q});focusGrid();}
+ // A double-click on the fill handle fills down as far as the column beside the selection holds data (the one on the
+ // left, else the one on the right), as Excel's does.
+ $('fill-handle').addEventListener('dblclick',e=>{e.preventDefault();e.stopPropagation();const s=sheet(),q={...selected},has=(r,c)=>r<s.rows&&c>=0&&c<s.cols&&C.raw(C.get(s,r,c))!=='';let end=q.r2;
+   for(const c of [q.c1-1,q.c2+1])if(has(q.r2+1,c)){end=q.r2+1;while(has(end+1,c))end++;break;}if(end>q.r2)applyFill(q,{...q,r2:end});focusGrid();});
+ // Dragging the selection's border moves its cells, as Excel's drag and drop (a move as a cut and its paste: moveCells);
+ // Ctrl held when dropping copies them instead. A grey frame shows where they go, and cells written over that hold
+ // something are asked about first, as Excel asks. The border is grabbed within 3 screen pixels of the frame's edge
+ // (the pointer then shows the move cursor); nothing lies over the cells for it, and a press there that does not move is
+ // a click on the cell under it. While a cell is being entered (pointing at cells for a formula) the border is not grabbed.
+ const moveFrame=document.createElement('div');moveFrame.id='move-frame';moveFrame.hidden=true;$('sheet-surface').append(moveFrame);
+ function onBorder(e){if(editing||formulaEditing||chosen.length||drawingItem||objectSelect||fill||drag||!e.target.closest?.('td'))return false;const b=$('selection').getBoundingClientRect(),x=e.clientX,y=e.clientY,k=3;
+   return x>=b.left-k&&x<=b.right+k&&y>=b.top-k&&y<=b.bottom+k&&(Math.abs(x-b.left)<=k||Math.abs(x-b.right)<=k||Math.abs(y-b.top)<=k||Math.abs(y-b.bottom)<=k);}
+ grid.addEventListener('pointermove',e=>{if(!e.buttons)grid.classList.toggle('grab-border',onBorder(e));});grid.addEventListener('pointerleave',()=>grid.classList.remove('grab-border'));
+ // Before the grid's own handler (which would start selecting): a press on the border starts the move.
+ grid.addEventListener('pointerdown',e=>{if(e.button!==0||e.shiftKey||!onBorder(e))return;e.preventDefault();e.stopImmediatePropagation();if(commit()===false)return;
+   const td=e.target.closest('td'),q={...selected},r=+td.dataset.r,c=+td.dataset.c;drag={kind:'move',q,grab:[Math.min(q.r2,Math.max(q.r1,r))-q.r1,Math.min(q.c2,Math.max(q.c1,c))-q.c1],x:e.clientX,y:e.clientY,at:[r,c],to:null,moved:false};},true);
+ function moveTo(e,r,c){const d=drag,s=sheet();if(!d.moved&&Math.hypot(e.clientX-d.x,e.clientY-d.y)<4)return;d.moved=true;const h=d.q.r2-d.q.r1,w=d.q.c2-d.q.c1,r1=Math.max(0,Math.min(s.rows-1-h,r-d.grab[0])),c1=Math.max(0,Math.min(s.cols-1-w,c-d.grab[1]));
+   d.to={r1,c1,r2:r1+h,c2:c1+w};moveFrame.hidden=false;positionRect(moveFrame,d.to);say((e.ctrlKey||e.metaKey?'コピー先: ':'移動先: ')+C.addr(r1,c1)+(h||w?':'+C.addr(d.to.r2,d.to.c2):'')+'（Ctrl を押したまま離すとコピー）');}
+ async function endMove(e){const d=drag,s=sheet(),copy=e.ctrlKey||e.metaKey;drag=null;moveFrame.hidden=true;
+   if(!d.moved){const [r,c]=d.at;select(e.shiftKey?anchor:[r,c],[r,c]);return;}
+   if(!d.to||C.same(d.to,d.q)){say('準備完了');focusGrid();return;}
+   let filled=false;C.each(d.to,(r,c)=>{if((copy||!C.within(r,c,d.q))&&C.raw(C.get(s,r,c))!=='')filled=true;});
+   if(filled&&!await message('セルの移動','ここには既にデータがあります。置き換えますか?',{confirm:true})){say('準備完了');return;}
+   if(copy){const data=C.rangeData(book,s,d.q);transaction(()=>{if(C.splitsMerge(s,d.to))throw Error(MERGE_PART);s.merges=s.merges.filter(m=>!C.overlap(m,d.to));C.paste(s,data,d.to.r1,d.to.c1);selected={...d.to};active=[d.to.r1,d.to.c1];anchor=[...active];extent=[d.to.r2,d.to.c2];});say('コピーしました');}
+   else if(transaction(()=>{const to=moveCells(s,d.q,s,d.to.r1,d.to.c1);selected=to;active=[to.r1,to.c1];anchor=[...active];extent=[to.r2,to.c2];}))say('移動しました');focusGrid();}
  // The rows (columns) that dragging or double-clicking the boundary of header `index` acts on: as in Excel, every
  // selected one when whole rows (columns) are selected and `index` is among them; otherwise `index` alone.
  function boundarySpan(axis,index){const s=sheet(),q=selected,whole=axis==='col'?q.r1===0&&q.r2===s.rows-1:q.c1===0&&q.c2===s.cols-1,first=axis==='col'?q.c1:q.r1,last=axis==='col'?q.c2:q.r2;return whole&&first<=index&&index<=last?[first,last]:[index,index];}
  // index: the header whose boundary was double-clicked; without it, the selected columns (rows).
- function autofit(axis,index){const s=sheet(),q={...selected};if(index!==undefined){const [first,last]=boundarySpan(axis,index);if(axis==='col'){q.c1=first;q.c2=last;}else{q.r1=first;q.r2=last;}}const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');transaction(()=>{if(axis==='col')for(let c=q.c1;c<=q.c2;c++){let size=24;for(let r=0;r<s.rows;r++){if(C.mergeAt(s,r,c))continue;const st=stAt(r,c);ctx.font=(st.bold?'bold ':'')+(st.italic?'italic ':'')+st.size+'pt "'+st.font+'"';for(const line of shownText(labelAt(r,c),st).split('\n'))size=Math.max(size,ctx.measureText(line).width+10+st.indent*10);}s.colWidths[c]=Math.min(C.SIZE_LIMITS.colWidth[1],Math.ceil(size));}else for(let r=q.r1;r<=q.r2;r++){let size=22;for(let c=0;c<s.cols;c++){if(C.mergeAt(s,r,c))continue;const st=stAt(r,c);ctx.font=(st.bold?'bold ':'')+st.size+'pt "'+st.font+'"';const lines=shownText(labelAt(r,c),st).split('\n').reduce((n,line)=>n+(st.wrap?Math.max(1,Math.ceil(ctx.measureText(line).width/Math.max(10,C.width(s,c)-8))):1),0);size=Math.max(size,lines*st.size*1.34*1.2+4);}s.rowHeights[r]=Math.min(C.SIZE_LIMITS.rowHeight[1],Math.ceil(size));}});focusGrid();}
+ // Excel's AutoFit (measured in desktop Excel 16.0): a column fits its widest shown value, and a column without values, or
+ // with values only in merged cells, keeps its width. A row fits its tallest cell as drawn: wrapped text and large letters
+ // take the height they take on the screen (measured in the page, as growRow does), an empty cell counts with its font,
+ // and a merged cell over more than one row does not count; a row is never lower than the default height.
+ function autofit(axis,index){const s=sheet(),q={...selected};if(index!==undefined){const [first,last]=boundarySpan(axis,index);if(axis==='col'){q.c1=first;q.c2=last;}else{q.r1=first;q.r2=last;}}const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');
+   const heights=axis==='row'?Array.from({length:q.r2-q.r1+1},(_,i)=>rowFit(s,q.r1+i)):null;
+   transaction(()=>{if(axis==='col')for(let c=q.c1;c<=q.c2;c++){let size=24,any=false;for(let r=0;r<s.rows;r++){if(C.mergeAt(s,r,c))continue;const st=stAt(r,c),label=shownText(labelAt(r,c),st);if(label==='')continue;any=true;ctx.font=(st.bold?'bold ':'')+(st.italic?'italic ':'')+st.size+'pt "'+st.font+'"';for(const line of label.split('\n'))size=Math.max(size,ctx.measureText(line).width+10+st.indent*10);}if(any)setSize(s,'colWidths',c,Math.min(C.SIZE_LIMITS.colWidth[1],Math.ceil(size)));}else heights.forEach((h,i)=>setSize(s,'rowHeights',q.r1+i,h));});focusGrid();}
+ // The height row r needs: down to the foot of the letters of the tallest text of its cells as the screen draws it (the
+ // last line's letters, not its whole line box: a row of the default height already shows 11pt letters in a line box a
+ // little taller than the row), with the cell's bottom line; an empty cell with a format of its own is measured with a
+ // letter in its font. At least the default height.
+ function rowFit(s,r){const tr=grid.tBodies[0]?.rows[r];let need=0;if(!tr)return C.height(s,r);
+   for(const td of tr.querySelectorAll('td')){const m=C.mergeAt(s,+td.dataset.r,+td.dataset.c);if(m&&m.r1!==m.r2)continue;const span=td.querySelector('.cell-text'),box=span?.parentElement,inner=parseFloat(box?.style.height),seen=box?.getBoundingClientRect().height;if(!span||!seen||!inner)continue;
+     const empty=!span.textContent;if(empty&&!C.get(s,+td.dataset.r,+td.dataset.c).s)continue;if(empty)span.textContent='あ';const range=document.createRange();range.selectNodeContents(span);need=Math.max(need,(range.getBoundingClientRect().bottom-span.getBoundingClientRect().top)*inner/seen);if(empty)span.textContent='';}
+   return Math.min(C.SIZE_LIMITS.rowHeight[1],Math.max(22,Math.ceil(need)+1));}
  // The format Excel gives the cells of an inserted column (row), measured in desktop Excel 16.0: everything but the
  // borders comes from the cell on the left (above); a top and bottom (left and right) border only where the cells on
  // both sides of the insertion have the same one, so that lines running through the table go on; nothing at column A
  // (row 1). A cell of a merged area has the merged cell's format, with the borders of the edges that it lies on.
  const EDGES=['borderTop','borderRight','borderBottom','borderLeft'];
- function cellStyle(s,r,c){const m=C.mergeAt(s,r,c),st={...(C.get(s,m?m.r1:r,m?m.c1:c).s||{})};if(m){if(r!==m.r1)delete st.borderTop;if(r!==m.r2)delete st.borderBottom;if(c!==m.c1)delete st.borderLeft;if(c!==m.c2)delete st.borderRight;}return st;}
+ function cellStyle(s,r,c){const m=C.mergeAt(s,r,c),st={...(C.get(s,m?m.r1:r,m?m.c1:c).s||{})};if(m){const ms=C.mergeStyle(book,s,m);for(const k of ['borderRight','borderBottom'])if(ms[k]!=='none')st[k]=ms[k];if(r!==m.r1)delete st.borderTop;if(r!==m.r2)delete st.borderBottom;if(c!==m.c1)delete st.borderLeft;if(c!==m.c2)delete st.borderRight;}return st;}
  function insertedStyle(s,axis,at,i){if(!at)return null;const before=axis==='row'?cellStyle(s,at-1,i):cellStyle(s,i,at-1),after=axis==='row'?cellStyle(s,at,i):cellStyle(s,i,at),st={};for(const [k,v] of Object.entries(before))if(!EDGES.includes(k))st[k]=v;for(const k of axis==='row'?['borderLeft','borderRight']:['borderTop','borderBottom'])if(before[k]&&before[k]!=='none'&&before[k]===after[k])st[k]=before[k];return Object.keys(st).length?C.clone(st):null;}
  async function structural(axis,remove){commit();const s=sheet(),at=axis==='row'?selected.r1:selected.c1,count=(axis==='row'?selected.r2-selected.r1:selected.c2-selected.c1)+1,limit=axis==='row'?s.rows:s.cols;
    if(remove&&count>=limit){error(Error('すべての行または列は削除できません'));return;}if(!remove&&limit+count>(axis==='row'?500:100)){error(Error('シートの上限を超えます'));return;}
-   if(remove&&!await message('選択した'+(axis==='row'?'行':'列')+'を削除','値と書式も削除されます。続行しますか？',{confirm:true}))return;
    const change=index=>remove?(index>=at&&index<at+count?null:index>=at+count?index-count:index):index>=at?index+count:index;
-   transaction(()=>{const styles=remove?[]:Array.from({length:axis==='row'?s.cols:s.rows},(_,i)=>insertedStyle(s,axis,at,i)),cells={};for(const [a,cell] of Object.entries(s.cells)){let [r,c]=C.coord(a);const ix=change(axis==='row'?r:c);if(ix===null)continue;if(axis==='row')r=ix;else c=ix;const copy=C.clone(cell);if(copy.t==='f')copy.f=C.mapRefs(copy.f,(m,c$,col,r$,row,other)=>{if(other!==undefined&&C.sheetName(other).toLowerCase()!==s.name.toLowerCase())return m;let [rr,cc]=C.coord(m);const n=change(axis==='row'?rr:cc);if(n===null)return '#REF!';if(axis==='row')rr=n;else cc=n;return c$+C.colName(cc)+r$+(rr+1);});cells[C.addr(r,c)]=copy;}s.cells=cells;
+   transaction(()=>{const styles=remove?[]:Array.from({length:axis==='row'?s.cols:s.rows},(_,i)=>insertedStyle(s,axis,at,i)),cells={};for(const [a,cell] of Object.entries(s.cells)){let [r,c]=C.coord(a);const ix=change(axis==='row'?r:c);if(ix===null)continue;if(axis==='row')r=ix;else c=ix;const copy=C.clone(cell);if(copy.t==='f')copy.f=C.mapAreas(copy.f,(refs,other)=>{const text=p=>p.map((x,i)=>refs[i].c$+C.colName(x[1])+refs[i].r$+(x[0]+1)).join(':'),pos=refs.map(x=>C.coord(x.col+x.row));if(other!==undefined&&C.sheetName(other).toLowerCase()!==s.name.toLowerCase())return text(pos);const k=axis==='row'?0:1;
+       // A deleted end of a range moves to the nearest row (column) left of the range; a range deleted whole is #REF!.
+       if(remove&&refs.length===2){const lo=Math.min(pos[0][k],pos[1][k]),hi=Math.max(pos[0][k],pos[1][k]),last=at+count-1;if(lo>=at&&hi<=last)return '#REF!';const nlo=lo<at?lo:lo>last?lo-count:at,nhi=hi<at?hi:hi>last?hi-count:at-1;for(const p of pos)p[k]=p[k]===lo?nlo:nhi;return text(pos);}
+       for(const p of pos){const n=change(p[k]);if(n===null)return '#REF!';p[k]=n;}return text(pos);});cells[C.addr(r,c)]=copy;}s.cells=cells;
      const merges=[];for(const m of s.merges){const n={...m},a=axis==='row'?'r1':'c1',b=axis==='row'?'r2':'c2';if(!remove){if(at<=n[a]){n[a]+=count;n[b]+=count;}else if(at<=n[b])n[b]+=count;}else{const surviving=[];for(let i=n[a];i<=n[b];i++){const v=change(i);if(v!==null)surviving.push(v);}if(!surviving.length)continue;n[a]=Math.min(...surviving);n[b]=Math.max(...surviving);}if(n.r1!==n.r2||n.c1!==n.c2)merges.push(n);}s.merges=merges;
      const moved=ref=>{if(ref==='#REF!')return ref;let [rr,cc]=C.coord(ref);const m=change(axis==='row'?rr:cc);if(m===null)return '#REF!';if(axis==='row')rr=m;else cc=m;return C.addr(rr,cc);};
-     for(const p of C.drawings(s)){const k=axis==='row'?'r':'c',n=change(p[k]);p[k]=n===null?at:n;}
+     for(const p of C.drawings(s)){const k=axis==='row'?'r':'c',n=change(p[k]);if(n===null){p[k]=at;p[axis==='row'?'y':'x']=0;}else p[k]=n;}
      C.eachDrawing(s,p=>{if(p.textLink!==undefined)p.textLink=moved(p.textLink);for(const name of Object.keys(p.bind||{}))p.bind[name]=moved(p.bind[name]);});
-     const dims=axis==='row'?'rowHeights':'colWidths';while(s[dims].length<limit)s[dims].push(null);s[dims].splice(at,remove?count:0,...(remove?[]:Array(count).fill(at>0?s[dims][at-1]:null)));s[axis==='row'?'rows':'cols']+=remove?-count:count;for(const [i,st] of styles.entries())if(st)for(let k=0;k<count;k++){const [r,c]=axis==='row'?[at+k,i]:[i,at+k];if(!C.mergeAt(s,r,c))s.cells[C.addr(r,c)]={t:'s',v:'',s:C.clone(st)};}for(const p of C.drawings(s)){p.r=Math.min(p.r,s.rows-1);p.c=Math.min(p.c,s.cols-1);}if(s.freeze){const k=axis==='row'?'rows':'cols';s.freeze[k]=Math.max(0,Math.min(s[axis==='row'?'rows':'cols'],s.freeze[k]+(at<s.freeze[k]?(remove?-Math.min(count,s.freeze[k]-at):count):0)));}});focusGrid();
+     const dims=axis==='row'?'rowHeights':'colWidths';while(s[dims].length<limit)s[dims].push(null);s[dims].splice(at,remove?count:0,...(remove?[]:Array(count).fill(at>0?s[dims][at-1]??null:null)));s[axis==='row'?'rows':'cols']+=remove?-count:count;for(const [i,st] of styles.entries())if(st)for(let k=0;k<count;k++){const [r,c]=axis==='row'?[at+k,i]:[i,at+k];if(!C.mergeAt(s,r,c))s.cells[C.addr(r,c)]={t:'s',v:'',s:C.clone(st)};}for(const p of C.drawings(s)){p.r=Math.min(p.r,s.rows-1);p.c=Math.min(p.c,s.cols-1);}if(s.freeze){const k=axis==='row'?'rows':'cols';s.freeze[k]=Math.max(0,Math.min(s[axis==='row'?'rows':'cols'],s.freeze[k]+(at<s.freeze[k]?(remove?-Math.min(count,s.freeze[k]-at):count):0)));const t=axis==='row'?'topRow':'leftCol',v=s.freeze[t];if(v!==undefined){const n=Math.min(s.freeze[k]-1,v+(at<v?(remove?-Math.min(count,v-at):count):0));if(n>0)s.freeze[t]=n;else delete s.freeze[t];}}});focusGrid();
  }
  // 検索 (Ctrl+F): Excel's Find, measured on desktop Excel 2021 (core.js findCells / findNext). As Excel's dialog it stays
  // open while cells are chosen and edited, and 「次を検索」 (Enter) goes on from the active cell to the next cell found, round
@@ -347,7 +771,7 @@
    for(let k=1;k<n;k++){const list=foundIn(sheetById(ids[((here+(backward?-k:k))%n+n)%n]),f);if(list.length)return backward?list[list.length-1]:list[0];}
    return own.length?(backward?own[own.length-1]:own[0]):null;}
  // Goes to a found cell: to its sheet, then the cell, keeping a selection that was looked in (only the active cell moves).
- function goToFound(found){if(found.id!==book.activeSheet){commit();chosen=[];book.activeSheet=found.id;active=[0,0];anchor=[0,0];selected=C.rect(active);viewport.scrollTo(0,0);render();}
+ function goToFound(found){if(found.id!==book.activeSheet){commit();chosen=[];enterSheet(found.id);render();restoreScroll();}
    if(chosen.length){if(shapeTyping)finishTyping();chosen=[];renderPictures();}
    const [r,c]=found.cell;if(found.within&&C.same(found.within,selected)){commit();active=[r,c];paintSelection();reveal(r,c);}else select([r,c],[r,c],{scroll:true,focus:false});
    finder.current=finder.results.findIndex(x=>x.id===found.id&&x.cell[0]===r&&x.cell[1]===c);paintFindResults();}
@@ -393,42 +817,166 @@
  $('find-title').addEventListener('pointerdown',e=>{if(e.button!==0)return;const d=$('find-dialog'),box=d.getBoundingClientRect(),dx=e.clientX-box.left,dy=e.clientY-box.top;e.preventDefault();
    const move=ev=>{d.style.left=Math.max(0,Math.min(innerWidth-40,ev.clientX-dx))+'px';d.style.top=Math.max(0,Math.min(innerHeight-30,ev.clientY-dy))+'px';d.style.right='auto';};
    const up=()=>{removeEventListener('pointermove',move);removeEventListener('pointerup',up);};addEventListener('pointermove',move);addEventListener('pointerup',up);});
- function sum(){const s=sheet(),[r,c]=active;let start=r-1;while(start>=0&&typeof valueAt(start,c)==='number')start--;if(start===r-1){say('上に連続した数値がありません');return;}transaction(()=>{s.cells[C.addr(r,c)]={t:'f',f:'=SUM('+C.addr(start+1,c)+':'+C.addr(r-1,c)+')',s:C.get(s,r,c).s||{}};});focusGrid();}
- const actions={undo:()=>undo(),redo:()=>undo(true),copy,'copy-markdown':copyMarkdown,paste:pasteButton,clear,merge,sum,find:()=>find(false),replace:()=>find(true),'insert-row':()=>structural('row',false),'delete-row':()=>structural('row',true),'insert-col':()=>structural('col',false),'delete-col':()=>structural('col',true),'autofit-col':()=>autofit('col'),'autofit-row':()=>autofit('row'),freeze:()=>transaction(()=>{sheet().freeze={rows:active[0],cols:active[1]};}),unfreeze:()=>transaction(()=>{sheet().freeze={rows:0,cols:0};}),gridlines:()=>transaction(()=>{sheet().gridlines=sheet().gridlines===false;}),link:async()=>{const v=await message('リンク','https:// または http:// のURLを入力してください。空欄で解除します。',{input:C.get(sheet(),...active).link||''});if(v===null)return;transaction(()=>{const a=C.addr(...active),cell=C.clone(C.get(sheet(),...active));if(v)cell.link=v;else delete cell.link;sheet().cells[a]=cell;});}};
+ // Σ (AutoSum, Alt+=) as Excel's. One cell selected: the numbers above the active cell (past the empty cells right above
+ // it), else those on its left, go into =SUM() in the cell being entered, the range pointed at (the arrow keys move it,
+ // Enter enters it); with nothing to sum, =SUM() waits with the insertion point inside. A range selected: the totals are
+ // written at once under each column that holds numbers, in the selection's empty last row or else the row below it
+ // (right of a selected row), and an empty last column of the selection gets the totals of the rows.
+ function sum(){if(commit()===false)return;const s=sheet(),q={...selected},num=(r,c)=>r>=0&&c>=0&&typeof valueAt(r,c)==='number',empty=(r,c)=>C.raw(C.get(s,r,c))==='';
+   if(C.same(q,C.expanded(s,C.rect(active)))){const [r,c]=active,scan=(dr,dc)=>{let rr=r+dr,cc=c+dc;while(rr>=0&&cc>=0&&empty(rr,cc)){rr+=dr;cc+=dc;}if(!num(rr,cc))return null;while(num(rr+dr,cc+dc)){rr+=dr;cc+=dc;}return [[rr,cc],[r+dr,c+dc]];},found=scan(-1,0)||scan(0,-1);
+     if(!found){begin('=SUM()',false,'enter',5);return;}begin('=SUM(',false,'enter');pointAt(editor,...found);editor.setRangeText(')',point.end,point.end,'preserve');$('formula').value=editor.value;fitEditor();return;}
+   const rows=q.r2-q.r1+1,cols=q.c2-q.c1+1,lastRow=rows>1&&Array.from({length:cols},(_,i)=>empty(q.r2,q.c1+i)).every(Boolean),lastCol=cols>1&&Array.from({length:rows},(_,i)=>empty(q.r1+i,q.c2)).every(Boolean);
+   const d={r1:q.r1,c1:q.c1,r2:lastRow?q.r2-1:q.r2,c2:lastCol?q.c2-1:q.c2},sums=[];
+   if(lastRow||lastCol){if(lastRow)for(let c=d.c1;c<=d.c2;c++)sums.push([q.r2,c,{...d,c1:c,c2:c}]);if(lastCol)for(let r=d.r1;r<=d.r2;r++)sums.push([r,q.c2,{...d,r1:r,r2:r}]);if(lastRow&&lastCol)sums.push([q.r2,q.c2,{...d,c1:q.c2,c2:q.c2}]);}
+   else if(rows===1)sums.push([q.r1,q.c2+1,d]);else for(let c=d.c1;c<=d.c2;c++)sums.push([q.r2+1,c,{...d,c1:c,c2:c}]);
+   const totals=sums.filter(([r,c,a])=>r===q.r2&&c===q.c2&&lastRow&&lastCol||(()=>{let any=false;C.each(a,(rr,cc)=>{if(num(rr,cc))any=true;});return any;})());
+   if(!totals.length){say('合計する数値がありません');focusGrid();return;}
+   transaction(()=>{for(const [r,c,a] of totals){room(s,C.rect([r,c]));s.cells[C.addr(r,c)]={t:'f',f:'=SUM('+(C.same(a,C.rect([a.r1,a.c1]))?C.addr(a.r1,a.c1):C.addr(a.r1,a.c1)+':'+C.addr(a.r2,a.c2))+')',...(C.get(s,r,c).s?{s:C.clone(C.get(s,r,c).s)}:{})};}});focusGrid();}
+ const actions={undo:()=>undo(),redo:()=>undo(true),copy,cut,'copy-markdown':copyMarkdown,paste:pasteButton,clear,merge,sum,find:()=>find(false),replace:()=>find(true),'insert-row':()=>structural('row',false),'delete-row':()=>structural('row',true),'insert-col':()=>structural('col',false),'delete-col':()=>structural('col',true),'autofit-col':()=>autofit('col'),'autofit-row':()=>autofit('row'),freeze:()=>freezePanes(),unfreeze:()=>{const z=freezeOf(sheet()),k=zoomFactor();if(transaction(()=>{sheet().freeze={rows:0,cols:0};})){if(z.rows)viewport.scrollTop=z.offY*k;if(z.cols)viewport.scrollLeft=z.offX*k;}},gridlines:()=>transaction(()=>{sheet().gridlines=sheet().gridlines===false;}),link:()=>linkCells()};
+ Object.assign(actions,{'clear-menu':()=>popupBelow(document.querySelector('#ribbon-home [data-action="clear-menu"]'),[{label:'すべてクリア',run:()=>clearKind('all')},{label:'書式のクリア',run:()=>clearKind('formats')},{label:'数式と値のクリア',key:'Delete',run:()=>clear()}]),
+   'insert-cells':()=>insertOrDelete(false),'delete-cells':()=>insertOrDelete(true),
+   'row-height':async()=>{const t=targetNow(),v=await message('行の高さ','行の高さ（ピクセル、16〜546）:',{input:String(C.height(sheet(),t.selected.r1))});if(v!==null)setSizes('rowHeights',v.trim()===''?NaN:+v,t);},
+   'col-width':async()=>{const t=targetNow(),v=await message('列の幅','列の幅（ピクセル、24〜2044）:',{input:String(C.width(sheet(),t.selected.c1))});if(v!==null)setSizes('colWidths',v.trim()===''?NaN:+v,t);}});
  document.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>{$('context-menu').hidden=true;if(chosen.length&&b.matches(CELL_ONLY)){say('図形や画像を選んでいる間は、セルの操作はできません');return;}Promise.resolve(actions[b.dataset.action]()).catch(error);}));
  document.querySelectorAll('[data-style]').forEach(b=>b.addEventListener('click',()=>{const k=b.dataset.style,p=chosen.length?chosenShapes()[0]:null;format({[k]:!(p?S.look(p):stAt(...active))[k]});}));
  // Like Excel, the alignment 標準 or 中央揃え takes the indent away; 左揃え and 右揃え keep it.
  const patchOf=(k,v)=>k==='align'&&(v==='general'||v==='center')?{align:v,indent:0}:{[k]:v};
- for(const [id,k,convert] of [['font','font',String],['font-size','size',Number],['align','align',String],['valign','valign',String],['number-format','numFmt',String]])$(id).addEventListener('change',e=>format(patchOf(k,convert(e.target.value)),targetOf(e.target),{focus:id!=='font-size'}));
- $('border').addEventListener('change',e=>{const mode=e.target.value;if(!mode)return;if(chosen.length){e.target.value='';say('罫線は図形には使えません');focusGrid();return;}const border=$('border-line').value+' '+($('border-color').dataset.color||'#808080');transaction(()=>C.each(selected,(r,c)=>{const cell=C.clone(C.get(sheet(),r,c));cell.s={...cell.s};for(const side of ['Top','Right','Bottom','Left'])if(mode==='all'||mode==='none'||mode==='bottom'&&side==='Bottom'&&r===selected.r2||mode==='outer'&&({Top:r===selected.r1,Bottom:r===selected.r2,Left:c===selected.c1,Right:c===selected.c2}[side]))cell.s['border'+side]=mode==='none'?'none':border;sheet().cells[C.addr(r,c)]=cell;}));e.target.value='';focusGrid();});
- $('column-width').addEventListener('change',e=>{const v=+e.target.value,t=targetOf(e.target);if(t.sheet!==book.activeSheet)return;transaction(()=>{for(let c=t.selected.c1;c<=t.selected.c2;c++)sheet().colWidths[c]=v;});});$('row-height').addEventListener('change',e=>{const v=+e.target.value,t=targetOf(e.target);if(t.sheet!==book.activeSheet)return;transaction(()=>{for(let r=t.selected.r1;r<=t.selected.r2;r++)sheet().rowHeights[r]=v;});});
+ for(const [id,k,convert] of [['font','font',String],['align','align',String],['valign','valign',String],['number-format','numFmt',String]])$(id).addEventListener('change',e=>format(patchOf(k,convert(e.target.value)),targetOf(e.target)));
+ // フォントサイズ: Excel takes 1 to 409 pt in steps of 0.5; another value is refused with what is taken.
+ function applySize(el){const t=targetOf(el),v=Math.round(+el.value*2)/2;if(el.value===''||!(v>=1&&v<=409)){forceShow=true;try{if(chosen.length)paintPicked();else paintSelection();}finally{forceShow=false;}error(Error('フォントサイズは 1〜409 の数で指定してください。'));return;}el.value=String(v);el._applied=el.value;format({size:v},t,{focus:false});}
+ $('font-size').addEventListener('change',e=>applySize(e.target));
+ // FMT-46: the 罫線 list draws at once when chosen, so the arrow keys on the closed list open it (as Alt+↓ does) rather
+ // than going through its items and drawing each (the first ↓ drew 格子 and gave the keys back to the sheet).
+ $('border').addEventListener('keydown',e=>{if(['ArrowDown','ArrowUp','PageDown','PageUp','Home','End'].includes(e.key)&&!e.altKey){e.preventDefault();try{e.target.showPicker();}catch(_){}}});
+ $('border').addEventListener('change',e=>{const mode=e.target.value;if(!mode)return;if(chosen.length){e.target.value='';say('罫線は図形には使えません');focusGrid();return;}const border=$('border-line').value+' '+($('border-color').dataset.color||'#808080');transaction(()=>setBorders(sheet(),selected,mode,border));e.target.value='';focusGrid();});
+ // The 列幅 and 行高 boxes (and the 列の幅 / 行の高さ dialogs) take Excel's largest sizes and the page's smallest; another
+ // value is refused with what the box takes, not with the wording of the book's own check.
+ const SIZE_TEXT={colWidths:['colWidth','列の幅'],rowHeights:['rowHeight','行の高さ']};
+ function setSizes(key,v,t=targetNow()){if(t.sheet!==book.activeSheet)return false;const [kind,name]=SIZE_TEXT[key],[lo,hi]=C.SIZE_LIMITS[kind];
+   if(!(Number.isFinite(v)&&v>=lo&&v<=hi)){forceShow=true;try{paintSelection();}finally{forceShow=false;}error(Error(name+'は '+lo+'〜'+hi+' ピクセルの数で指定してください。'));return false;}
+   const [a,b]=key==='colWidths'?[t.selected.c1,t.selected.c2]:[t.selected.r1,t.selected.r2];return transaction(()=>{for(let i=a;i<=b;i++)setSize(sheet(),key,i,v);});}
+ $('column-width').addEventListener('change',e=>{if(e.target.value!=='')setSizes('colWidths',+e.target.value,targetOf(e.target));});$('row-height').addEventListener('change',e=>{if(e.target.value!=='')setSizes('rowHeights',+e.target.value,targetOf(e.target));});
  // As in Excel, a range chosen in the name box shows its active cell (the top left), and the whole range when it fits:
  // its bottom right is brought into view, then its first cell in the scrolled part (frozen rows and columns are always
  // in view), then the active cell.
- $('name-box').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();const v=e.target.value.trim(),s0=sheet();
+ $('name-box').addEventListener('keydown',e=>{if(e.isComposing)return;if(e.key==='Escape'){e.preventDefault();if(chosen.length)paintPicked();else paintSelection();focusGrid();return;}if(e.key==='Enter'){e.preventDefault();const v=e.target.value.trim(),s0=sheet();
+     // B:B and 3:3 (and B:D, 2:5) select whole columns and rows.
+     const cols=/^\$?([A-Za-z]{1,3})\s*:\s*\$?([A-Za-z]{1,3})$/.exec(v),rows=/^\$?(\d+)\s*:\s*\$?(\d+)$/.exec(v);if(cols||rows){try{const s=sheet();let q;if(cols){const a=C.coord(cols[1]+'1')[1],b=C.coord(cols[2]+'1')[1];q={r1:0,r2:s.rows-1,c1:Math.min(a,b),c2:Math.max(a,b)};}else{const a=+rows[1]-1,b=+rows[2]-1;if(a<0||b<0)throw Error('セル番地が不正です: '+v);q={r1:Math.min(a,b),r2:Math.max(a,b),c1:0,c2:s.cols-1};}if(q.r2>=s.rows||q.c2>=s.cols)throw Error('シート範囲外です');select([q.r1,q.c1],[q.r2,q.c2],{scroll:true});}catch(err){paintSelection();error(err);}return;}
    if(v){const hit=[...C.drawingNames(s0)].find(([,nm])=>nm.toLowerCase()===v.toLowerCase());if(hit){choose([hit[0]]);return;}
      let ref=null;try{ref=C.range(v);}catch(_){}if(!ref&&chosen.length===1){const id=chosen[0];if(v.length>255){error(Error('名前は255文字までです'));return;}transaction(()=>{C.findDrawing(sheet(),id).item.name=v;});focusGrid();say('名前を「'+v+'」にしました');return;}}
-   try{const q=C.range(e.target.value),s=sheet();if(q.r2>=s.rows||q.c2>=s.cols)throw Error('シート範囲外です');select([q.r1,q.c1],[q.r2,q.c2],{scroll:true});reveal(Math.min(q.r2,Math.max(q.r1,s.freeze?.rows||0)),Math.min(q.c2,Math.max(q.c1,s.freeze?.cols||0)));reveal(...active);}catch(err){error(err);}}});
- $('formula').addEventListener('focus',()=>{if(editing||shapeTyping)commit();formulaEditing=chosen.length?'shape':true;});$('formula').addEventListener('keydown',e=>{if(e.isComposing)return;if(e.key==='Enter'&&e.altKey){e.preventDefault();e.target.setRangeText('\n',e.target.selectionStart,e.target.selectionEnd,'end');lineBreakTyped=true;return;}if(e.key==='Enter'){e.preventDefault();const shape=formulaEditing==='shape';commit();if(!shape)move(1,0);}if(e.key==='Escape'){e.preventDefault();commit(true);focusGrid();}});
+   try{const q=C.range(e.target.value),s=sheet();if(q.r2>=s.rows||q.c2>=s.cols)throw Error('シート範囲外です');select([q.r1,q.c1],[q.r2,q.c2],{scroll:true});reveal(Math.min(q.r2,Math.max(q.r1,s.freeze?.rows||0)),Math.min(q.c2,Math.max(q.c1,s.freeze?.cols||0)));reveal(...active);}catch(err){if(chosen.length)paintPicked();else paintSelection();error(err);}}});
+ // A click in the formula bar while typing in the cell goes on with the same entry there (Esc still restores the cell).
+ $('formula').addEventListener('focus',()=>{if(shapeTyping)commit();if(!chosen.length)endMarquee();if(editing){formulaEditing=true;editMode='edit';say('編集');return;}formulaEditing=chosen.length?'shape':true;editMode='edit';});
+ $('formula').addEventListener('input',()=>{point=null;hidePoint();if(editing&&formulaEditing===true){editor.value=$('formula').value;fitEditor();}});
+ $('formula').addEventListener('keydown',e=>{if(e.isComposing)return;const shape=formulaEditing==='shape',cmd=e.ctrlKey||e.metaKey;if(e.key==='Enter'&&e.altKey){e.preventDefault();e.target.setRangeText('\n',e.target.selectionStart,e.target.selectionEnd,'end');lineBreakTyped=true;if(editing){editor.value=e.target.value;fitEditor();}return;}
+   if(e.key==='Enter'&&cmd&&!shape){e.preventDefault();fillEntry();return;}if((e.key==='Enter'||e.key==='Tab')&&!shape){e.preventDefault();advance(e.key,e.shiftKey);return;}if(e.key==='Enter'){e.preventDefault();commit();return;}if(e.key==='Escape'){e.preventDefault();commit(true);focusGrid();return;}
+   if(e.key==='F4'&&!shape&&!cmd&&!e.altKey&&!e.shiftKey){e.preventDefault();cycleRef(e.target);return;}if(cmd&&!shape&&!e.altKey&&(e.key===';'||e.key===':')){e.preventDefault();e.target.setRangeText(nowText(e.key===':'),e.target.selectionStart,e.target.selectionEnd,'end');if(editing){editor.value=e.target.value;fitEditor();}}});
  $('cancel-edit').addEventListener('pointerdown',e=>e.preventDefault());$('commit-edit').addEventListener('pointerdown',e=>e.preventDefault());$('cancel-edit').onclick=()=>{commit(true);focusGrid();};$('commit-edit').onclick=()=>{commit();focusGrid();};
  $('book-title').addEventListener('change',e=>transaction(()=>{book.title=e.target.value||'Book';}));
  function showTab(name){document.querySelectorAll('[data-tab]').forEach(x=>x.classList.toggle('selected',x.dataset.tab===name));for(const id of ['home','insert','cells','help','shape'])$('ribbon-'+id).hidden=id!==name;}
- document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{commit();showTab(b.dataset.tab);focusGrid();});
- $('sheet-tabs').addEventListener('click',e=>{const id=e.target.dataset.sheet;if(!id||id===book.activeSheet)return;commit();chosen=[];book.activeSheet=id;active=[0,0];anchor=[0,0];selected=C.rect(active);viewport.scrollTo(0,0);render();focusGrid();});
- $('sheet-tabs').addEventListener('dblclick',async e=>{const id=e.target.dataset.sheet;if(!id)return;const s=book.sheets.find(s=>s.id===id),name=await message('シート名の変更','31文字以内の名前を入力してください。',{input:s.name});if(name!==null)transaction(()=>{s.name=name;});});
- // Like Excel, a new sheet opens at its start (A1 at the top left), not where the sheet before it was scrolled to; only
- // once it has been added, so that the sheet in view stays as it was when no sheet can be added (a 31st one).
- $('add-sheet').onclick=()=>{if(transaction(()=>{let i=1;while(book.sheets.some(s=>s.name==='Sheet'+i))i++;const id='sheet-'+Date.now();book.sheets.push({id,name:'Sheet'+i,rows:100,cols:26,cells:{},merges:[],rowHeights:[],colWidths:[]});book.activeSheet=id;active=[0,0];anchor=[0,0];selected=C.rect(active);}))viewport.scrollTo(0,0);focusGrid();};
+ document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{showTab(b.dataset.tab);if(formulaEditing)$('formula').focus({preventScroll:true});else if(editing)editor.focus({preventScroll:true});else if(shapeTyping)shapeEditor.focus({preventScroll:true});else focusGrid();});
+ // シートのタブ, as Excel's: a click shows the sheet with the view it had, a double-click renames it, the right-click menu
+ // inserts, deletes, renames, moves or copies it, and dragging a tab moves the sheet (Ctrl held at the drop copies it)
+ // with a black triangle where it goes. Each of those changes is one undo step; showing a sheet is none.
+ // Ctrl(+Alt)+PageDown / PageUp step through the sheets (keydown).
+ function showSheet(id){if(!book.sheets.some(x=>x.id===id))return;if(id!==book.activeSheet){if(commit()===false)return;chosen=[];enterSheet(id);render();restoreScroll();}focusGrid();}
+ function stepSheet(dir){const i=book.sheets.findIndex(x=>x.id===book.activeSheet),next=book.sheets[i+dir];if(next)showSheet(next.id);}
+ // The tabs are built again only when a name, the order or the sheet in view has changed. The tab of a sheet coming into
+ // view is scrolled into the strip; editing leaves the strip as it was scrolled. ‹ › scroll the tabs by one (with Ctrl, to
+ // the first or the last), as Excel's buttons left of the tabs, and are off when there is nothing more that way; ☰ lists
+ // every sheet to choose one (Excel for the web's list of all sheets). The strip has no scroll bar over the tabs.
+ let tabsKey='',tabsShown='',tabDrag=null;
+ function drawTabs(){const bar=$('sheet-tabs'),key=JSON.stringify([book.activeSheet,book.sheets.map(x=>[x.id,x.name])]);let changed=false;
+   if(key!==tabsKey){tabsKey=key;changed=true;bar.replaceChildren(...book.sheets.map(sh=>{const b=document.createElement('button');b.type='button';b.textContent=sh.name;b.dataset.sheet=sh.id;b.setAttribute('role','tab');b.setAttribute('aria-selected',String(sh.id===book.activeSheet));b.classList.toggle('active',sh.id===book.activeSheet);return b;}));}
+   if(tabsShown!==book.activeSheet){tabsShown=book.activeSheet;changed=true;const b=bar.querySelector('[data-sheet="'+CSS.escape(book.activeSheet)+'"]');if(b){const r=b.getBoundingClientRect(),q=bar.getBoundingClientRect();if(r.left<q.left)bar.scrollLeft-=q.left-r.left;else if(r.right>q.right)bar.scrollLeft+=r.right-q.right;}}
+   controls('[data-action="delete-sheet"]').forEach(b=>b.disabled=book.sheets.length<2);if(changed)tabNav();}
+ function tabNav(){const bar=$('sheet-tabs');$('sheet-prev').disabled=bar.scrollLeft<=0;$('sheet-next').disabled=bar.scrollLeft+bar.clientWidth>=bar.scrollWidth-1;}
+ function scrollTabs(dir,end){const bar=$('sheet-tabs'),q=bar.getBoundingClientRect(),tabs=[...bar.children];if(end)bar.scrollLeft=dir<0?0:bar.scrollWidth;
+   else{const to=dir<0?tabs.filter(b=>b.getBoundingClientRect().left<q.left-0.5).at(-1):tabs.find(b=>b.getBoundingClientRect().left>q.left+0.5);if(to)bar.scrollLeft+=to.getBoundingClientRect().left-q.left;}tabNav();}
+ $('sheet-prev').onclick=e=>{scrollTabs(-1,e.ctrlKey);focusGrid();};$('sheet-next').onclick=e=>{scrollTabs(1,e.ctrlKey);focusGrid();};$('sheet-tabs').addEventListener('scroll',tabNav);window.addEventListener('resize',tabNav);new ResizeObserver(()=>tabNav()).observe($('sheet-tabs'));
+ $('sheet-list').onclick=e=>{const r=e.currentTarget.getBoundingClientRect();openPopup(r.left,r.top,book.sheets.map(x=>({label:x.name,checked:x.id===book.activeSheet,run:()=>showSheet(x.id)})));const m=$('popup-menu');m.style.top=Math.max(4,r.top-m.offsetHeight-2)+'px';};
+ // Excel's messages for a sheet name it refuses (desktop Excel 16, measured). Excel gives the first one for a name that
+ // begins or ends with ' as well, so that rule is added to its list. 履歴 is the name Japanese Excel keeps for itself.
+ const SHEET_NAME_INVALID='入力されたシートまたはグラフの名前が正しくありません。次の点を確認して修正してください。\n\n• 入力文字が 31 文字以内であること\n• 次の使用できない文字が含まれていないこと: コロン (:)、円記号 (\\)、スラッシュ (/)、疑問符 (?)、アスタリスク (*)、左角かっこ ([)、右角かっこ (])\n• 名前が空白でないこと\n• 名前の先頭と末尾がアポストロフィ (\') でないこと';
+ const SHEET_LIMIT='このページのシートは30枚までです。シートを追加するには、使わないシートを削除してください。';
+ function sheetNameProblem(name,id){if(C.sheetNameInvalid(name))return SHEET_NAME_INVALID;if(name==='履歴')return '「履歴」 は予約語のため、シート名に使用できません。';
+   if(book.sheets.some(x=>x.id!==id&&C.sheetKey(x.name)===C.sheetKey(name)))return 'この名前は既に使用されています。別の名前を入力してください。';return '';}
+ // A name refused is told, and the box opens again with it to be mended, as Excel keeps the tab's name being edited.
+ // Formulas that name the sheet are rewritten to the new name, as Excel does.
+ async function renameSheet(id,text){const s=book.sheets.find(x=>x.id===id);if(!s||commit()===false)return;const name=await message('シート名の変更','31文字以内の名前を入力してください。',{input:text??s.name});if(name===null||name===s.name)return;
+   const problem=sheetNameProblem(name,id);if(problem){await message('シート名の変更',problem);return renameSheet(id,name);}
+   transaction(()=>{const own=book.sheets.find(x=>x.id===id);for(const sh of book.sheets)for(const cell of Object.values(sh.cells))if(cell.t==='f')cell.f=C.renameSheetRefs(cell.f,own.name,name);own.name=name;});}
+ // A new sheet is named Sheet and a number as in Excel: the smallest one not in use when the book opens, then the next
+ // ones (a number is not given twice, also after its sheet is deleted: measured). It opens at A1, 100%. ＋ puts it right
+ // of the sheet in view (Excel 365's 新しいシート), 挿入 in a tab's menu before (left of) that tab's sheet (Excel's 挿入).
+ let sheetNumber=1;
+ function insertSheet(at){if(commit()===false)return;if(book.sheets.length>=30){void message('シートの挿入',SHEET_LIMIT);return;}while(book.sheets.some(x=>C.sheetKey(x.name)===C.sheetKey('Sheet'+sheetNumber)))sheetNumber++;
+   const id=uid('sheet-'),name='Sheet'+sheetNumber;if(transaction(()=>{book.sheets.splice(at,0,{id,name,rows:100,cols:26,cells:{},merges:[],rowHeights:[],colWidths:[]});enterSheet(id);})){sheetNumber++;restoreScroll();}focusGrid();}
+ // Excel asks before deleting a sheet that holds anything (a value or a format, a merged cell, a picture or a shape),
+ // and then shows the sheet to its right (to its left for the last one). A book keeps one sheet at least.
+ async function deleteSheet(id){if(commit()===false)return;const s=book.sheets.find(x=>x.id===id);if(!s||book.sheets.length<2)return;
+   if((Object.keys(s.cells).length||s.merges.length||C.drawings(s).length)&&await message('シートの削除','このシートは完全に削除されます。続けますか?')===null)return;
+   if(transaction(()=>{syncView(true);const i=book.sheets.findIndex(x=>x.id===id);book.sheets.splice(i,1);if(book.activeSheet===id)enterSheet(book.sheets[Math.min(i,book.sheets.length-1)].id);}))restoreScroll();focusGrid();}
+ // Moves sheet id before the sheet at `before` (the number of sheets: to the end), or puts a copy there, which Excel
+ // names "名前 (2)" (the next number not in use, the name cut to keep 31 characters) and shows with the sheet's view.
+ function copyName(name){const base=name.replace(/ \(\d+\)$/,'');for(let n=2;;n++){const tail=' ('+n+')',t=base.slice(0,31-tail.length)+tail;if(!book.sheets.some(x=>C.sheetKey(x.name)===C.sheetKey(t)))return t;}}
+ function moveSheet(id,before,copy){if(commit()===false)return;const i=book.sheets.findIndex(x=>x.id===id);if(i<0)return;if(!copy&&(before===i||before===i+1)){showSheet(id);return;}
+   if(copy&&book.sheets.length>=30){void message('シートのコピー',SHEET_LIMIT);return;}const cid=uid('sheet-');
+   // The copy is shown once made, so that it stays as the sheet was (a transaction routes again the connectors of the
+   // sheet in view that are new to it).
+   if(transaction(()=>{syncView(true);const s=book.sheets[i];if(copy){book.sheets.splice(before,0,{...C.clone(s),id:cid,name:copyName(s.name)});views.set(cid,C.clone(views.get(id)||{}));}
+     else{book.sheets.splice(i,1);book.sheets.splice(before>i?before-1:before,0,s);if(book.activeSheet!==id)enterSheet(id);}})){if(copy)showSheet(cid);else restoreScroll();}focusGrid();}
+ // 移動またはコピー: Excel's dialog, with the sheets to put it before, (末尾へ移動) and コピーを作成する.
+ async function moveDialog(id){const d=$('move-dialog'),list=$('move-before');list.replaceChildren(...book.sheets.map((x,i)=>new Option(x.name,String(i))),new Option('(末尾へ移動)',String(book.sheets.length)));
+   list.value=String(book.sheets.findIndex(x=>x.id===id));$('move-copy').checked=false;d.returnValue='';d.showModal();list.focus();
+   if(await closed(d).then(()=>d.returnValue==='ok'))moveSheet(id,+list.value,$('move-copy').checked);}
+ // A tab right-clicked shows its sheet first, as in Excel, so that the menu acts on it. The menu opens above the pointer.
+ $('sheet-tabs').addEventListener('contextmenu',e=>{const b=e.target.closest('[data-sheet]');if(!b)return;e.preventDefault();const id=b.dataset.sheet;showSheet(id);if(book.activeSheet!==id)return;const i=book.sheets.findIndex(x=>x.id===id);
+   openPopup(e.clientX,e.clientY,[{label:'挿入',run:()=>insertSheet(i)},{label:'削除',disabled:book.sheets.length<2,run:()=>deleteSheet(id)},{label:'名前の変更',run:()=>renameSheet(id)},{label:'移動またはコピー...',run:()=>moveDialog(id)}]);const m=$('popup-menu');m.style.top=Math.max(4,e.clientY-m.offsetHeight)+'px';});
+ $('sheet-tabs').addEventListener('click',e=>{const b=e.target.closest('[data-sheet]');if(b&&!(tabDrag?.dropped>Date.now()-400))showSheet(b.dataset.sheet);});
+ $('sheet-tabs').addEventListener('dblclick',e=>{const b=e.target.closest('[data-sheet]');if(b)void renameSheet(b.dataset.sheet);});
+ $('add-sheet').onclick=()=>insertSheet(book.sheets.findIndex(x=>x.id===book.activeSheet)+1);
+ // The ribbon's シートの挿入 and シートの削除 are Excel's (ホーム → 挿入 / 削除): before the sheet in view, and that sheet.
+ Object.assign(actions,{'insert-sheet':()=>insertSheet(book.sheets.findIndex(x=>x.id===book.activeSheet)),'delete-sheet':()=>deleteSheet(book.activeSheet)});
+ // Dragging a tab: the triangle shows the gap between the tabs where the sheet goes, the tab dragged becomes the sheet in
+ // view, and Esc (or letting go where it was) leaves the order as it is.
+ function tabGap(x){const tabs=[...$('sheet-tabs').children],i=tabs.findIndex(b=>{const r=b.getBoundingClientRect();return x<r.left+r.width/2;});return i<0?tabs.length:i;}
+ function endTabDrag(){$('tab-marker').hidden=true;document.body.classList.remove('moving-sheet','copying-sheet');}
+ $('sheet-tabs').addEventListener('pointerdown',e=>{const b=e.target.closest('[data-sheet]');if(b&&e.button===0)tabDrag={id:b.dataset.sheet,x:e.clientX,moved:false};});
+ window.addEventListener('pointermove',e=>{const d=tabDrag;if(!d||d.dropped||!d.moved&&Math.abs(e.clientX-d.x)<6)return;d.moved=true;const tabs=[...$('sheet-tabs').children],at=tabGap(e.clientX),bar=$('sheet-tabs').getBoundingClientRect(),
+   edge=at<tabs.length?tabs[at].getBoundingClientRect().left:tabs[tabs.length-1].getBoundingClientRect().right,mark=$('tab-marker');mark.hidden=false;mark.style.left=Math.max(bar.left,Math.min(bar.right,edge))-5+'px';mark.style.top=bar.top-1+'px';
+   document.body.classList.add('moving-sheet');document.body.classList.toggle('copying-sheet',e.ctrlKey);});
+ window.addEventListener('pointerup',e=>{const d=tabDrag;if(!d||d.dropped)return;endTabDrag();if(!d.moved){tabDrag=null;return;}d.dropped=Date.now();moveSheet(d.id,tabGap(e.clientX),e.ctrlKey);});
+ window.addEventListener('pointercancel',()=>{if(tabDrag&&!tabDrag.dropped){tabDrag=null;endTabDrag();}});
+ window.addEventListener('keydown',e=>{if(e.key==='Escape'&&tabDrag?.moved&&!tabDrag.dropped){e.preventDefault();e.stopPropagation();tabDrag=null;endTabDrag();}},true);
  // The scroll offsets are screen pixels and the sheet grows and shrinks with the zoom, so they are scaled with it, which
  // keeps the cells at the top left (below 100% the view starts a few rows higher: a row's 1px border stays 1px). Like
  // Excel, which keeps the selection in view when zooming, an active cell that was seen (on screen, and not under the
  // headers or the frozen rows and columns) is then kept in view.
  function onScreen(r,c){const a=cellElement(r,c)?.getBoundingClientRect();if(!a)return false;const b=viewport.getBoundingClientRect(),top=b.top+viewport.clientTop,left=b.left+viewport.clientLeft,clear=clearOf(r,c);return a.bottom>(clear.top??top)&&a.top<top+viewport.clientHeight&&a.right>(clear.left??left)&&a.left<left+viewport.clientWidth;}
- function zoom(v){commit();const z0=book.view?.zoom??100,z1=Math.max(50,Math.min(200,v)),top=viewport.scrollTop,left=viewport.scrollLeft,seen=onScreen(...active);book.view={...book.view,zoom:z1};render();viewport.scrollTop=top*z1/z0;viewport.scrollLeft=left*z1/z0;if(seen)reveal(...active);focusGrid();}$('zoom').oninput=e=>zoom(+e.target.value);$('zoom-out').onclick=()=>zoom((book.view?.zoom??100)-10);$('zoom-in').onclick=()=>zoom((book.view?.zoom??100)+10);
- viewport.addEventListener('scroll',()=>{positionRect($('selection'),selected);positionRect(editor,C.expanded(sheet(),C.rect(active)));stickPictures();});window.addEventListener('resize',()=>paintSelection());
+ // The zoom is the sheet's own (Excel keeps one per sheet: measured) and no edit. ＋ and － go to the next 10% (75% →
+ // 80% / 70%) as Excel's; the slider takes any whole percent and, once let go, leaves the keys to the cells (Excel's
+ // slider never keeps them); Ctrl+wheel zooms the sheet, 15% a notch as Excel, not the whole page.
+ function zoom(v){commit();const z0=book.view.zoom,z1=Math.round(Math.max(50,Math.min(200,v))),top=viewport.scrollTop,left=viewport.scrollLeft,seen=onScreen(...active);if(z1!==z0){book.view={zoom:z1};render();viewport.scrollTop=top*z1/z0;viewport.scrollLeft=left*z1/z0;if(seen)reveal(...active);}focusGrid();}
+ $('zoom').oninput=e=>zoom(+e.target.value);$('zoom').addEventListener('change',()=>focusGrid());$('zoom').addEventListener('pointerup',()=>setTimeout(focusGrid));
+ $('zoom-out').onclick=()=>zoom(Math.ceil(book.view.zoom/10)*10-10);$('zoom-in').onclick=()=>zoom(Math.floor(book.view.zoom/10)*10+10);
+ let wheelZoom=0;viewport.addEventListener('wheel',e=>{if(!e.ctrlKey&&!e.metaKey)return;e.preventDefault();wheelZoom-=e.deltaY*(e.deltaMode===1?33:e.deltaMode===2?100:1);const steps=Math.trunc(wheelZoom/100);if(steps){wheelZoom-=steps*100;zoom(book.view.zoom+steps*15);}},{passive:false});
+ function clampScroll(){const z=freezeOf(sheet()),k=zoomFactor();if(z.rows&&viewport.scrollTop<z.offY*k-0.5)viewport.scrollTop=z.offY*k;if(z.cols&&viewport.scrollLeft<z.offX*k-0.5)viewport.scrollLeft=z.offX*k;}
+ viewport.addEventListener('scroll',()=>{clampScroll();positionRect($('selection'),selected);positionRect(editor,C.expanded(sheet(),C.rect(active)));paintMarquee();stickPictures();});window.addEventListener('resize',()=>paintSelection());
  // As in Excel, right-clicking a cell or a header selects it unless it is already selected (a header: its whole column or
  // row), so that the menu acts on what was right-clicked.
- grid.addEventListener('contextmenu',e=>{e.preventDefault();const td=e.target.closest('td'),ch=e.target.closest('th[data-col]'),rh=e.target.closest('th[data-row]'),s=sheet(),q=selected;if(td&&!C.within(+td.dataset.r,+td.dataset.c,q))select([+td.dataset.r,+td.dataset.c]);else if(ch&&!(q.r1===0&&q.r2===s.rows-1&&q.c1<=+ch.dataset.col&&+ch.dataset.col<=q.c2))select([0,+ch.dataset.col],[s.rows-1,+ch.dataset.col]);else if(rh&&!(q.c1===0&&q.c2===s.cols-1&&q.r1<=+rh.dataset.row&&+rh.dataset.row<=q.r2))select([+rh.dataset.row,0],[+rh.dataset.row,s.cols-1]);const menu=$('context-menu');menu.hidden=false;menu.style.left=Math.min(e.clientX,window.innerWidth-210)+'px';menu.style.top=Math.min(e.clientY,window.innerHeight-300)+'px';});document.addEventListener('pointerdown',e=>{if(!e.target.closest('#context-menu'))$('context-menu').hidden=true;});
+ grid.addEventListener('contextmenu',e=>{e.preventDefault();const td=e.target.closest('td'),ch=e.target.closest('th[data-col]'),rh=e.target.closest('th[data-row]'),s=sheet(),q=selected;if(td&&!C.within(+td.dataset.r,+td.dataset.c,q))select([+td.dataset.r,+td.dataset.c]);else if(ch&&!(q.r1===0&&q.r2===s.rows-1&&q.c1<=+ch.dataset.col&&+ch.dataset.col<=q.c2))select([0,+ch.dataset.col],[s.rows-1,+ch.dataset.col]);else if(rh&&!(q.c1===0&&q.c2===s.cols-1&&q.r1<=+rh.dataset.row&&+rh.dataset.row<=q.r2))select([+rh.dataset.row,0],[+rh.dataset.row,s.cols-1]);openContextMenu(td?'cell':ch?'col':rh?'row':'cell',e.clientX,e.clientY);});document.addEventListener('pointerdown',e=>{if(!e.target.closest('#context-menu'))$('context-menu').hidden=true;});
+ // The right-click menus of Excel: a cell's (切り取り … 挿入... 削除... 数式と値のクリア リンク), a row header's (… 挿入 削除
+ // 数式と値のクリア 行の高さ...) and a column header's (… 列の幅...); 挿入 on a header inserts rows (columns) only. It opens
+ // with Shift+F10 and the menu key too, for the selection; ↑ ↓ move in it, Enter chooses, Esc closes.
+ function openContextMenu(kind,x,y){const menu=$('context-menu');for(const b of menu.querySelectorAll('[data-menu]'))b.hidden=!b.dataset.menu.split(' ').includes(kind);menu.hidden=false;
+   menu.style.left=Math.max(4,Math.min(x,innerWidth-menu.offsetWidth-4))+'px';menu.style.top=Math.max(4,Math.min(y,innerHeight-menu.offsetHeight-4))+'px';menu.querySelector('button:not([hidden])')?.focus({preventScroll:true});}
+ function openSelectionMenu(){const s=sheet(),q=selected,kind=q.c1===0&&q.c2===s.cols-1?'row':q.r1===0&&q.r2===s.rows-1?'col':'cell',box=cellElement(...active)?.getBoundingClientRect();openContextMenu(kind,box?box.left+box.width/2:100,box?box.top+box.height/2:100);}
+ $('context-menu').addEventListener('keydown',e=>{const items=[...$('context-menu').querySelectorAll('button:not([hidden])')],i=items.indexOf(document.activeElement);
+   if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();items[(i+(e.key==='ArrowDown'?1:-1)+items.length)%items.length]?.focus();}else if(e.key==='Home'||e.key==='End'){e.preventDefault();items[e.key==='Home'?0:items.length-1]?.focus();}
+   else if(e.key==='Escape'||e.key==='Tab'){e.preventDefault();$('context-menu').hidden=true;focusGrid();}});
+ // The menu key on the cell (its editor holds the focus) opens the sheet's menu, not the browser's.
+ editor.addEventListener('contextmenu',e=>{if(editing)return;e.preventDefault();openSelectionMenu();});
  // 図・図形・グループ: pictures, Excel's shapes (shapes.js) and groups float over the cells like Excel's (core.js
  // drawingLayout). An object at the top is anchored to a cell with an offset, so it moves with inserted rows and resized
  // columns; one anchored in frozen rows or columns stays with them, others pass under the frozen cells (3 < 4). Each
@@ -444,7 +992,7 @@
  const isPictureOnly=(html,text)=>!text.trim()&&!/<table[\s>]/i.test(html);
  const uid=prefix=>prefix+Date.now().toString(36)+Math.random().toString(36).slice(2,8);
  const S=C.SHAPES,shapeEditor=$('shape-editor'),ORIGIN=42,HEAD=24;
- let chosen=[],drawingItem=null,shapeDrag=null,shapeTyping=false,shapeClip=null,galleryMode='insert',shapeComposing=false,blockedComposition=false,lastPress={t:0,x:0,y:0},snapGrid=false,snapShapes=false,objectSelect=false;
+ let chosen=[],drawingItem=null,shapeDrag=null,shapeTyping=false,typingFrom='',typingUndone=false,shapeClip=null,galleryMode='insert',shapeComposing=false,blockedComposition=false,lastPress={t:0,x:0,y:0},snapGrid=false,snapShapes=false,objectSelect=false;
  const regroups=new Map(); // an object of a group taken apart → {id, ids}, for 再グループ化
  const zoomFactor=()=>(book.view?.zoom??100)/100;
  const lay=()=>C.drawingLayout(sheet());
@@ -454,10 +1002,10 @@
  /** The point of the sheet under the pointer (px from the top left of A1), for objects outside frozen panes. */
  function sheetPoint(e){const p=surfacePoint(e);return {x:p.x-ORIGIN,y:p.y-HEAD};}
  /** The point of the sheet under the pointer in the pane it is over: over frozen rows (columns) without the scroll. */
- function panePoint(e){const p=sheetPoint(e),s=sheet(),fr=s.freeze?.rows||0,fc=s.freeze?.cols||0;if(!fr&&!fc)return {...p,pane:''};const z=zoomFactor(),vr=viewport.getBoundingClientRect(),L=lay(),
-   ty=(e.clientY-vr.top)/z-HEAD,tx=(e.clientX-vr.left)/z-ORIGIN,inRows=fr>0&&ty<L.rowY(fr),inCols=fc>0&&tx<L.colX(fc);return {x:inCols?tx:p.x,y:inRows?ty:p.y,pane:(inRows?'r':'')+(inCols?'c':'')};}
+ function panePoint(e){const p=sheetPoint(e),s=sheet(),fz=freezeOf(s),fr=fz.rows,fc=fz.cols;if(!fr&&!fc)return {...p,pane:''};const z=zoomFactor(),vr=viewport.getBoundingClientRect(),L=lay(),
+   ty=(e.clientY-vr.top)/z-HEAD,tx=(e.clientX-vr.left)/z-ORIGIN,inRows=fr>0&&ty<L.rowY(fr)-fz.offY,inCols=fc>0&&tx<L.colX(fc)-fz.offX;return {x:inCols?tx+fz.offX:p.x,y:inRows?ty+fz.offY:p.y,pane:(inRows?'r':'')+(inCols?'c':'')};}
  // How far an object anchored in frozen rows or columns is moved with the scroll (stickPictures).
- function frozenShift(s,root){const fr=s.freeze?.rows||0,fc=s.freeze?.cols||0,z=zoomFactor();return {x:root.c<fc?viewport.scrollLeft/z:0,y:root.r<fr?viewport.scrollTop/z:0};}
+ function frozenShift(s,root){const f=freezeOf(s),z=zoomFactor();return {x:root.c>=f.left&&root.c<f.cols?viewport.scrollLeft/z-f.offX:0,y:root.r>=f.top&&root.r<f.rows?viewport.scrollTop/z-f.offY:0};}
  const turn=(x,y,deg)=>{const a=deg*Math.PI/180,c=Math.cos(a),n=Math.sin(a);return [x*c-y*n,x*n+y*c];};
  const flipAttr=p=>p.flipH||p.flipV?' transform="translate('+(p.flipH?p.w:0)+' '+(p.flipV?p.h:0)+') scale('+(p.flipH?-1:1)+' '+(p.flipV?-1:1)+')"':'';
  const HANDLES={nw:[0,0],n:[.5,0],ne:[1,0],e:[1,.5],se:[1,1],s:[.5,1],sw:[0,1],w:[0,.5]};
@@ -476,8 +1024,8 @@
    for(const nm of before.values())next=Math.max(next,num(nm));C.eachDrawing(s,p=>{if(p.name)next=Math.max(next,num(p.name));});
    C.eachDrawing(s,p=>{if(p.name)return;const was=before.get(p.id);if(was!==undefined){if(was!==C.defaultDrawingName(p,now.get(p.id)))p.name=was;}else if(now.get(p.id)<=next)p.name=C.defaultDrawingName(p,++next);});}
  const seenOf=f=>({...f.item,flipH:f.flipH,flipV:f.flipV});
- function placeElement(el,s,f){const fr=s.freeze?.rows||0,fc=s.freeze?.cols||0,root=f.root;el.dataset.freeze=(root.r<fr?'r':'')+(root.c<fc?'c':'');
-   Object.assign(el.style,{left:f.cx-f.w/2+ORIGIN+'px',top:f.cy-f.h/2+HEAD+'px',width:f.w+'px',height:f.h+'px',rotate:Math.round(f.rot*100)/100+'deg',zIndex:root.r<fr&&root.c<fc?'7':root.r<fr||root.c<fc?'5':'3'});}
+ function placeElement(el,s,f){const fz=freezeOf(s),root=f.root,inR=root.r>=fz.top&&root.r<fz.rows,inC=root.c>=fz.left&&root.c<fz.cols;el.dataset.freeze=(inR?'r':'')+(inC?'c':'');
+   Object.assign(el.style,{left:f.cx-f.w/2+ORIGIN+'px',top:f.cy-f.h/2+HEAD+'px',width:f.w+'px',height:f.h+'px',rotate:Math.round(f.rot*100)/100+'deg',zIndex:inR&&inC?'7':inR||inC?'5':'3'});}
  // The handles of a chosen object, in its box before turning: white circles to size it, the circle above to turn it,
  // yellow ones to adjust its form, and a line's two ends (green when connected).
  function handlesHtml(w,h,{line=null,adjusts=[],picture=false}={}){let html='';const dot=(cls,data,x,y,title)=>{html+='<span class="'+cls+'" '+data+' style="left:'+x+'px;top:'+y+'px" title="'+title+'"></span>';};
@@ -499,7 +1047,7 @@
      (key==='drawing'?'':'<g class="shape-hit"'+flipAttr(seen)+'>'+hit+'</g>')+'</svg>';
    if(text&&!(shapeTyping&&on)){const r=S.textRect(seen,w,h),div=document.createElement('div'),span=document.createElement('span');div.className='shape-text';
      Object.assign(div.style,{left:r.l+'px',top:r.t+'px',width:r.r-r.l+'px',height:r.b-r.t+'px',padding:S.MARGIN.y+'px '+S.MARGIN.x+'px',justifyContent:{top:'flex-start',middle:'center',bottom:'flex-end'}[st.valign]},textCss(st));
-     if(hollow&&st.line==='none'){const ts=textEffects(st);if(ts)div.style.textShadow=ts;}span.textContent=text;div.append(span);el.append(div);}
+     if(hollow&&st.line==='none'){const ts=textEffects(st);if(ts)div.style.textShadow=ts;}if(seen.flipV)div.style.transform='rotate(180deg)';span.textContent=text;div.append(span);el.append(div);}
    if(on&&key!=='drawing'){const line=S.isLine(p.shape)?{start:[seen.flipH?w:0,seen.flipV?h:0],end:[seen.flipH?0:w,seen.flipV?0:h],from:!!p.from,to:!!p.to}:null;
      el._handles=handlesHtml(w,h,{line,adjusts:g.handles.map(q=>({x:seen.flipH?w-q.x:q.x,y:seen.flipV?h-q.y:q.y}))});}
    return el;
@@ -520,7 +1068,7 @@
    for(const el of [...layer.children])if(el._handles){const fr=document.createElement('div');fr.className='handle-frame';if(el.dataset.shape)fr.dataset.shape=el.dataset.shape;else fr.dataset.picture=el.dataset.picture;
      fr.dataset.freeze=el.dataset.freeze;Object.assign(fr.style,{left:el.style.left,top:el.style.top,width:el.style.width,height:el.style.height,rotate:el.style.rotate,zIndex:'9'});fr.innerHTML=el._handles;layer.append(fr);}
    $('selection').style.visibility=chosen.length?'hidden':'';stickPictures();updateShapeTab();if(chosen.length)paintPicked();}
- function stickPictures(){const z=(book.view?.zoom??100)/100;for(const el of $('pictures').children){const f=el.dataset.freeze;el.style.translate=f?(f.includes('c')?viewport.scrollLeft/z:0)+'px '+(f.includes('r')?viewport.scrollTop/z:0)+'px':'';}placeShapeEditor();}
+ function stickPictures(){const z=(book.view?.zoom??100)/100,fz=freezeOf(sheet());for(const el of $('pictures').children){const f=el.dataset.freeze;el.style.translate=f?(f.includes('c')?viewport.scrollLeft/z-fz.offX:0)+'px '+(f.includes('r')?viewport.scrollTop/z-fz.offY:0)+'px':'';}placeShapeEditor();}
  // The src of a picture's <img>. An SVG (kept as its text) is made a data URL once, not each time the pictures are drawn;
  // the data of an asset never changes, since a new picture gets a new asset. An SVG with a bind (core.js boundSvg) shows
  // the values of its cells as they are now, so it is made anew each time: the pictures are drawn again with the sheet.
@@ -557,7 +1105,9 @@
    const f=lay().get(p.id),st=S.look(p),shift=frozenShift(s,f.root),r=S.textRect(seenOf(f),f.w,f.h),bx=f.cx-f.w/2+ORIGIN+shift.x,by=f.cy-f.h/2+HEAD+shift.y,left=bx+r.l,width=Math.max(12,r.r-r.l),room=r.b-r.t;
    Object.assign(shapeEditor.style,textCss(st),{left:left+'px',width:width+'px',padding:S.MARGIN.y+'px '+S.MARGIN.x+'px',height:'0px'});
    const need=shapeEditor.scrollHeight,top=by+r.t+(st.valign==='middle'?(room-need)/2:st.valign==='bottom'?room-need:0);
-   Object.assign(shapeEditor.style,{top:top+'px',height:need+'px',rotate:Math.round(f.rot*100)/100+'deg',transformOrigin:(bx+f.w/2-left)+'px '+(by+f.h/2-top)+'px'});}
+   Object.assign(shapeEditor.style,{top:top+'px',height:need+'px',rotate:Math.round(f.rot*100)/100+'deg',transformOrigin:(bx+f.w/2-left)+'px '+(by+f.h/2-top)+'px',transform:''});
+   // Upside down with the text of a flipped shape: turned 180° about the text's box, inside the shape's own turn.
+   if(f.flipV){const dx=(r.l+r.r)/2-f.w/2,dy=(r.t+r.b)/2-f.h/2;Object.assign(shapeEditor.style,{rotate:'',transform:'rotate('+Math.round(f.rot*100)/100+'deg) translate('+dx+'px,'+dy+'px) rotate(180deg) translate('+(-dx)+'px,'+(-dy)+'px)'});}}
  function choose(ids,{focus=true}={}){if(shapeTyping)finishTyping();chosen=[...new Set(ids)];renderPictures();const s=sheet(),p=pickedShape();
    if(p){shapeEditor.value=p.text??'';shapeEditor.setSelectionRange(shapeEditor.value.length,shapeEditor.value.length);}placeShapeEditor();
    if(chosen.length===1){const k=kindOf(lay().get(chosen[0]).item);say(drawingName(s,chosen[0])+' を選択しました。'+(k==='picture'?'ドラッグで移動、白い丸で大きさ・回転、Deleteで削除、Ctrl+Cでコピー':k==='group'?'ドラッグで移動、ハンドルで大きさ・回転、もう一度クリックで中の図形を選択':'ドラッグで移動、ハンドルで大きさ・回転・形の調整、文字を打つと図形に入力、Deleteで削除'));}
@@ -569,9 +1119,12 @@
  function startTyping(){const p=pickedShape();if(!p)return false;if(shapeTyping)return true;
    if(S.isLine(p.shape)){say('線には文字を入力できません');return false;}
    if(p.textLink!==undefined){say('この図形の文字はセル '+p.textLink+' に結び付いています。結び付きを外すには、数式バーを空にして Enter を押します');return false;}
-   shapeTyping=true;shapeEditor.classList.add('typing');renderPictures();say('図形の文字を入力しています。Escで終了');return true;}
+   shapeTyping=true;typingFrom=shapeEditor.value;typingUndone=false;shapeEditor.classList.add('typing');renderPictures();say('図形の文字を入力しています。Escで終了');return true;}
  function finishTyping(){if(!shapeTyping)return;shapeTyping=false;shapeEditor.classList.remove('typing');say('準備完了');const p=pickedShape(),v=shapeEditor.value.replace(/\r\n?/g,'\n');
    if(p&&v!==(p.text??''))transaction(()=>{if(v)p.text=v;else delete p.text;});else renderPictures();}
+ // The character of the chosen shape's shown text nearest to a click (its index in the text), or null.
+ function textOffsetAt(e){const p=pickedShape(),span=p&&[...document.querySelectorAll('#pictures [data-shape] .shape-text span')].find(x=>x.closest('[data-shape]').dataset.shape===p.id),node=span?.firstChild;if(!node||node.nodeType!==3||span.textContent!==(p.text??''))return null;
+   const range=document.createRange();let best=null,dist=Infinity;for(let i=0;i<=node.length;i++){range.setStart(node,Math.max(0,i-1));range.setEnd(node,i||1);const rect=range.getBoundingClientRect();if(!rect.width&&!rect.height)continue;const x=i?rect.right:rect.left,d=Math.hypot(e.clientX-x,(e.clientY-(rect.top+rect.bottom)/2)*3);if(d<dist){dist=d;best=i;}}return best;}
  function caretEnd(){shapeEditor.setSelectionRange(shapeEditor.value.length,shapeEditor.value.length);}
  function addShape(p,note){const s=sheet();let n=0;C.eachDrawing(s,()=>n++);if(n>=1000){error(Error('1シートに置ける図形は1000個までです'));return false;}
    if(!transaction(()=>{C.setDrawings(s,[...C.drawings(s),p]);}))return false;choose([p.id]);showTab('shape');if(note)say(note);return true;}
@@ -580,8 +1133,10 @@
  function removeChosen(note){const ids=[...chosen];if(!ids.length)return;const pics=chosenFrames().every(f=>kindOf(f.item)==='picture');shapeTyping=false;shapeEditor.classList.remove('typing');chosen=[];
    transaction(()=>{C.removeDrawings(sheet(),ids);});focusGrid();say(note||(pics?'画像を削除しました':'図形を削除しました'));}
  function shapeFormat(patch,ids=chosen,{focus=true}={}){const shapes=chosenShapes(lay(),ids),out={};for(const [k,v] of Object.entries(patch)){if(k==='align')out.align=v==='general'?'left':v;else if(C.FIELDS.shapeStyle.includes(k))out[k]=v;}
-   if(!Object.keys(out).length||!shapes.length){say(shapes.length?'この書式は図形には使えません':'この書式は画像には使えません');if(focus)focusGrid();return;}if(shapeTyping)finishTyping();
-   transaction(()=>{for(const p of shapes){const st={...(p.s||{}),...out};for(const [k,v] of Object.entries(out))if(v===null||v===undefined||k==='fill'&&S.isLine(p.shape))delete st[k];if(Object.keys(st).length)p.s=st;else delete p.s;}});if(focus)focusGrid();}
+   if(!Object.keys(out).length||!shapes.length){say(shapes.length?'この書式は図形には使えません':'この書式は画像には使えません');if(focus)focusGrid();return;}const typing=shapeTyping,a=shapeEditor.selectionStart,z=shapeEditor.selectionEnd;if(typing)finishTyping();
+   transaction(()=>{for(const p of shapes){const st={...(p.s||{}),...out};for(const [k,v] of Object.entries(out))if(v===null||v===undefined||k==='fill'&&S.isLine(p.shape))delete st[k];if(Object.keys(st).length)p.s=st;else delete p.s;}});
+   // The text being typed goes on being typed, as in Excel: the next key is not taken for the shape (Backspace deleted it).
+   if(typing&&startTyping()){shapeEditor.focus({preventScroll:true});shapeEditor.setSelectionRange(a,z);return;}if(focus)focusGrid();}
  // Excel's 図形の書式: the order of the objects (前面へ・背面へ), turning and flipping (each about its own centre). A flip
  // mirrors the object where it is seen, so a turned one turns the other way (Excel: turned 30° and flipped is 330°).
  function reorder(kind){if(!chosen.length)return;const s=sheet(),before=JSON.stringify(C.drawings(s));let moved=false;transaction(()=>{moved=C.reorderDrawings(s,chosen,kind);});
@@ -625,8 +1180,8 @@
  function paintPicked(){if(!chosen.length)return;const s=sheet(),L=lay(),fs=chosenFrames(L),shapes=chosenShapes(L),p=shapes[0]||null,st=p?S.look(p):S.look({shape:'rect'}),one=pickedShape(),boxes=shapes.some(q=>!S.isLine(q.shape));
    $('name-box').value=fs.length===1?drawingName(s,fs[0].item.id):'';
    if(formulaEditing!=='shape')$('formula').value=!one||one.textLink===undefined?'':one.textLink==='#REF!'?'=#REF!':one.textLink.replace(/^([A-Z]+)(\d+)$/,'=$$$1$$$2');
-   show('font',st.font);show('font-size',st.size);show('align',st.align);show('valign',st.valign);for(const el of document.querySelectorAll(CELL_ONLY))el.disabled=true;for(const el of document.querySelectorAll(TEXT_FORMATS))el.disabled=!boxes;
-   document.querySelectorAll('[data-style]').forEach(b=>b.setAttribute('aria-pressed',String(!!st[b.dataset.style])));
+   show('font',st.font);show('font-size',st.size);show('align',st.align);show('valign',st.valign);for(const el of controls(CELL_ONLY))el.disabled=true;for(const el of controls(TEXT_FORMATS))el.disabled=!boxes;
+   controls('[data-style]').forEach(b=>b.setAttribute('aria-pressed',String(!!st[b.dataset.style])));
    show('shape-line-width',String(st.lineWidth));show('shape-line-dash',st.lineDash);
    const ends=shapes.length>0&&shapes.every(q=>S.isLine(q.shape)||q.shape==='arc');show('shape-head',st.headEnd);show('shape-tail',st.tailEnd);$('shape-head').disabled=!ends;$('shape-tail').disabled=!ends;
    for(const id of ['shape-line','shape-line-menu','shape-line-width','shape-line-dash','shape-effects'])$(id).disabled=!shapes.length;for(const id of ['shape-fill','shape-fill-menu','shape-change'])$(id).disabled=!boxes;
@@ -687,6 +1242,7 @@
    for(const id of ids){const f=L.get(id);if(!f)continue;C.eachDrawing({shapes:[f.item]},p=>{for(const k of ['from','to'])if(p[k]&&!inMoving(p[k].id))delete p[k];});}}
  $('pictures').addEventListener('pointerdown',e=>{if(e.button!==0&&e.button!==2)return;if(drawingItem){if(e.button===0)startDraw(e);return;}
    const host=e.target.closest('[data-shape],[data-picture],[data-group]');if(!host)return;
+   if(shapeTyping&&e.button===0&&host.dataset.shape===pickedShape()?.id&&!e.target.dataset.handle&&e.target.dataset.adj===undefined){e.preventDefault();e.stopPropagation();shapeEditor.focus({preventScroll:true});caretEnd();return;}
    e.preventDefault();e.stopPropagation();commit();closePopup();const s=sheet(),L=C.drawingLayout(s),hostId=host.dataset.shape??host.dataset.picture??host.dataset.group,handle=e.target.dataset.handle,adj=e.target.dataset.adj;
    if((handle||adj!==undefined)&&chosen.includes(hostId)&&e.button===0){const f=L.get(hostId),kind=adj!==undefined?'adj':handle==='rot'?'rot':handle==='start'||handle==='end'?'end':'size';
      const hr=e.target.getBoundingClientRect(),start=sheetPoint(e),hc=sheetPoint({clientX:hr.left+hr.width/2,clientY:hr.top+hr.height/2});
@@ -728,9 +1284,9 @@
  function dragTo(d,e){const s=sheet(),pt=sheetPoint(e);restore(s,d);const L=C.drawingLayout(s),f=L.get(d.id);if(!f)return;const at={x:pt.x+(d.grab?.x||0)-(d.shift?.x||0),y:pt.y+(d.grab?.y||0)-(d.shift?.y||0)};
    if(d.kind==='move'){let dx=pt.x-d.start.x,dy=pt.y-d.start.y;if(e.shiftKey){if(Math.abs(dx)>Math.abs(dy))dy=0;else dx=0;}[dx,dy]=snapMove(s,L,d.ids,dx,dy,e);
      for(const id of d.ids){const g=L.get(id);if(!g)continue;const b=C.seenBox(g);dx=Math.max(dx,-b.l);dy=Math.max(dy,-b.t);}
-     const fr=s.freeze?.rows||0,fc=s.freeze?.cols||0,z=zoomFactor(),sy=viewport.scrollTop/z,sx=viewport.scrollLeft/z,fy=L.rowY(fr),fx=L.colX(fc);
+     const fz=freezeOf(s),fr=fz.rows,fc=fz.cols,z=zoomFactor(),sy=viewport.scrollTop/z-fz.offY,sx=viewport.scrollLeft/z-fz.offX,fy=L.rowY(fr),fx=L.colX(fc);
      C.placeDrawings(s,L,d.ids.map(id=>{const g=L.get(id),[vx,vy]=S.mat.vector(S.mat.inv(parentMatrix(L,g)),dx,dy);let left=g.left+vx,top=g.top+vy;
-       if(!g.parent){if(fr&&sy){const v=top+(g.item.r<fr?sy:0);top=v<sy+fy?v-sy:v;}if(fc&&sx){const v=left+(g.item.c<fc?sx:0);left=v<sx+fx?v-sx:v;}}return {id,left,top};}));detachMoving(s,d.ids);}
+       if(!g.parent){if(fr&&sy){const v=top+(g.item.r>=fz.top&&g.item.r<fr?sy:0);top=v<sy+fy?v-sy:v;}if(fc&&sx){const v=left+(g.item.c>=fz.left&&g.item.c<fc?sx:0);left=v<sx+fx?v-sx:v;}}return {id,left,top};}));detachMoving(s,d.ids);}
    else if(d.kind==='rot'){let a=Math.atan2(at.y-f.cy,at.x-f.cx)*180/Math.PI+90;a=e.shiftKey?Math.round(a/15)*15:Math.round(a);const delta=a-f.rot,once=f.parent?L.get(f.parent.id).flipH!==L.get(f.parent.id).flipV:false;
      C.placeDrawings(s,L,d.ids.map(id=>{const g=L.get(id);return {id,left:g.left,top:g.top,rot:((g.item.rot||0)+(once?-delta:delta)+3600)%360};}));}
    else if(d.kind==='adj'){const p=f.item,[x,y]=S.mat.apply(S.mat.inv(f.m),at.x,at.y),all=S.adjustTo(p.shape,f.w,f.h,p.adj||{},d.adj,x,y),base=S.adjustValues(p.shape,{}),adj={};
@@ -771,7 +1327,7 @@
    if(d.kind==='draw'){finishDraw(d,e);return;}
    if(d.kind==='marquee'){$('marquee')?.remove();if(!d.moved){objectSelect=false;$('object-select')?.setAttribute('aria-pressed','false');return;}const r=marqueeRect(d),L=lay();
      choose([...L.values()].filter(f=>!f.parent).filter(f=>{const b=C.seenBox(f);return b.l>=r.l&&b.r<=r.r&&b.t>=r.t&&b.b<=r.b;}).map(f=>f.item.id));return;}
-   if(!d.moved){if(d.toggleOff){choose(chosen.filter(id=>id!==d.toggleOff));return;}if(d.drill){choose([d.drill]);return;}if(d.alone){choose([d.alone]);return;}if(d.again&&startTyping())caretEnd();focusGrid();return;}
+   if(!d.moved){if(d.toggleOff){choose(chosen.filter(id=>id!==d.toggleOff));return;}if(d.drill){choose([d.drill]);return;}if(d.alone){choose([d.alone]);return;}if(d.again){const at=textOffsetAt(e);if(startTyping()){if(at===null)caretEnd();else shapeEditor.setSelectionRange(at,at);}}focusGrid();return;}
    const s=sheet();
    // Ctrl+drag leaves the objects where they were and puts copies where they were dragged, as in Excel.
    if(d.kind==='move'&&e.ctrlKey){const moved=C.clone({images:s.images,shapes:s.shapes});restore(s,d);const L0=C.drawingLayout(s),f0=L0.get(d.ids[0]),L1=C.drawingLayout({...s,images:moved.images,shapes:moved.shapes}),f1=L1.get(d.ids[0]);
@@ -779,24 +1335,29 @@
    if(JSON.stringify(d.before.book)!==JSON.stringify(book)){history.push(d.before);if(history.length>100)history.shift();future=[];}render();focusGrid();});
  // Keys while objects are chosen (#shape-editor has the focus).
  function shapeKeydown(e){if(e.isComposing||shapeComposing)return;const cmd=e.ctrlKey||e.metaKey;if(!chosen.length)return;
-   if(shapeTyping){const style=cmd&&!e.altKey?{b:'bold',i:'italic',u:'underline'}[e.key.toLowerCase()]:null;
+   // Alt+← / Alt+→ turn the chosen objects 15° (Excel for the web); never the browser's Back, which left the page.
+   if(e.altKey&&!cmd&&(e.key==='ArrowLeft'||e.key==='ArrowRight')){e.preventDefault();if(!shapeTyping)rotateBy(e.key==='ArrowRight'?15:-15);return;}
+   if(shapeTyping){if(cmd&&!e.altKey&&e.key.toLowerCase()==='z'&&!e.shiftKey){if(shapeEditor.value===typingFrom){e.preventDefault();return;}typingUndone=true;}
+     if(cmd&&!e.altKey&&(e.key.toLowerCase()==='y'||e.key.toLowerCase()==='z'&&e.shiftKey)&&!typingUndone){e.preventDefault();return;}const style=cmd&&!e.altKey?{b:'bold',i:'italic',u:'underline'}[e.key.toLowerCase()]:null;
      if(style){e.preventDefault();const a=shapeEditor.selectionStart,z=shapeEditor.selectionEnd;finishTyping();const p=pickedShape();if(p)shapeFormat({[style]:!S.look(p)[style]},chosen,{focus:false});if(startTyping()){shapeEditor.focus({preventScroll:true});shapeEditor.setSelectionRange(a,z);}return;}
      if(e.key==='Escape'){e.preventDefault();finishTyping();focusGrid();}else if(e.key==='Tab'){e.preventDefault();shapeEditor.setRangeText('\t',shapeEditor.selectionStart,shapeEditor.selectionEnd,'end');placeShapeEditor();}return;}
    if(drawingItem&&e.key==='Escape'){e.preventDefault();endDrawing();say('図形の挿入を取り消しました');return;}
    if(e.key==='Delete'||e.key==='Backspace'){e.preventDefault();removeChosen();return;}
    if(e.key==='Escape'){e.preventDefault();closePopup();unpick();return;}
+   // Ctrl+Shift+Space chooses every object on the sheet (Excel's shortcut).
+   if(cmd&&e.shiftKey&&e.key===' '){e.preventDefault();choose(C.drawings(sheet()).map(p=>p.id));return;}
    if((e.key==='Enter'||e.key==='F2')&&!cmd){e.preventDefault();if(startTyping())caretEnd();return;}
    const arrows={ArrowUp:[0,-1],ArrowDown:[0,1],ArrowLeft:[-1,0],ArrowRight:[1,0]};if(arrows[e.key]&&!cmd&&!e.altKey){e.preventDefault();nudge(...arrows[e.key]);return;}
    if(e.key==='Tab'){e.preventDefault();cycle(e.shiftKey?-1:1);return;}
    if(e.key==='ContextMenu'||e.key==='F10'&&e.shiftKey){e.preventDefault();const f=chosenFrames()[0];if(f){const r=document.querySelector('[data-shape="'+CSS.escape(f.item.id)+'"],[data-picture="'+CSS.escape(f.item.id)+'"],[data-group="'+CSS.escape(f.item.id)+'"]')?.getBoundingClientRect();if(r)openShapeMenu(r.left+r.width/2,r.top+r.height/2);}return;}
    if(cmd){const k=e.key.toLowerCase(),styles={b:'bold',i:'italic',u:'underline'},p=chosenShapes()[0];
      if(k==='z'){e.preventDefault();undo(e.shiftKey);}else if(k==='y'){e.preventDefault();undo(true);}else if(styles[k]){e.preventDefault();if(p)shapeFormat({[styles[k]]:!S.look(p)[styles[k]]});}
-     else if(k==='d'){e.preventDefault();duplicateChosen(10,10,'図形を複製しました');}else if(k==='s'){e.preventDefault();openHandoff();}
+     else if(k==='d'){e.preventDefault();duplicateChosen(16,16,'図形を複製しました');}else if(k==='s'){e.preventDefault();openHandoff();}
      else if(k==='a'){e.preventDefault();const L=lay(),f=L.get(chosen[0]),list=f?.parent?f.parent.group:C.drawings(sheet());choose(list.map(q=>q.id));}
      else if(k==='f'||k==='h'){e.preventDefault();unpick();find(k==='h');}}}
  shapeEditor.addEventListener('keydown',shapeKeydown);
- shapeEditor.addEventListener('beforeinput',e=>{if(!shapeTyping&&!startTyping())e.preventDefault();});
- shapeEditor.addEventListener('compositionstart',()=>{shapeComposing=true;if(!shapeTyping&&!startTyping())blockedComposition=true;});
+ shapeEditor.addEventListener('beforeinput',e=>{if(!shapeTyping){if(startTyping())caretEnd();else e.preventDefault();}});
+ shapeEditor.addEventListener('compositionstart',()=>{shapeComposing=true;if(!shapeTyping){if(startTyping())caretEnd();else blockedComposition=true;}});
  shapeEditor.addEventListener('compositionend',()=>{shapeComposing=false;if(blockedComposition){blockedComposition=false;shapeEditor.value=pickedShape()?.text??'';}else placeShapeEditor();});
  shapeEditor.addEventListener('input',()=>{if(shapeTyping)placeShapeEditor();});
  // Copy, cut and paste of chosen objects. Excel takes them from the browser only as a picture (PNG): drawn with their
@@ -813,7 +1374,7 @@
      const pic=shapePng({...f.item,rot:f.rot,flipH:f.flipH,flipV:f.flipV});return {cx:f.cx,cy:f.cy,w:pic.w,h:pic.h,svg:pic.svg};});
    const l=Math.min(...parts.map(q=>q.cx-q.w/2)),t=Math.min(...parts.map(q=>q.cy-q.h/2)),W=Math.ceil(Math.max(...parts.map(q=>q.cx+q.w/2))-l),H=Math.ceil(Math.max(...parts.map(q=>q.cy+q.h/2))-t);
    return {w:W,h:H,svg:'<svg xmlns="http://www.w3.org/2000/svg" width="'+W+'" height="'+H+'" viewBox="0 0 '+W+' '+H+'">'+parts.map(q=>'<svg x="'+(q.cx-q.w/2-l)+'" y="'+(q.cy-q.h/2-t)+'"'+q.svg.slice(4)).join('')+'</svg>'};}
- async function copyDrawings(cut=false){const s=sheet(),L=C.drawingLayout(s),fs=chosenFrames(L);if(!fs.length)return;const pictureOnly=fs.length===1&&kindOf(fs[0].item)==='picture'&&!fs[0].rot&&!fs[0].flipH&&!fs[0].flipV;
+ async function copyDrawings(cut=false){const s=sheet(),L=C.drawingLayout(s),fs=chosenFrames(L);if(!fs.length)return;endMarquee();const pictureOnly=fs.length===1&&kindOf(fs[0].item)==='picture'&&!fs[0].rot&&!fs[0].flipH&&!fs[0].flipV;
    shapeClip={items:fs.map(f=>{const c=C.clone(f.item);delete c.r;delete c.c;return {item:c,left:f.cx-f.w/2,top:f.cy-f.h/2,rot:f.rot,flipH:f.flipH,flipV:f.flipV};}),w:0,h:0,local:false,sheet:s.id};
    let blob;if(pictureOnly){const p=fs[0].item,data=assets.get(p.asset);blob=C.isSvg(data)?pngBlob(pictureUrl(p),p.w,p.h):pngBlob(data);const clip=shapeClip;clip.ready=Promise.resolve(blob).then(imageSize).then(z=>{if(z){clip.w=z.w;clip.h=z.h;}});}
    else{const pic=fs.length===1&&kindOf(fs[0].item)==='shape'?shapePng({...fs[0].item,rot:fs[0].rot,flipH:fs[0].flipH,flipV:fs[0].flipV}):drawingsPng(L,fs);shapeClip.w=pic.w;shapeClip.h=pic.h;blob=pngBlob(C.pictureSrc(pic.svg),pic.w,pic.h);}
@@ -840,7 +1401,7 @@
    if(image&&isPictureOnly(html,text)){pasteImage(image);return;}if(shapeClip?.local&&!html&&!text.trim()&&!image){pasteDrawings();return;}unpick();pastePayload(html,text);});
  // グループ化 (Excel's 配置 → グループ化): a group of the chosen objects, taking them apart again, and 再グループ化 of what
  // was taken apart.
- function groupChosen(){if(chosen.length<2){say('グループ化するには、図形を2つ以上選んでください');return;}const gid=uid('group-');if(transaction(()=>{C.groupDrawings(sheet(),chosen,gid);chosen=[gid];}))choose([gid]);}
+ function groupChosen(){if(chosen.length<2){say('グループ化するには、図形を2つ以上選んでください');return;}if(chosenFrames().some(f=>f.parent)){error(Error('選択した図形はグループ化できません。'));return;}const gid=uid('group-');if(transaction(()=>{C.groupDrawings(sheet(),chosen,gid);chosen=[gid];}))choose([gid]);}
  function ungroupChosen(){const L=lay(),own=chosenFrames(L).filter(f=>kindOf(f.item)==='group'),groups=own.length?own:[...new Map(chosenFrames(L).filter(f=>f.parent).map(f=>[f.parent.id,L.get(f.parent.id)])).values()];if(!groups.length){say('グループが選ばれていません');return;}let ids=[];
    if(transaction(()=>{for(const f of groups){const kids=C.ungroupDrawing(sheet(),f.item.id);for(const k of kids)regroups.set(k,{id:f.item.id,ids:kids});ids.push(...kids);}chosen=[...ids];}))choose(ids);}
  function regroupChosen(){const info=chosen.map(id=>regroups.get(id)).find(Boolean);if(!regroupable()){say('再グループ化できる図形がありません');return;}
@@ -947,7 +1508,7 @@
    return [a('左揃え','left',2),a('左右中央揃え','center',2),a('右揃え','right',2),a('上揃え','top',2),a('上下中央揃え','middle',2),a('下揃え','bottom',2),'-',a('左右に整列','horizontal',3),a('上下に整列','vertical',3),'-',
      {label:'枠線に合わせる',checked:snapGrid,run:()=>{snapGrid=!snapGrid;if(snapGrid)snapShapes=false;say(snapGrid?'図形を動かすと、セルの枠線に合わせます（Alt を押しながらで合わせない）':'枠線に合わせるのをやめました');focusGrid();}},
      {label:'図形に合わせる',checked:snapShapes,run:()=>{snapShapes=!snapShapes;if(snapShapes)snapGrid=false;say(snapShapes?'図形を動かすと、近くの図形の端と中央に合わせます':'図形に合わせるのをやめました');focusGrid();}}];}
- function groupMenu(){const fs=chosenFrames();return [{label:'グループ化',run:groupChosen,disabled:fs.length<2},{label:'グループ解除',run:ungroupChosen,disabled:!fs.some(f=>kindOf(f.item)==='group'||f.parent)},{label:'再グループ化',run:regroupChosen,disabled:!regroupable()}];}
+ function groupMenu(){const fs=chosenFrames();return [{label:'グループ化',run:groupChosen,disabled:fs.length<2||fs.some(f=>f.parent)},{label:'グループ解除',run:ungroupChosen,disabled:!fs.some(f=>kindOf(f.item)==='group'||f.parent)},{label:'再グループ化',run:regroupChosen,disabled:!regroupable()}];}
  function regroupable(){const L=lay(),info=chosen.map(id=>regroups.get(id)).find(Boolean);return !!info&&!L.has(info.id)&&info.ids.every(id=>L.has(id))&&new Set(info.ids.map(id=>L.get(id).parent)).size===1;}
  // The right-click menu of objects (Excel's, without what the page does not have).
  function openShapeMenu(x,y){const L=lay(),one=pickedShape(),connected=chosenShapes(L).some(p=>p.from||p.to),shapes=chosenShapes(L).length>0,ids=[...chosen],anchor={left:x,bottom:y},boxes=chosenShapes(L).some(p=>!S.isLine(p.shape));
@@ -969,7 +1530,10 @@
    show('pane-reflection',r?String(S.REFLECTIONS.findIndex(q=>q.size===r.size&&q.distance===(r.distance??0)&&q.transparency===(r.transparency??0.5))):'');show('pane-reflection-transparency',r?pct(r.transparency??0.5):'');
    show('pane-reflection-size',r?r.size:'');show('pane-reflection-distance',r?r.distance??0:'');show('pane-reflection-blur',r?r.blur??0:'');
    paintSwatch('pane-glow-color',g?.color||'#4472c4');show('pane-glow-size',g?g.size:'');show('pane-glow-transparency',g?pct(g.transparency??0.6):'');show('pane-soft',st.softEdge||'');
-   show('pane-height',(f.h/CM).toFixed(2));show('pane-width',(f.w/CM).toFixed(2));show('pane-rot',Math.round((f.item.rot||0)*100)/100);}
+   show('pane-height',(f.h/CM).toFixed(2));show('pane-width',(f.w/CM).toFixed(2));show('pane-rot',Math.round((f.item.rot||0)*100)/100);
+   if(chosen.length>1){const fs=chosenFrames(L),looks=shapes.map(q=>S.look(q)),differ=list=>list.some(v=>JSON.stringify(v)!==JSON.stringify(list[0]));
+     for(const [id,get] of [['pane-height',q=>(q.h/CM).toFixed(2)],['pane-width',q=>(q.w/CM).toFixed(2)],['pane-rot',q=>Math.round((q.item.rot||0)*100)/100]])if(differ(fs.map(get)))$(id).value='';
+     for(const [id,get] of [['pane-line-width',x=>x.lineWidth],['pane-line-dash',x=>x.lineDash],['pane-shadow',x=>x.shadow],['pane-soft',x=>x.softEdge],['pane-glow-size',x=>x.glow?.size],['pane-reflection-size',x=>x.reflection?.size]])if(looks.length>1&&differ(looks.map(get)))$(id).value='';}}
  const num=(id,fallback)=>{const v=parseFloat($(id).value);return Number.isFinite(v)?v:fallback;};
  // Each box of the pane's effects, the effect and its value it sets, kept to what Excel takes (a value past a limit
  // goes to the limit, as in Excel's boxes).
@@ -1047,22 +1611,25 @@
  $('object-select').addEventListener('click',()=>{objectSelect=!objectSelect;$('object-select').setAttribute('aria-pressed',String(objectSelect));say(objectSelect?'シートの上をドラッグして囲んだ図形を選びます。もう一度押すか、図形のない所をクリックすると終わります':'準備完了');focusGrid();});
  Object.assign(actions,{textbox:()=>beginDrawing(S.GALLERY.flatMap(([,items])=>items).find(i=>i.textbox)),'shape-front':()=>reorder('front'),'shape-back':()=>reorder('back'),
    'shape-forward':()=>reorder('forward'),'shape-backward':()=>reorder('backward'),'shape-rot-right':()=>rotateBy(90),'shape-rot-left':()=>rotateBy(-90),'shape-flip-v':()=>flip('v'),'shape-flip-h':()=>flip('h')});
- {const cellCopy=actions.copy;actions.copy=()=>chosen.length?copyDrawings():cellCopy();}
- // The state handed to the AI: the whole book with the view and the pictures in use. It is taken once each time the
- // dialog opens, so that switching between TOON and JSON shows the same state.
- function handoffState(){commit();const state=C.clone(book);state.view={...state.view,zoom:book.view?.zoom??100,selection:{...selected},active:[...active],scrollTop:viewport.scrollTop,scrollLeft:viewport.scrollLeft};const used={};for(const s of state.sheets)C.eachDrawing(s,p=>{if(p.asset&&assets.has(p.asset))used[p.asset]=assets.get(p.asset);});if(Object.keys(used).length)state.assets=used;return {schema:'excel-html-state/v1',workbookId:baseline.id,baseRevision:baseline.revision,exportedAt:new Date().toISOString(),workbook:state};}
+ {const cellCopy=actions.copy,cellCut=actions.cut;actions.copy=()=>chosen.length?copyDrawings():cellCopy();actions.cut=()=>chosen.length?copyDrawings(true):cellCut();}
+ // The state handed to the AI: the whole book with each sheet's view and the pictures in use. It is taken once each time
+ // the dialog opens, so that switching between TOON and JSON shows the same state. A view is written inside its sheet
+ // (after id, name, rows and cols, to be found), its cells and selection within the sheet as it is now.
+ function sheetViewState(s){const v=views.get(s.id)||{},at=p=>[Math.max(0,Math.min(s.rows-1,p[0])),Math.max(0,Math.min(s.cols-1,p[1]))],a=at(v.active||(v.selection?[v.selection.r1,v.selection.c1]:[0,0])),q=v.selection||C.rect(a);
+   return {zoom:v.zoom??100,active:a,selection:C.rect(at([q.r1,q.c1]),at([q.r2,q.c2])),scrollTop:Math.max(0,v.scrollTop||0),scrollLeft:Math.max(0,v.scrollLeft||0)};}
+ function handoffState(){commit();syncView(true);const state=C.clone(book);delete state.view;state.sheets=state.sheets.map(s=>{const {id,name,rows,cols,...rest}=s;return {id,name,rows,cols,view:sheetViewState(s),...rest};});const used={};for(const s of state.sheets)C.eachDrawing(s,p=>{if(p.asset&&assets.has(p.asset))used[p.asset]=assets.get(p.asset);});if(Object.keys(used).length)state.assets=used;return {schema:'excel-html-state/v1',workbookId:baseline.id,baseRevision:baseline.revision,exportedAt:new Date().toISOString(),workbook:state};}
  let handoff=null;
  // The text in the chosen format (TOON unless JSON is chosen). If it cannot be written, the reason is shown instead.
  function showHandoff(){const format=document.querySelector('input[name="handoff-format"]:checked')?.value??'toon';let text;try{text=C.stateText(handoff,format);}catch(e){$('handoff-text').value='';$('handoff-result').textContent=e.message;return;}$('handoff-text').value=text;$('handoff-result').textContent=text.length>500000?'テキストが大きい（約'+(text.length/1048576).toFixed(1)+'MB）ため、チャットに貼ると途中で切れることがあります。Claude Codeをこのパソコンで動かしているときは、「テキストをコピー」を押してから伝えれば、貼り付けずに渡せます。そうでなければ、「テキストをエクスポート」で保存したファイルを渡してください。':'';}
  function openHandoff(){handoff=handoffState();showHandoff();$('handoff-dialog').showModal();}
  for(const radio of document.querySelectorAll('input[name="handoff-format"]'))radio.onchange=showHandoff;
  $('handoff').onclick=openHandoff;
- $('copy-state').onclick=async()=>{const text=$('handoff-text').value;if(!text)return;try{await navigator.clipboard.writeText(text);}catch(_){$('handoff-text').select();if(!document.execCommand('copy')){$('handoff-result').textContent='コピーできませんでした。テキストを選択してCtrl+Cを押してください。';return;}}savedState=JSON.stringify(book);$('dirty-state').textContent='編集状態をコピー済み';$('handoff-result').textContent='編集状態をコピーしました';};
- $('download-state').onclick=()=>{const text=$('handoff-text').value;if(!text)return;const blob=new Blob([text],{type:'text/plain;charset=utf-8'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=book.title.replace(/[\\/:*?"<>|]/g,'_')+'-edits.txt';a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);savedState=JSON.stringify(book);$('dirty-state').textContent='編集状態を書き出し済み';$('handoff-result').textContent='テキストのダウンロードを開始しました';};
- $('help-open').onclick=()=>$('help-dialog').showModal();window.addEventListener('beforeunload',e=>{if(dirty()){e.preventDefault();e.returnValue='';}});
- for(const dlg of document.querySelectorAll('dialog'))dlg.addEventListener('close',focusGrid);
+ $('copy-state').onclick=async()=>{const text=$('handoff-text').value;if(!text)return;try{await navigator.clipboard.writeText(text);}catch(_){$('handoff-text').select();if(!document.execCommand('copy')){$('handoff-result').textContent='コピーできませんでした。テキストを選択してCtrl+Cを押してください。';return;}}savedState=content();$('dirty-state').textContent='編集状態をコピー済み';$('handoff-result').textContent='編集状態をコピーしました';};
+ $('download-state').onclick=()=>{const text=$('handoff-text').value;if(!text)return;const blob=new Blob([text],{type:'text/plain;charset=utf-8'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=book.title.replace(/[\\/:*?"<>|]/g,'_')+'-edits.txt';a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);savedState=content();$('dirty-state').textContent='編集状態を書き出し済み';$('handoff-result').textContent='テキストのダウンロードを開始しました';};
+ // The help opens at its beginning (its only button, 閉じる, is at its end and takes the focus).
+ $('help-open').onclick=()=>{const d=$('help-dialog');d.showModal();d.scrollTop=0;};window.addEventListener('beforeunload',e=>{if(dirty()||editing||shapeTyping){e.preventDefault();e.returnValue='';}});
  document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'&&!modalOpen()){e.preventDefault();openHandoff();}});
  // A new screen scale (another monitor, the browser's zoom) changes how wide borders are drawn: the rows are laid out again.
  (function watchScale(){const q=matchMedia('(resolution: '+(window.devicePixelRatio||1)+'dppx)');q.addEventListener('change',()=>{render();watchScale();},{once:true});})();
- if(book.view?.active)active=book.view.active;if(book.view?.selection)selected=book.view.selection;anchor=[...active];render();viewport.scrollTop=book.view?.scrollTop??0;viewport.scrollLeft=book.view?.scrollLeft??0;focusGrid();
+ loadView();render();restoreScroll();focusGrid();
 })();

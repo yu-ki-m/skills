@@ -42,7 +42,7 @@ test('範囲の中を Enter で巡って画面の上の外のセルに移って�
   assert.equal(await active(), 'cell-B90', 'Shift+Enter で、範囲の最後のセルへ巡る');
   assert.notEqual(await hidden(x, 'B1'), null, '前提: このとき B1 は画面の上の外にある');
   await x.press('Enter');
-  assert.equal(await x.nameBox(), 'B1:B90');
+  assert.equal(await x.selection(), 'B1:B90');
   assert.equal(await active(), 'cell-B1', 'Enter で、範囲の最初のセルへ巡る');
   assert.equal(await hidden(x), null);
 });
@@ -51,12 +51,12 @@ test('Shift+矢印で範囲を上や左へ広げても、動いている端の�
   const x = await env.open(t, blankBook({sheet: {rows: 120, cols: 40}}));
   await x.select('A60');
   await press(x, 'Shift+ArrowUp', 40);
-  assert.equal(await x.nameBox(), 'A20:A60');
+  assert.equal(await x.selection(), 'A20:A60');
   assert.equal(await hidden(x, 'A20'), null, 'Shift+↑で画面の上の外へ広げたとき');
   await x.select('A5');
   await press(x, 'ArrowRight', 35);
   await press(x, 'Shift+ArrowLeft', 34);
-  assert.equal(await x.nameBox(), 'B5:AJ5');
+  assert.equal(await x.selection(), 'B5:AJ5');
   assert.equal(await hidden(x, 'B5'), null, 'Shift+←で画面の左の外へ広げたとき');
 });
 

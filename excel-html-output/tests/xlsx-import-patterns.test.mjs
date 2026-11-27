@@ -102,10 +102,10 @@ test('フォント名は、日本語の名前をリボンの一覧と同じ英�
   for (const name of ['游ゴシック', 'メイリオ', 'ＭＳ Ｐゴシック']) assert.ok(ribbonFonts.includes(names[name]), `${name} のセルを選ぶと、リボンのフォントの欄にその名前が出る`);
 });
 
-test('フォントの太字・斜体・取り消し線・下線の種類・上付き、名前や大きさのないフォント、HTMLの範囲（6〜96pt）の外の大きさを読む', () => {
+test('フォントの太字・斜体・取り消し線・下線の種類・上付き、名前や大きさのないフォント、Excelの範囲（1〜409pt）の外の大きさを読む', () => {
   const fonts = [FONT, '<font><b/></font>', '<font><b val="0"/><i val="false"/><strike/><sz val="11"/><name val="游ゴシック"/></font>',
     ...['double', 'singleAccounting', 'none'].map(u => `<font><u val="${u}"/><sz val="11"/><name val="游ゴシック"/></font>`), '<font><u/><sz val="11"/><name val="游ゴシック"/></font>',
-    '<font><vertAlign val="superscript"/><sz val="11"/><name val="游ゴシック"/></font>', '<font><sz val="4"/><name val="游ゴシック"/></font>', '<font><sz val="120"/><name val="游ゴシック"/></font>'];
+    '<font><vertAlign val="superscript"/><sz val="11"/><name val="游ゴシック"/></font>', '<font><sz val="0.5"/><name val="游ゴシック"/></font>', '<font><sz val="500"/><name val="游ゴシック"/></font>'];
   const result = readStyled({fonts, xfs: fonts.slice(1).map((_, i) => xf({font: i + 1}))}), cells = cellsOf(result);
   assert.deepEqual(cells.A1.s, {bold: true}, '名前と大きさのないフォントは、游ゴシック11pt');
   assert.deepEqual(cells.A2.s, {strike: true}, 'val="0"・val="false" はその書式なし');
@@ -115,8 +115,8 @@ test('フォントの太字・斜体・取り消し線・下線の種類・上�
   assert.ok(!warned(result, /下線（none）/));
   assert.equal(cells.A7.s, undefined);
   assert.ok(warned(result, /上付き・下付きの文字は、普通の文字にした/));
-  assert.deepEqual([cells.A8.s, cells.A9.s], [{size: 6}, {size: 96}]);
-  assert.ok(warned(result, /文字の大きさ 4pt は 6pt にした/) && warned(result, /文字の大きさ 120pt は 96pt にした/));
+  assert.deepEqual([cells.A8.s, cells.A9.s], [{size: 1}, {size: 409}]);
+  assert.ok(warned(result, /文字の大きさ 0.5pt は 1pt にした/) && warned(result, /文字の大きさ 500pt は 409pt にした/));
 });
 
 test('横位置・縦位置・折り返し・インデントを読み、HTMLにない配置・16以上のインデント・回転・縮小して全体を表示は、近いものにするか外して知らせる', () => {
@@ -136,19 +136,20 @@ test('横位置・縦位置・折り返し・インデントを読み、HTMLに�
   assert.ok(!warned(result, /横位置（(left|center|right)）/) && !warned(result, /縦位置（(top|center|bottom)）/), 'HTMLにある配置は知らせない');
 });
 
-test('表示形式は、HTMLにある10種類ならそのまま、ないものは近い形式にし、色・条件・漢数字の指定や負の数の別の書き方があれば同じ表示ではないとする', () => {
+test('表示形式は、HTMLにあるものならそのまま、ないものは近い形式にし、色・条件・漢数字の指定や負の数の別の書き方があれば同じ表示ではないとする', () => {
   // [Excelの表示形式, HTMLの表示形式, 同じ表示か]
   const cases = [
     ['General', 'General', true], ['G/標準', 'General', true], ['0', '0', true], ['0.00', '0.00', true], ['#,##0', '#,##0', true], ['#,##0.00', '#,##0.00', true],
     ['0%', '0%', true], ['0.00%', '0.00%', true], ['@', '@', true], ['yyyy/mm/dd', 'yyyy/mm/dd', true], ['"¥"#,##0', '¥#,##0', true], ['[$¥-411]#,##0', '¥#,##0', true],
     ['#,##0;-#,##0', '#,##0', true], ['0_ ', '0', true],
-    ['#,##0;[Red]-#,##0', '#,##0', false], ['#,##0_);(#,##0)', '#,##0', false], ['"¥"#,##0;"¥"\\-#,##0', '¥#,##0', false], ['#,##0;-#,##0;"-"', '#,##0', false],
+    ['#,##0;[Red]-#,##0', '#,##0;[赤]-#,##0', true], ['#,##0;[Red]\\-#,##0', '#,##0;[赤]-#,##0', true], ['"¥"#,##0;[Red]"¥"\\-#,##0', '¥#,##0;[赤]¥-#,##0', true],
+    ['#,##0;[Blue]-#,##0', '#,##0', false], ['#,##0_);(#,##0)', '#,##0', false], ['"¥"#,##0;"¥"\\-#,##0', '¥#,##0', false], ['#,##0;-#,##0;"-"', '#,##0', false],
     ['[Red]#,##0', '#,##0', false], ['[Blue]0.00', '0.00', false], ['[>=100]0', '0', false], ['[DBNum1]0', '0', false],
-    ['0.0', '0.00', false], ['0.000', '0.00', false], ['#,##0.0', '#,##0.00', false], ['0.0%', '0.00%', false], ['￥#,##0', '¥#,##0', false], ['#,##0"円"', '#,##0', false],
-    ['yyyy/m/d', 'yyyy/mm/dd', false], ['m/d/yy', 'yyyy/mm/dd', false], ['yyyy"年"m"月"d"日"', 'yyyy/mm/dd', false], ['[$-411]ggge"年"m"月"d"日"', 'yyyy/mm/dd', false],
-    ['mmm-yy', 'yyyy/mm/dd', false], ['yyyy/m/d h:mm', 'yyyy/mm/dd', false],
-    ['h:mm', 'General', false], ['h:mm:ss AM/PM', 'General', false], ['[h]:mm:ss', 'General', false], ['mm:ss', 'General', false], ['h"時"mm"分"', 'General', false],
-    ['0.00E+00', 'General', false], ['# ?/?', 'General', false], [';;;', 'General', false], ['"(株)"@', 'General', false]];
+    ['0.0', '0.00', false], ['0.000', '0.00', false], ['#,##0.0', '#,##0.00', false], ['0.0%', '0.0%', true], ['0.000%', '0.00%', false], ['￥#,##0', '¥#,##0', false], ['#,##0"円"', '#,##0', false],
+    ['yyyy/m/d', 'yyyy/m/d', true], ['yyyy/m/d;@', 'yyyy/m/d', true], ['m/d/yy', 'yyyy/m/d', false], ['yyyy"年"m"月"d"日"', 'yyyy"年"m"月"d"日"', true], ['[$-411]ggge"年"m"月"d"日"', '[$-411]ggge"年"m"月"d"日"', true],
+    ['m"月"d"日"', 'm"月"d"日"', true], ['[$-411]ge.m.d', '[$-411]ge.m.d', true], ['mmm-yy', 'yyyy/m/d', false], ['yyyy/m/d h:mm', 'yyyy/m/d h:mm', true], ['yy/mm/dd', 'yyyy/mm/dd', false],
+    ['h:mm', 'h:mm', true], ['h:mm:ss AM/PM', 'h:mm:ss AM/PM', true], ['[h]:mm:ss', '[h]:mm:ss', true], ['mm:ss', 'h:mm:ss', false], ['h"時"mm"分"', 'h:mm', false],
+    ['0.00E+00', '0.00E+00', true], ['##0.0E+0', '0.00E+00', false], ['# ?/?', '# ?/?', true], ['# ??/??', '# ?/?', false], [';;;', 'General', false], ['"(株)"@', 'General', false]];
   const wrong = cases.filter(([code, fmt, exact]) => { const got = mapFormat(code); return got.fmt !== fmt || got.exact !== exact; })
     .map(([code, fmt, exact]) => `${code}: ${JSON.stringify(mapFormat(code))}（期待 ${fmt}、${exact}）`);
   assert.deepEqual(wrong, []);
@@ -175,7 +176,7 @@ test('セルの値は、真偽値・数式でない文字列（t="str"）・時�
     '<c r="G1" t="s"><v>5</v></c><c r="H1"><v>1E+3</v></c></row></sheetData>';
   const result = fromXlsx(miniXlsx({sheet, strings: '<si><t>a</t></si>'})), cells = cellsOf(result);
   assert.deepEqual([cells.A1, cells.B1, cells.C1, cells.D1], [{t: 'b', v: true}, {t: 'b', v: false}, {t: 'b', v: true}, {t: 's', v: '文字'}]);
-  assert.deepEqual(cells.E1, {t: 'n', v: 46023.5, s: {numFmt: 'yyyy/mm/dd'}}, '2026-01-01 12:00 は 46023.5');
+  assert.deepEqual(cells.E1, {t: 'n', v: 46023.5, s: {numFmt: 'yyyy/m/d'}}, '2026-01-01 12:00 は 46023.5（表示形式 14 は yyyy/m/d）');
   assert.equal(cells.F1.v, '前後');
   assert.ok(warned(result, /文字ごとに違う書式.*F1/));
   assert.equal(cells.G1, undefined, '共有文字列の表にない番号は、空のセル');
@@ -213,7 +214,7 @@ test('行の高さが決まっていない行は、Excelが中の文字に合わ
     '<row r="6"><c r="A6" s="1" t="inlineStr"><is><t>2行の結合</t></is></c></row></sheetData><mergeCells count="1"><mergeCell ref="A6:A7"/></mergeCells>';
   const result = fromXlsx(miniXlsx({sheet, styles: stylesXml({fonts, xfs: [1, 2, 3].map(font => xf({font}))})}));
   assert.deepEqual(result.workbook.sheets[0].rowHeights.slice(0, 7), [50, 273, 25, 25, 40, 25, 25],
-    '22pt は 18.75 × 22 ÷ 11 = 37.5pt、120pt は204.5pt（文字はHTMLの上限の96pt）。Excelと同じく、複数の行にまたがる結合セルの文字には合わせない');
+    '22pt は 18.75 × 22 ÷ 11 = 37.5pt、120pt は204.5pt。Excelと同じく、複数の行にまたがる結合セルの文字には合わせない');
   assert.deepEqual(result.notes.S.sheet.filter(n => n.item === 'rowHeight'), [{item: 'rowHeight', rows: [1, 2, 3], reason: 'Excelが中の文字に合わせて決める高さは、近い値'}],
     '高さを決めた行（5行目）と、標準の文字だけの行（4行目）には付けない');
 });
@@ -231,15 +232,15 @@ test('配列数式とデータテーブルは値にして知らせ、数式が�
   assert.deepEqual([s.rows, s.cols], [200, 30], '数式が参照する A200 と AD1 が表に入る');
 });
 
-test('http(s) でないリンク（ブックの中の場所・メール・ファイル）は移さずに知らせ、http(s) のリンクは大文字で書かれていても移す', () => {
+test('http(s)・mailto でないリンク（ブックの中の場所・ファイル）は移さずに知らせ、http(s) とメール（mailto）のリンクは大文字で書かれていても移す', () => {
   const sheet = '<sheetData><row r="1">' + ['A1', 'B1', 'C1', 'D1'].map(a => `<c r="${a}" t="inlineStr"><is><t>${a}</t></is></c>`).join('') + '</row></sheetData>' +
     '<hyperlinks><hyperlink ref="A1" location="\'別のシート\'!A1" display="A1"/><hyperlink ref="B1" r:id="rId1"/><hyperlink ref="C1" r:id="rId2"/><hyperlink ref="D1" r:id="rId3"/></hyperlinks>';
   const rels = [['rId1', 'hyperlink', 'mailto:someone@example.com', true], ['rId2', 'hyperlink', 'file:///C:/work/a.xlsx', true], ['rId3', 'hyperlink', 'HTTPS://EXAMPLE.COM/', true]];
   const result = fromXlsx(handXlsx({sheets: [{name: 'S', xml: sheet, rels}]})), cells = cellsOf(result);
-  assert.deepEqual(['A1', 'B1', 'C1', 'D1'].map(a => cells[a].link), [undefined, undefined, undefined, 'HTTPS://EXAMPLE.COM/']);
-  assert.ok(result.warnings.includes("シート「S」：次のリンクは、http(s) のリンクでないので移せない: A1（#'別のシート'!A1）、B1（mailto:someone@example.com）、C1（file:///C:/work/a.xlsx）"),
+  assert.deepEqual(['A1', 'B1', 'C1', 'D1'].map(a => cells[a].link), [undefined, 'mailto:someone@example.com', undefined, 'HTTPS://EXAMPLE.COM/']);
+  assert.ok(result.warnings.includes("シート「S」：次のリンクは、http(s) や mailto のリンクでないので移せない: A1（#'別のシート'!A1）、C1（file:///C:/work/a.xlsx）"),
     'リンクがいくつあっても、全部を知らせる');
-  for (const a of ['A1', 'B1', 'C1']) assert.deepEqual(result.notes.S.cells[a], [{fields: ['hyperlink', 'color', 'underline'], reason: 'http(s) 以外のリンク'}], a);
+  for (const a of ['A1', 'C1']) assert.deepEqual(result.notes.S.cells[a], [{fields: ['hyperlink', 'color', 'underline'], reason: 'http(s)・mailto 以外のリンク'}], a);
 });
 
 test('結合で隠れたセルの値は、Excelでも表示されないので読み込まずに、そのセルを全部知らせる', () => {
@@ -300,17 +301,16 @@ test('非表示の行（hidden・高さ0）は既定の高さで表示し、HTML
   assert.deepEqual(result.notes.S.sheet.filter(n => n.item === 'rowHeight'), [{item: 'rowHeight', rows: [3, 4], reason: '非表示の行'}, {item: 'rowHeight', rows: [5], reason: '高さの範囲'}]);
 });
 
-test('枠の固定（列だけ・frozenSplit）を読み、途中からの固定・結合をまたぐ固定・ウィンドウの分割は、移せる形にするか外して知らせる', () => {
+test('枠の固定（列だけ・frozenSplit）、途中からの固定（topRow）、結合をまたぐ固定を読み、ウィンドウの分割は外して知らせる', () => {
   const read = (view, after = '') => fromXlsx(miniXlsx({sheet: `<sheetViews>${view}</sheetViews><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>${after}`}));
   assert.deepEqual(read('<sheetView workbookViewId="0"><pane xSplit="2" topLeftCell="C1" activePane="topRight" state="frozen"/></sheetView>').workbook.sheets[0].freeze, {rows: 0, cols: 2});
   assert.deepEqual(read('<sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozenSplit"/></sheetView>').workbook.sheets[0].freeze, {rows: 1, cols: 0});
   const scrolled = read('<sheetView workbookViewId="0" topLeftCell="A5"><pane ySplit="2" topLeftCell="A7" activePane="bottomLeft" state="frozen"/></sheetView>');
-  assert.deepEqual(scrolled.workbook.sheets[0].freeze, {rows: 2, cols: 0});
-  assert.ok(warned(scrolled, /固定した行・列は、表の先頭からの固定にした（Excelでは途中から固定していた）/));
+  assert.deepEqual(scrolled.workbook.sheets[0].freeze, {rows: 6, cols: 0, topRow: 4}, '5〜6行目を固定（Excelと同じく、その上の行は固定のあいだ見えない）');
+  assert.ok(!scrolled.warnings.some(w => /固定/.test(w)), '知らせることはない');
   const crossing = read('<sheetView workbookViewId="0"><pane ySplit="2" topLeftCell="A3" activePane="bottomLeft" state="frozen"/></sheetView>', '<mergeCells count="1"><mergeCell ref="A2:A3"/></mergeCells>');
-  assert.equal(crossing.workbook.sheets[0].freeze, undefined);
-  assert.ok(warned(crossing, /固定の境目をまたぐ結合セルがあるので、枠の固定は移せなかった/));
-  assert.ok(crossing.notes.S.sheet.some(n => n.item === 'freeze'));
+  assert.deepEqual(crossing.workbook.sheets[0].freeze, {rows: 2, cols: 0}, '結合セルが境目をまたいでも、Excelと同じく固定する');
+  assert.ok(!crossing.notes.S.sheet.some(n => n.item === 'freeze'));
   const split = read('<sheetView workbookViewId="0"><pane xSplit="2000" ySplit="1000" topLeftCell="C5" activePane="bottomRight"/></sheetView>');
   assert.equal(split.workbook.sheets[0].freeze, undefined);
   assert.ok(warned(split, /ウィンドウの分割は移せない/));
@@ -319,12 +319,12 @@ test('枠の固定（列だけ・frozenSplit）を読み、途中からの固定
 test('選択は最初の範囲を読み、表の外のアクティブなセルは読まず、倍率はHTMLの範囲（50〜200%）に収めて知らせ、枠線の false も読む', () => {
   const read = view => fromXlsx(miniXlsx({sheet: `<sheetViews>${view}</sheetViews><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>`}));
   const multi = read('<sheetView showGridLines="false" workbookViewId="0"><selection activeCell="B2" sqref="B2:C3 E5"/></sheetView>');
-  assert.deepEqual(multi.workbook.view, {zoom: 100, active: [1, 1], selection: {r1: 1, c1: 1, r2: 2, c2: 2}});
+  assert.deepEqual(multi.workbook.sheets[0].view, {zoom: 100, active: [1, 1], selection: {r1: 1, c1: 1, r2: 2, c2: 2}});
   assert.equal(multi.workbook.sheets[0].gridlines, false);
-  assert.deepEqual(read('<sheetView workbookViewId="0"><selection activeCell="Z900" sqref="Z900"/></sheetView>').workbook.view, {zoom: 100});
+  assert.deepEqual(read('<sheetView workbookViewId="0"><selection activeCell="Z900" sqref="Z900"/></sheetView>').workbook.sheets[0].view, {zoom: 100});
   for (const [zoom, want] of [[300, 200], [25, 50]]) {
     const result = read(`<sheetView zoomScale="${zoom}" workbookViewId="0"/>`);
-    assert.equal(result.workbook.view.zoom, want);
+    assert.equal(result.workbook.sheets[0].view.zoom, want);
     assert.deepEqual(result.warnings, [`シート「S」：倍率 ${zoom}% は ${want}% にした（HTMLは50〜200%）`], '同じことを2回知らせない');
     assert.deepEqual(result.notes.S.sheet.filter(n => n.item === 'zoom'), [{item: 'zoom', reason: 'HTMLの倍率は50〜200%'}]);
   }
@@ -469,7 +469,7 @@ test('数式のまま移した数式は、Excelが保存したエラーの値と
   assert.ok(warned(result, /HTMLで計算した値が、Excelが保存していた値と違う数式がある: S!C1（HTML 1、Excel "#N\/A"）/));
 });
 
-test('循環参照の数式は、計算の仕組みを直す候補として知らせない（HTMLは #CIRC! で、build.py が循環参照として知らせる）', () => {
+test('循環参照の数式は、計算の仕組みを直す候補として知らせない（HTMLは Excel と同じく 0 で、build.py が循環参照として知らせる）', () => {
   const sheet = '<sheetData><row r="1"><c r="A1"><f>B1+1</f><v>0</v></c><c r="B1"><f>A1+1</f><v>0</v></c><c r="C1"><f>A1*2</f><v>0</v></c></row></sheetData>';
   const result = fromXlsx(miniXlsx({sheet}));
   assert.deepEqual([cellsOf(result).A1.f, cellsOf(result).B1.f], ['=B1+1', '=A1+1'], '数式のまま移す');

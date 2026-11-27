@@ -58,7 +58,7 @@ test('作り直した後のHTMLに、作り直す前の版から書き出した�
 test('反映済みの編集状態をもう一度渡すと（コピーし直し忘れ）、反映済みと伝えて止め、HTMLを書き換えない', () => {
   const folder = newFolder('stale');
   const html = buildBook(fixture('book'), folder, '表.html');
-  writeFileSync(join(folder, 'state.txt'), stateText(html, w => { w.sheets[0].cells.B4.v = '反映した'; w.sheets[0].cells.H1 = {t: 'f', f: '=SUMSQ(1,2)'}; }), 'utf8');
+  writeFileSync(join(folder, 'state.txt'), stateText(html, w => { w.sheets[0].cells.B4.v = '反映した'; w.sheets[0].cells.H1 = {t: 'f', f: '=DEVSQ(1,2)'}; }), 'utf8');
   const first = runBuild(['--base', html, '--state', join(folder, 'state.txt')]);
   assert.equal(first.status, 0, first.stderr);
   assert.match(first.stderr, /^注意: HTMLでは計算できない数式があります/m);

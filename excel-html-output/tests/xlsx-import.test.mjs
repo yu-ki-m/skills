@@ -43,7 +43,9 @@ test('Excelの列幅・行の高さ・枠の固定・枠線・倍率・選択・
   assert.deepEqual(s.freeze, {rows: 3, cols: 0});
   assert.equal(w.sheets[1].gridlines, false);
   assert.equal(w.activeSheet, 's1');
-  assert.deepEqual(w.view, {zoom: 120, active: [4, 1], selection: {r1: 4, c1: 1, r2: 4, c2: 1}});
+  assert.deepEqual(s.view, {zoom: 120, active: [4, 1], selection: {r1: 4, c1: 1, r2: 4, c2: 1}}, '倍率と選択は、シートごとに移す');
+  assert.equal(w.sheets[1].view.zoom, 100, 'もう1つのシートは、そのシートの倍率（Excel もシートごとに倍率を持つ）');
+  assert.equal(w.view, undefined);
   assert.deepEqual(s.images, [{id: 'pic-1', name: '図 2', asset: 'img-1', r: 13, c: 1, x: 8, y: 4, w: 120, h: 60}], 'Excelの名前（図 2）のまま');
   assert.match(w.assets['img-1'], /^data:image\/png;base64,iVBOR/);
   assert.ok(s.rows >= 16 && s.cols >= 8, '値のある範囲より少し広く取る');
@@ -60,13 +62,13 @@ test('数式は、HTMLで計算できれば数式のまま、できなければE
 });
 
 test('計算できるかは core.js に問い合わせて決めるので、core.js にある関数なら数式のまま残る', () => {
-  const book = miniXlsx({sheet: '<sheetData><row r="1"><c r="A1"><f>ABS(-3)+MOD(7,4)</f><v>6</v></c><c r="B1"><f>SUMSQ(2,4)</f><v>20</v></c>' +
+  const book = miniXlsx({sheet: '<sheetData><row r="1"><c r="A1"><f>ABS(-3)+MOD(7,4)</f><v>6</v></c><c r="B1"><f>DEVSQ(2,4)</f><v>2</v></c>' +
     '<c r="C1"><f>_xlfn.BITAND(6,3)</f><v>2</v></c><c r="D1"><f>SUM(A1:A600)</f><v>6</v></c><c r="E1"><f>SUMIF(A1:A1,"&gt;1")</f><v>6</v></c>' +
     '<c r="F1"><f>_xlfn.IFS(TRUE,1)</f><v>1</v></c></row></sheetData>'});
   const result = fromXlsx(book), cells = result.workbook.sheets[0].cells;
   assert.deepEqual([cells.A1.f, cells.E1.f, cells.F1.f], ['=ABS(-3)+MOD(7,4)', '=SUMIF(A1:A1,">1")', '=IFS(TRUE,1)']);
-  assert.deepEqual([cells.B1, cells.C1, cells.D1], [{t: 'n', v: 20}, {t: 'n', v: 2}, {t: 'n', v: 6}], 'core.js にない関数と、上限の外を参照する式は値');
-  assert.ok(warned(result, /SUMSQ/));
+  assert.deepEqual([cells.B1, cells.C1, cells.D1], [{t: 'n', v: 2}, {t: 'n', v: 2}, {t: 'n', v: 6}], 'core.js にない関数と、上限の外を参照する式は値');
+  assert.ok(warned(result, /DEVSQ/));
   assert.ok(warned(result, /C1（=BITAND\(6,3\)：HTMLで計算できない関数（BITAND）/), 'ファイルの中で関数名の前に付く _xlfn. は外して、Excelの画面と同じ名前で知らせる');
   assert.ok(warned(result, /上限（500行・100列）の外を参照/));
   assert.ok(!warned(result, /HTMLで計算した値が/), '数式のまま残した SUMIF・IFS も、Excelが保存していた値と同じになる');
@@ -116,19 +118,19 @@ test('文字をつなぐ数式（&・CONCATENATE・CONCAT・TEXTJOIN）は、Exc
 
 test('HTMLにない表示形式・罫線・網かけや、移せない回転・非表示の列・条件付き書式などは、近いものにするか外して知らせる', () => {
   const result = fixture(), s = result.workbook.sheets[0];
-  assert.deepEqual(s.cells.G4, {t: 'n', v: 46346, s: {numFmt: 'yyyy/mm/dd'}}, 'yyyy/m/d は yyyy/mm/dd');
+  assert.deepEqual(s.cells.G4, {t: 'n', v: 46346, s: {numFmt: 'yyyy/m/d'}}, 'yyyy/m/d はそのまま');
   assert.deepEqual(s.cells.G5, {t: 'n', v: 46346, s: {numFmt: 'yyyy/mm/dd'}});
-  assert.deepEqual(s.cells.G6, {t: 'n', v: 0.5208333333333334}, '時刻の表示形式はHTMLにないので、数値のまま');
-  assert.deepEqual(s.cells.D6.s, {numFmt: '¥#,##0'}, '負の数を赤くする表示形式は ¥#,##0');
+  assert.deepEqual(s.cells.G6, {t: 'n', v: 0.5208333333333334, s: {numFmt: 'h:mm'}}, '時刻の表示形式 h:mm もそのまま');
+  assert.deepEqual(s.cells.D6.s, {numFmt: '¥#,##0;[赤]¥-#,##0'}, '負の数を赤くする通貨の表示形式（Excelが ¥1,000 に付ける形式）もそのまま');
   assert.deepEqual(s.cells.C12.s, {borderBottom: '1px dashed #000000'}, '一点鎖線は破線');
   assert.deepEqual(s.cells.D12.s, {fill: '#ffbfbf'}, '網かけ（赤の25%）は、白と混ぜた1色');
   assert.deepEqual(s.cells.B10, {t: 's', v: '太字と普通', s: {bold: true}}, '一部だけ太字の文字は、セル全体の書式（太字）');
-  for (const pattern of [/表示形式「yyyy\/m\/d」.*G4/, /表示形式「h:mm」.*G6/, /\[Red\].*D6/, /一点鎖線|dashDot/, /網かけ/, /回転/, /非表示の列（H）/,
+  for (const pattern of [/一点鎖線|dashDot/, /網かけ/, /回転/, /非表示の列（H）/,
     /条件付き書式/, /入力規則/, /コメント/, /文字ごとに違う書式/]) assert.ok(warned(result, pattern), String(pattern));
-  assert.ok(!warned(result, /G5/), 'HTMLにある表示形式（yyyy/mm/dd）は知らせない');
+  assert.ok(!warned(result, /表示形式/), 'HTMLにある表示形式（yyyy/m/d、yyyy/mm/dd、h:mm、¥#,##0;[赤]¥-#,##0）は知らせない');
   assert.ok(result.notes['見積'].sheet.some(n => n.item === 'colWidth' && n.cols.includes('H') && n.reason === '非表示の列'));
-  assert.ok(warned(result, /シート「単価表」：倍率（100%）は、ブック全体の倍率（120%）にした/), 'HTMLの倍率はブック全体で1つ');
-  assert.ok(result.notes['単価表'].sheet.some(n => n.item === 'zoom'));
+  assert.ok(!warned(result, /倍率/), 'シートごとに違う倍率は、そのまま移すので知らせない（HTMLもシートごとに倍率を持つ）');
+  assert.ok(!result.notes['単価表'].sheet.some(n => n.item === 'zoom'));
 });
 
 test('テーマの色の明るさの調整は、Excelと同じ色にする（Excelが表示したテーマの12色×11段階の132組すべて）', () => {
@@ -168,7 +170,8 @@ test('このスキルで書き出したxlsxを読み込むと、元の表に戻�
   const back = fromXlsx(toXlsx(book).bytes).workbook;
   assert.deepEqual(back.sheets.map(s => s.name), ['明細', '集計']);
   assert.equal(back.activeSheet, 's2');
-  assert.deepEqual(back.view, {zoom: 110, active: [2, 1], selection: {r1: 2, c1: 1, r2: 3, c2: 2}});
+  assert.deepEqual(back.sheets[1].view, {zoom: 110, active: [2, 1], selection: {r1: 2, c1: 1, r2: 3, c2: 2}}, '開いていたシートの表示');
+  assert.deepEqual(back.sheets[0].view, {zoom: 110}, '古い形のブックの倍率は、どのシートの倍率にもなる');
   const [a, b] = back.sheets, alias = {'Yu Gothic': '游ゴシック', 'Meiryo': 'メイリオ'};
   for (const key of Object.keys(book.sheets[0].cells)) {
     const want = Core.style(book, book.sheets[0], book.sheets[0].cells[key]), got = Core.style(back, a, a.cells[key]);
@@ -262,7 +265,7 @@ test('ふりがな・改行・エラーの値・日付の書き方・1904年の�
   assert.deepEqual([cells.A1.v, cells.B1.v, cells.C1.v], ['漢字', '1行目\n2行目', '_x0041_ と \u0001'], 'ふりがなは文字に入れない');
   assert.deepEqual(cells.D1, {t: 's', v: '#N/A'}, 'エラーの値は、その文字');
   assert.ok(warned(result, /エラーの値/));
-  assert.deepEqual(cells.E1, {t: 'n', v: 46023, s: {numFmt: 'yyyy/mm/dd'}}, '日付で書かれた値（t="d"）はシリアル値');
+  assert.deepEqual(cells.E1, {t: 'n', v: 46023, s: {numFmt: 'yyyy/m/d'}}, '日付で書かれた値（t="d"）はシリアル値');
   assert.equal(cells.F1.v, '直接の文字');
   assert.deepEqual(cells.G1, {t: 'f', f: '=A9'});
   assert.ok(!warned(result, /HTMLで計算した値が/), '空のセルの参照は、HTMLでもExcelと同じく0');

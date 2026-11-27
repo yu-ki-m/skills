@@ -3,8 +3,14 @@ const assert=require('node:assert/strict');
 const {test}=require('node:test');
 const C=require('../assets/core.js');
 const make=()=>({schema:C.SCHEMA,id:'test',revision:'draft',title:'test',activeSheet:'s',sheets:[{id:'s',name:'Sheet1',rows:30,cols:15,cells:{},merges:[],rowHeights:[],colWidths:[]}]});
+test('a typed number with a fraction and more than 15 digits keeps its first 15 significant digits, as Excel; a whole number of more stays a text',()=>{
+  for(const [text,v] of [['0.1234567890123456789',0.123456789012345],['-0.1234567890123456789',-0.123456789012345],['3.14159265358979323846',3.14159265358979],['1234567890.1234567',1234567890.12345],
+    ['123456789012345.6',123456789012345],['0.000000000000000000001234',1.234e-21]])assert.deepEqual(C.typedValue(text,'General'),{t:'n',v,numFmt:null},text+'（Excel は16桁目からを切り捨てて読む）');
+  assert.equal(C.typedValue('12.34567890123456789%','General').v,0.123456789012345);
+  for(const text of ['12345678901234567890','1,234,567,890,123,456','1234567890123456.7'])assert.equal(C.typedValue(text,'General'),null,text+' はカード番号や ID の桁を守るために文字のまま');
+});
 test('typed values retain zeros, identifiers, quotes and Unicode',()=>{assert.equal(C.infer('00123').t,'s');assert.equal(C.infer('1234567890123456').t,'s');assert.equal(C.infer('-1.25').v,-1.25);assert.equal(C.infer("'=A1").v,'=A1');assert.equal(C.infer('001\n日本語').v,'001\n日本語');assert.equal(C.infer('12',{s:{numFmt:'@'}}).t,'s');});
-test('formulas compute, reject code and handle IF lazily',()=>{const w=make(),s=w.sheets[0];s.cells={A1:{t:'n',v:2},A2:{t:'n',v:3},B1:{t:'f',f:'=SUM(A1:A2)*2'},B2:{t:'f',f:'=IF(A1=2,B1,1/0)'},C1:{t:'f',f:'=C1'},D1:{t:'f',f:'=fetch("https://x")'},D2:{t:'f',f:'=ROUND(-1.25,1)'},E1:{t:'f',f:'=A1/0'}};assert.equal(C.calculate(w,s,0,1),10);assert.equal(C.calculate(w,s,1,1),10);assert.equal(C.calculate(w,s,0,2),'#CIRC!');assert.equal(C.calculate(w,s,0,3),'#NAME?');assert.equal(C.calculate(w,s,1,3),-1.3);assert.equal(C.calculate(w,s,0,4),'#DIV/0!');});
+test('formulas compute, reject code and handle IF lazily',()=>{const w=make(),s=w.sheets[0];s.cells={A1:{t:'n',v:2},A2:{t:'n',v:3},B1:{t:'f',f:'=SUM(A1:A2)*2'},B2:{t:'f',f:'=IF(A1=2,B1,1/0)'},C1:{t:'f',f:'=C1'},D1:{t:'f',f:'=fetch("https://x")'},D2:{t:'f',f:'=ROUND(-1.25,1)'},E1:{t:'f',f:'=A1/0'}};assert.equal(C.calculate(w,s,0,1),10);assert.equal(C.calculate(w,s,1,1),10);assert.equal(C.calculate(w,s,0,2),0,'a circular reference is 0, as in Excel');assert.deepEqual(C.circularCells(w,s),['C1']);assert.equal(C.calculate(w,s,0,3),'#NAME?');assert.equal(C.calculate(w,s,1,3),-1.3);assert.equal(C.calculate(w,s,0,4),'#DIV/0!');});
 test('relative and absolute formula copying preserves literals',()=>{assert.equal(C.shiftFormula('=A1+$B2+C$3+$D$4&"A1"',2,3),'=D3+$B4+F$3+$D$4&"A1"');assert.equal(C.shiftFormula('=A1',-1,0),'=#REF!');});
 test('clipboard writes Excel dialect: exact text, full numbers, nowrap, pt borders, no selection UI',()=>{const w=make(),s=w.sheets[0];s.cells={A1:{t:'s',v:'見出し <script> & "',s:{bold:true,fill:'#123456',color:'#ffffff'}},A2:{t:'s',v:'00123',s:{numFmt:'@'}},B2:{t:'n',v:.125,s:{numFmt:'0.00%'}},C2:{t:'s',v:'日本語\n改行',s:{wrap:true,borderBottom:'3px double #ff0000'}},A3:{t:'s',v:'  00456  '},B3:{t:'s',v:'普通の文字'},C3:{t:'s',v:"'先頭"}};s.merges=[{r1:0,c1:0,r2:0,c2:2}];s.colWidths=[130,160,210];s.rowHeights=[36,44];C.validate(w);const clip=C.clipboard(w,s,{r1:0,c1:0,r2:2,c2:2}),h=clip.html;
   assert.ok(h.includes('xmlns:x="urn:schemas-microsoft-com:office:excel"'));assert.ok(h.includes('colspan="3"'));assert.ok(h.includes('<col width="130"'));assert.ok(h.includes('height:33pt'));
@@ -15,7 +21,7 @@ test('clipboard writes Excel dialect: exact text, full numbers, nowrap, pt borde
   assert.ok(h.includes('&lt;script&gt;'));assert.ok(!h.includes('<script>'));assert.ok(!h.includes('selected-cell'));assert.equal(clip.data.cells.A2.t,'s');assert.equal(clip.data.cells.C2.s.borderBottom,'3px double #ff0000');assert.deepEqual(C.parseTSV(clip.text),[['見出し <script> & "','',''],['00123','12.50%','日本語\n改行'],['  00456  ','普通の文字',"'先頭"]]);});
 test('formulas go to Excel only when every reference stays inside the copied range',()=>{const w=make(),s=w.sheets[0];s.cells={B2:{t:'n',v:2},C2:{t:'n',v:3},D2:{t:'f',f:'=B2*$C$2+SUM(B2:C2)'},E2:{t:'f',f:'=A1+1'}};C.validate(w);assert.equal(C.blockFormula('=B2*$C$2+SUM(B2:C2)&"B2"',C.range('B2:E2')),'=A1*$B$1+SUM(A1:B1)&"B2"');assert.equal(C.blockFormula('=A1+1',C.range('B2:E2')),null);assert.equal(C.blockFormula('=LOG10(B2)',C.range('B2:E2')),'=LOG10(A1)');const h=C.clipboard(w,s,C.range('B2:E2')).html;assert.ok(h.includes('x:fmla="=A1*$B$1+SUM(A1:B1)"'));assert.equal((h.match(/x:fmla=/g)||[]).length,1);assert.ok(h.includes('x:num="11"'));});
 test('text Excel would convert is detected, ordinary text is not',()=>{for(const v of ['00456','1234567890123456789','TRUE','false','1/2','2025-01-02','50%','-3','¥1,200','=A1','+81','12:30','3月4日','令和6年1月','#N/A',"'x",'1e5','(123)'])assert.equal(C.excelWouldConvert(v),true,v);for(const v of ['普通の文字','ID-A01','A-1','1行目\n2行目','abc 123','','  '])assert.equal(C.excelWouldConvert(v),false,v);});
-test('Excel clipboard dialect is read back: formats, borders, colours, alignment, indent',()=>{assert.equal(C.formatFromMso('Standard'),'#,##0.00');assert.equal(C.formatFromMso('Percent'),'0.00%');assert.equal(C.formatFromMso('Fixed'),'0.00');assert.equal(C.formatFromMso('"\\0022¥\\0022\\#\\,\\#\\#0"'),'¥#,##0');assert.equal(C.formatFromMso('"yyyy\\/mm\\/dd"'),'yyyy/mm/dd');assert.equal(C.formatFromMso('"\\@"'),'@');assert.equal(C.formatFromMso('"\\#\\,\\#\\#0"'),'#,##0');assert.equal(C.formatFromMso('0.000E+00'),null);
+test('Excel clipboard dialect is read back: formats, borders, colours, alignment, indent',()=>{assert.equal(C.formatFromMso('Standard'),'#,##0.00');assert.equal(C.formatFromMso('Percent'),'0.00%');assert.equal(C.formatFromMso('Fixed'),'0.00');assert.equal(C.formatFromMso('"\\0022¥\\0022\\#\\,\\#\\#0"'),'¥#,##0');assert.equal(C.formatFromMso('"yyyy\\/mm\\/dd"'),'yyyy/mm/dd');assert.equal(C.formatFromMso('"\\@"'),'@');assert.equal(C.formatFromMso('"\\#\\,\\#\\#0"'),'#,##0');assert.equal(C.formatFromMso('0.000E+00'),'0.00E+00','a format the page has not is the nearest kind, so that a number stays a number (DF-02)');for(const [mso,fmt] of [['Scientific','0.00E+00'],['Short Date','yyyy/m/d'],['Long Date','yyyy"年"m"月"d"日"'],['Short Time','h:mm'],['General Date','yyyy/m/d h:mm'],['"0\\.0%"','0.0%'],['"\\#\\,\\#\\#0\\;\\[Red\\]\\\\-\\#\\,\\#\\#0"','#,##0;[赤]-#,##0'],['"\\0022\\\\0022\\#\\,\\#\\#0\\.00\\;\\[Red\\]\\0022\\\\0022\\\\-\\#\\,\\#\\#0\\.00"','¥#,##0.00;[赤]¥-#,##0.00'],['"0\\0022日\\0022"','0']])assert.equal(C.formatFromMso(mso),fmt,mso);for(const fmt of C.FORMATS)assert.equal(C.formatFromMso(C.MSO_FORMAT[fmt]),fmt,'the page reads back what it writes: '+fmt);
   assert.equal(C.borderFromCss('.5pt solid windowtext'),'1px solid #000000');assert.equal(C.borderFromCss('1.0pt solid #14512E'),'2px solid #14512e');assert.equal(C.borderFromCss('.5pt hairline gray'),'0.5px solid #808080');assert.equal(C.borderFromCss('2.0pt double black'),'3px double #000000');assert.equal(C.borderFromCss('.5pt dashed #0070C0'),'1px dashed #0070c0');assert.equal(C.borderFromCss('none'),'none');
   const st=C.styleFromDecls(C.parseDecls('color:white;font-weight:700;font-family:"Yu Gothic", monospace;mso-font-charset:128;vertical-align:bottom;border-bottom:1.0pt solid #14512E;background:#217346;mso-pattern:black none;text-align:left;padding-left:30px;mso-char-indent-count:2;white-space:normal'));
   assert.deepEqual(st,{font:'Yu Gothic',bold:true,color:'#ffffff',fill:'#217346',align:'left',valign:'bottom',wrap:true,indent:2,borderBottom:'2px solid #14512e'});
@@ -26,9 +32,36 @@ test('defaults follow Japanese Excel and only Excel-representable borders valida
 test('partial merged-cell selection expands and does not split the merge',()=>{const s=make().sheets[0];s.merges=[{r1:1,c1:1,r2:3,c2:3}];assert.deepEqual(C.expanded(s,C.rect([2,2])),{r1:1,c1:1,r2:3,c2:3});});
 test('paste preserves empty cells and rejects clipping existing merges',()=>{const w=make(),s=w.sheets[0];s.cells.A1={t:'n',v:5};s.cells.A2={t:'f',f:'=A1*2'};const d=C.rangeData(w,s,C.range('A1:B2'));C.paste(s,d,5,3);assert.equal(s.cells.D7.f,'=D6*2');assert.equal(s.cells.E7.v,'');s.merges=[C.range('F10:G11')];assert.throws(()=>C.paste(s,d,9,4),/結合/);});
 test('validate refuses overlapping merges, hidden values and invalid styles',()=>{const w=make(),s=w.sheets[0];s.merges=[C.range('A1:B2'),C.range('B2:C3')];assert.throws(()=>C.validate(w),/重複/);s.merges=[C.range('A1:B2')];s.cells.B2={t:'s',v:'do not discard'};assert.throws(()=>C.validate(w),/隠れた値/);s.merges=[];s.cells.B2.s={fill:'url(https://x)'};assert.throws(()=>C.validate(w),/fill/);});
-test('quoted TSV preserves embedded tabs, quotes, newlines and trailing empty cells',()=>{assert.deepEqual(C.parseTSV('"a\tb"\t"c""d"\t\r\n"x\ny"\t0\t'),[['a\tb','c"d',''],['x\ny','0','']]);assert.throws(()=>C.parseTSV('"unterminated'),/引用符/);});
+test('quoted TSV preserves embedded tabs, quotes, newlines and trailing empty cells',()=>{assert.deepEqual(C.parseTSV('"a\tb"\t"c""d"\t\r\n"x\ny"\t0\t'),[['a\tb','c"d',''],['x\ny','0','']]);assert.deepEqual(C.parseTSV('"unterminated'),[['"unterminated']],'a quote that never closes is a character (Excel pastes such text as it is)');});
 test('formats use values independently of strings',()=>{assert.equal(C.display(.125,'0.00%'),'12.50%');assert.equal(C.display(1234,'¥#,##0'),'¥1,234');assert.equal(C.display('00123','0'),'00123');assert.equal(C.display(45658,'yyyy/mm/dd'),'2025/01/01');});
 test('view positions reject broken and out-of-bounds saved state',()=>{for(const view of [{zoom:100,active:7},{zoom:100,active:[-1,0]},{zoom:100,selection:{r1:0,c1:0,r2:500,c2:1}},{zoom:100,scrollTop:-1}]){const w=make();w.view=view;assert.throws(()=>C.validate(w),/view/);}});
+test('each sheet may keep its own view, checked against that sheet; a sheet without one opens with the book view (older books)',()=>{
+  const two=()=>{const w=make();w.sheets.push({id:'t',name:'Two',rows:5,cols:3,cells:{},merges:[],rowHeights:[],colWidths:[]});return w;};
+  const w=two();w.sheets[1].view={zoom:150,active:[4,2],selection:{r1:3,c1:1,r2:4,c2:2},scrollTop:40,scrollLeft:0};assert.doesNotThrow(()=>C.validate(w));
+  for(const [view,where] of [[{active:[5,0]},'view.active'],[{selection:{r1:0,c1:0,r2:0,c2:3}},'view.selection'],[{zoom:40},'view.zoom'],[{scrollLeft:-2},'view.scrollLeft'],[{top:1},'view.top'],[null,'view（'],[[],'view（']]){
+    const bad=two();bad.sheets[1].view=view;assert.throws(()=>C.validate(bad),new RegExp('sheets\\[1\\]\\.'+where.replace(/[.()[\]]/g,'\\$&')),JSON.stringify(view));}
+  const old=two();old.view={zoom:120,active:[2,3],selection:{r1:2,c1:3,r2:2,c2:3},scrollTop:30};
+  assert.deepEqual(C.sheetView(old,old.sheets[0]),{zoom:120,active:[2,3],selection:{r1:2,c1:3,r2:2,c2:3},scrollTop:30},'the book view is the view of the sheet that opens first');
+  assert.deepEqual(C.sheetView(old,old.sheets[1]),{zoom:120},'another sheet takes its zoom only (older pages had one zoom for every sheet)');
+  old.sheets[1].view={active:[1,1]};assert.deepEqual(C.sheetView(old,old.sheets[1]),{active:[1,1],zoom:120},'a sheet view without a zoom takes the book zoom');
+  old.sheets[0].view={zoom:90};assert.deepEqual(C.sheetView(old,old.sheets[0]),{zoom:90},'a sheet view stands for the book view');
+  assert.deepEqual(C.sheetView(make(),make().sheets[0]),{zoom:100});});
+test('renaming a sheet rewrites the formulas that name it, as Excel does, and quotes a name that needs it',()=>{
+  assert.equal(C.renameSheetRefs('=Sheet2!A1+A1','Sheet2','集計'),'=集計!A1+A1');
+  assert.equal(C.renameSheetRefs('=SUM(sheet2!A1:B3)+ＳＨＥＥＴ２!$C$4','Sheet2','Q1 data'),"=SUM('Q1 data'!A1:B3)+'Q1 data'!$C$4",'大文字・小文字や全角・半角の違う書き方も、同じシート');
+  assert.equal(C.renameSheetRefs('=\'Q1 data\'!A1&"Q1 data!A1"','Q1 data','Two'),'=Two!A1&"Q1 data!A1"','引用符の中の文字は変えない');
+  assert.equal(C.renameSheetRefs('=Sheet22!A1+Sheet2!B2','Sheet2',"It's"),"=Sheet22!A1+'It''s'!B2",'ほかのシートはそのまま、\' は \'\' にする');
+  assert.deepEqual(['A1','2024','R1C1'].map(n=>C.renameSheetRefs('=Sheet2!A1','Sheet2',n)),["='A1'!A1","='2024'!A1","='R1C1'!A1"],'番地に見える名前と、数字で始まる名前は引用符で囲む');});
+// Measured in desktop Excel 16 (Japanese): 'abc and abc' are refused, ab'c and spaces alone are names; Ａ and a, ｶﾞ and ガ,
+// ① and 1, ß and ss, Ω and ω are the same name; あいう and アイウ are not.
+test('sheet names follow Excel: no apostrophe at either end, duplicates regardless of case and width',()=>{
+  for(const name of ["'abc","abc'","'",'a:b','x'.repeat(32),''])assert.equal(C.sheetNameInvalid(name),true,name);
+  for(const name of ["ab'c",' ','  ',' lead','History','履歴','x'.repeat(31)])assert.equal(C.sheetNameInvalid(name),false,name);
+  for(const [a,b] of [['Sheet1','ＳＨＥＥＴ１'],['ｶﾞ','ガ'],['①','1'],['ß','ss'],['Ω','ω'],['a　b','a b']])assert.equal(C.sheetKey(a),C.sheetKey(b),a+' / '+b);
+  assert.notEqual(C.sheetKey('あいう'),C.sheetKey('アイウ'));
+  const w=make();w.sheets.push({id:'t',name:'ｓｈｅｅｔ１',rows:5,cols:3,cells:{},merges:[],rowHeights:[],colWidths:[]});
+  assert.throws(()=>C.validate(w),/sheets\[1\]\.name "ｓｈｅｅｔ１"（シート名は31文字以内で/,'a name the same as another but for width is refused, as Excel holds them the same');
+  w.sheets[1].name="'Q1";assert.throws(()=>C.validate(w),/先頭と末尾が ' でなく/);});
 test('string equality and inequality are complementary and case insensitive',()=>{assert.equal(C.evalFormula('="a"="A"',()=>0),true);assert.equal(C.evalFormula('="a"<>"A"',()=>0),false);});
 test('rounding, integer, logical and IFERROR functions behave like Excel',()=>{const r=f=>C.evalFormula(f,()=>0);assert.equal(r('=ROUNDDOWN(76800.9,0)'),76800);assert.equal(r('=ROUNDDOWN(-1.25,1)'),-1.2);assert.equal(r('=ROUNDUP(1.21,1)'),1.3);assert.equal(r('=ROUNDDOWN(1234,-2)'),1200);assert.equal(r('=ROUNDDOWN(0.1*3*10,0)'),3);assert.equal(r('=INT(-1.5)'),-2);assert.equal(r('=ABS(-3)'),3);assert.equal(r('=MOD(-3,2)'),1);assert.throws(()=>r('=MOD(1,0)'),/DIV/);assert.equal(r('=IFERROR(MOD(1,0),"z")'),'z');assert.equal(r('=AND(1,TRUE)'),true);assert.equal(r('=OR(0,FALSE)'),false);assert.equal(r('=NOT(0)'),true);assert.equal(r('=IFERROR(1/0,"x")'),'x');assert.equal(r('=IFERROR(5,"x")'),5);const w=make(),s=w.sheets[0];s.cells={A1:{t:'n',v:768000},A2:{t:'f',f:'=ROUNDDOWN(A1*0.1,0)'},A3:{t:'f',f:'=IFERROR(A1/0,0)'}};assert.equal(C.calculate(w,s,1,0),76800);assert.equal(C.calculate(w,s,2,0),0);});
 test('markdown table keeps what is shown, escapes pipes and line breaks, aligns numbers right',()=>{const w=make(),s=w.sheets[0];
@@ -139,7 +172,7 @@ test('copying a range that holds only part of a merged cell takes just that rang
   const md=C.markdown(w,s,C.range('B1:B4'));assert.ok(md.text.includes('品名')&&!md.text.includes('題名'));
   const left=C.rangeData(w,s,C.range('A1:A2'));assert.deepEqual([left.cells.A1.v,left.merges],['題名',[]],'a merged cell whose top-left is in the range gives its value, unmerged');
   assert.deepEqual(C.rangeData(w,s,C.range('A10:C12')).merges,[{r1:1,c1:0,r2:2,c2:2}],'a merged cell wholly inside the range stays merged');});
-test('formula syntax can be checked without evaluating it (an xlsx must not hold a formula Excel cannot read)',()=>{for(const f of ['=SUM(A1:A3)*2','=vlookup(A1,B1:C3,2,FALSE)','=IF(A1>0,"正",-A1)','=A1%&"円"','=--A1','=TRUE'])assert.doesNotThrow(()=>C.evalFormula(f,null,true),f);for(const f of ['=SUM(A1:A3','=1+','=A1 B1','="abc','=Sheet2!A1','=(1','=1)','='])assert.throws(()=>C.evalFormula(f,null,true),f);});
+test('formula syntax can be checked without evaluating it (an xlsx must not hold a formula Excel cannot read)',()=>{for(const f of ['=SUM(A1:A3)*2','=vlookup(A1,B1:C3,2,FALSE)','=IF(A1>0,"正",-A1)','=A1%&"円"','=--A1','=TRUE','=A1 B1'])assert.doesNotThrow(()=>C.evalFormula(f,null,true),f);for(const f of ['=SUM(A1:A3','=1+','=1 2','="abc','=Sheet2!A1','=(1','=1)','=','=A1*Tax'])assert.throws(()=>C.evalFormula(f,null,true),f);});
 // The lists of what a book can hold (FIELDS, CHOICES, CELL_TYPES, FUNCTIONS) are the ones validate and the formulas use,
 // so a new feature has to be added to them, and tests/xlsx-features.test.mjs then asks for its xlsx samples.
 const pictureBook=()=>{const w=make(),s=w.sheets[0];w.assets={a:'data:image/png;base64,iVBORw0KGgo='};w.view={zoom:100,selection:{r1:0,c1:0,r2:0,c2:0}};
@@ -151,7 +184,7 @@ test('validate refuses fields the book does not have, at every level, and says w
   for(const [at,place] of places){const w=pictureBook();C.validate(w);at(w).extra=1;assert.throws(()=>C.validate(w),new RegExp('未対応の項目 '+escape(place)+'$'),place);}});
 test('validate accepts a book that uses every listed field',()=>{const w=pictureBook(),s=w.sheets[0];
   Object.assign(w,{defaultStyle:{size:10},view:{zoom:110,active:[1,1],selection:{r1:1,c1:1,r2:2,c2:2},scrollTop:0,scrollLeft:0}});
-  Object.assign(s,{gridlines:false,defaultStyle:{fill:'#fff2cc'},cells:{A1:{t:'s',v:'x',s:{bold:true},link:'https://example.com/'},A2:{t:'n',v:1},A3:{t:'b',v:true},B1:{t:'f',f:'=A2'}}});
+  Object.assign(s,{gridlines:false,freeze:{rows:2,cols:2,topRow:1,leftCol:1},defaultStyle:{fill:'#fff2cc'},view:{zoom:120,active:[1,0],selection:{r1:1,c1:0,r2:1,c2:0},scrollTop:22,scrollLeft:0},cells:{A1:{t:'s',v:'x',s:{bold:true},link:'https://example.com/'},A2:{t:'n',v:1},A3:{t:'b',v:true},B1:{t:'f',f:'=A2'}}});
   w.assets.a='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text>{{v}}</text></svg>';Object.assign(s.images[0],{name:'ロゴ',bind:{v:'A2'},rot:10,flipH:true,flipV:false});
   s.shapes=[{id:'sh',name:'受付の箱',shape:'roundRect',r:1,c:1,x:2,y:3,w:120,h:60,rot:15,flipH:true,flipV:false,adj:{adj:20000},textbox:false,text:'{{v}} 件',textLink:'A2',bind:{v:'A2'},
     s:{fill:'none',line:'#c00000',lineWidth:2,lineDash:'dash',headEnd:'none',tailEnd:'triangle',font:'Meiryo',size:12,bold:true,italic:false,underline:false,strike:false,color:'#000000',align:'center',valign:'middle',
@@ -175,8 +208,8 @@ test('the formulas compute the functions in FUNCTIONS, and no other',()=>{
   without(C.FUNCTIONS,'IF',()=>assert.equal(result('=IF(TRUE,1,2)'),'#NAME?','IF too, though its arguments are computed lazily'));
   for(const [name,f] of [['CONCATENATE','=CONCATENATE("a")'],['CONCAT','=CONCAT("a")'],['TEXTJOIN','=TEXTJOIN(",",TRUE,"a")']])
     without(C.FUNCTIONS,name,()=>assert.equal(result(f),'#NAME?',name+' too, though it reads its arguments itself'));
-  assert.equal(result('=SUMSQ(1,2)'),'#NAME?','a function the page does not compute');
-  assert.equal(result('=SUMSQ(1/0)'),'#NAME?','whatever its arguments are (Excel, which knows SUMSQ, shows #DIV/0!)');});
+  assert.equal(result('=DEVSQ(1,2)'),'#NAME?','a function the page does not compute');
+  assert.equal(result('=DEVSQ(1/0)'),'#NAME?','whatever its arguments are (Excel, which knows DEVSQ, shows #DIV/0!)');});
 test('a name Excel does not know is #NAME? even when an argument is an error',()=>{
   assert.equal(result('=FOO(1/0)'),'#NAME?');});
 // Desktop Excel 16.0 keeps 15 significant digits of a number written in a formula and cuts the rest off: it saves
@@ -231,8 +264,9 @@ test('a number exactly halfway at the 16th significant digit is rounded toward z
     [1234567890.000005,'1234567890.00001'],[12345678901.00005,'12345678901'],[1.234567890123456,'1.23456789012346'],[7.777777777777778,'7.77777777777778']])
     assert.equal(joined(x),want,String(x));});
 // The sheet the formulas were measured on: A1 a, A2 empty, A3 1, A4 TRUE, A5 ="", A6 #N/A, A7 12.5% (0.125), A8 2026/01/01 (46023),
-// A9 " sp ", A10 x, B1 b, B2 c, B4 2.5, C1 -, C2 +, D1 the text TRUE, D2 abc, D3 0, D4 2. An error read from Excel is held as its text.
-const SHEET={A1:{t:'s',v:'a'},A3:{t:'n',v:1},A4:{t:'b',v:true},A5:{t:'f',f:'=""'},A6:{t:'s',v:'#N/A'},A7:{t:'n',v:0.125,s:{numFmt:'0%'}},
+// A9 " sp ", A10 x, B1 b, B2 c, B4 2.5, C1 -, C2 +, D1 the text TRUE, D2 abc, D3 0, D4 2. The error #N/A is =NA() (a text cell
+// "#N/A" is a text, as in Excel).
+const SHEET={A1:{t:'s',v:'a'},A3:{t:'n',v:1},A4:{t:'b',v:true},A5:{t:'f',f:'=""'},A6:{t:'f',f:'=NA()'},A7:{t:'n',v:0.125,s:{numFmt:'0%'}},
   A8:{t:'n',v:46023,s:{numFmt:'yyyy/mm/dd'}},A9:{t:'s',v:' sp '},A10:{t:'s',v:'x'},B1:{t:'s',v:'b'},B2:{t:'s',v:'c'},B4:{t:'n',v:2.5},
   C1:{t:'s',v:'-'},C2:{t:'s',v:'+'},D1:{t:'s',v:'TRUE',s:{numFmt:'@'}},D2:{t:'s',v:'abc'},D3:{t:'n',v:0},D4:{t:'n',v:2}};
 /** The value of formula f in cell where (H40 unless said) of a sheet holding cells. */
@@ -300,7 +334,7 @@ test('an argument of CONCATENATE, CONCAT and TEXTJOIN may be left empty, as in E
   check([['=SUM(1,,2)',3],['=IF(TRUE,)',0],['=IF(FALSE,1,)',0],['=ROUND(1.5,)',2],['=AVERAGE(1,)',0.5],['=COUNT(1,)',2],['=COUNTA(1,,"")',3],['=MAX(,-1)',0],
     ['=PRODUCT(5,)',5],['=PRODUCT(2,,3)',6],['=MODE(,,1)','#VALUE!'],['=AND(,TRUE)',false],['=INDEX(A1:B2,,2)','#VALUE!']]);});
 test('& and CONCATENATE cut a text at 32767 characters, as Excel does; CONCAT and TEXTJOIN show #VALUE! for a longer text (desktop Excel 16.0 shows #CALC!)',()=>{
-  const y=n=>'y'.repeat(n),cells={A3:{t:'n',v:1},A6:{t:'s',v:'#N/A'},A11:{t:'s',v:y(32767)},A12:{t:'s',v:y(32766)},A13:{t:'s',v:y(32765)}};
+  const y=n=>'y'.repeat(n),cells={A3:{t:'n',v:1},A6:{t:'f',f:'=NA()'},A11:{t:'s',v:y(32767)},A12:{t:'s',v:y(32766)},A13:{t:'s',v:y(32765)}};
   check([['=A11&"b"',y(32767)],['=A12&"bc"',y(32766)+'b'],['=A12&"bc"&"d"',y(32766)+'b'],['=CONCATENATE(A12,"bc")',y(32766)+'b'],['=CONCATENATE(A11,A11)',y(32767)],
     ['=CONCAT(A11,"")',y(32767)],['=CONCAT(A13,"ab")',y(32765)+'ab'],['=CONCAT(A13,"abc")','#VALUE!'],['=CONCAT(A12&"bc")',y(32766)+'b'],['=CONCAT(A11,"b",A6)','#N/A'],
     ['=TEXTJOIN(",",TRUE,A11)',y(32767)],['=TEXTJOIN("",TRUE,A12,"b")',y(32766)+'b'],['=TEXTJOIN(",",TRUE,A12,"b")','#VALUE!'],
@@ -308,13 +342,23 @@ test('& and CONCATENATE cut a text at 32767 characters, as Excel does; CONCAT an
     ['=TEXTJOIN(",",TRUE,A11,"")','#VALUE!'],['=TEXTJOIN(",",TRUE,A12,"")',y(32766)],['=TEXTJOIN(",",TRUE,A13,"","","")',y(32765)],
     ['=TEXTJOIN(",",TRUE,A13,A2:A5)','#VALUE!'],['=TEXTJOIN(",",FALSE,A13,"","")',y(32765)+',,'],['=TEXTJOIN(",",FALSE,A13,"","","")','#VALUE!'],
     ['=TEXTJOIN(",",TRUE,A11,"",A6)','#N/A']],cells);});
-test('a number format shows what toLocaleString shows with the same options, and quickly for many cells',()=>{
-  // Excel has no negative zero, so -0 shows as 0 in both (the next test but one).
-  const old=(value,fmt)=>{if(value===0)value=0;const percent=fmt.includes('%'),decimals=fmt.includes('.00')?2:0,yen=fmt.startsWith('¥'),neg=yen&&value<0;
-    return (neg?'-':'')+(yen?'¥':'')+((neg?-value:value)*(percent?100:1)).toLocaleString('en-US',{minimumFractionDigits:decimals,maximumFractionDigits:decimals,useGrouping:fmt.includes(',')})+(percent?'%':'');};
-  const values=[0,1,-1,0.5,-0.5,1.005,2.675,0.125,0.0005,-0.0049,1234.5,-1234.5,999999.995,12345678.9,-98765.4321,1e15,-1e15,1e21,1.23e-7,Number.MAX_SAFE_INTEGER,Number.MIN_VALUE];
-  for(let i=0;i<300;i++)values.push((Math.sin(i)*10**(i%12))*(i%3?1:-1));
-  for(const fmt of ['0','0.00','#,##0','#,##0.00','0%','0.00%','¥#,##0'])for(const v of values)assert.equal(C.display(v,fmt),old(v,fmt),fmt+' '+v);
+test('a number format shows what Excel shows (measured), what TEXT writes for the same format, and quickly for many cells',()=>{
+  // Desktop Excel 16.0's Range.Text of these values in the ten first formats (150px columns, hidden instance over COM):
+  // rounded on 15 significant digits (1.005 in 0% is 101%), no negative zero (-0.4 in 0 is 0), General by 11 characters.
+  const FMTS=['General','@','0','0.00','#,##0','#,##0.00','0%','0.00%','¥#,##0','yyyy/mm/dd'];
+  const EXCEL=[[1234.567,["1234.567","1234.567","1235","1234.57","1,235","1,234.57","123457%","123456.70%","¥1,235","1903/05/18"]],[-1234.567,["-1234.567","-1234.567","-1235","-1234.57","-1,235","-1,234.57","-123457%","-123456.70%","-¥1,235","#"]],
+    [0,["0","0","0","0.00","0","0.00","0%","0.00%","¥0","1900/01/00"]],[123456789012,["1.23457E+11","1.23457E+11","123456789012","123456789012.00","123,456,789,012","123,456,789,012.00","12345678901200%","12345678901200.00%","¥123,456,789,012","#"]],
+    [0.000123,["0.000123","0.000123","0","0.00","0","0.00","0%","0.01%","¥0","1900/01/00"]],[-0.4,["-0.4","-0.4","0","-0.40","0","-0.40","-40%","-40.00%","¥0","#"]],[0.5,["0.5","0.5","1","0.50","1","0.50","50%","50.00%","¥1","1900/01/00"]],
+    [2.5,["2.5","2.5","3","2.50","3","2.50","250%","250.00%","¥3","1900/01/02"]],[46023,["46023","46023","46023","46023.00","46,023","46,023.00","4602300%","4602300.00%","¥46,023","2026/01/01"]],
+    [-1,["-1","-1","-1","-1.00","-1","-1.00","-100%","-100.00%","-¥1","#"]],[0.125,["0.125","0.125","0","0.13","0","0.13","13%","12.50%","¥0","1900/01/00"]],[1.005,["1.005","1.005","1","1.01","1","1.01","101%","100.50%","¥1","1900/01/01"]],
+    [-0.005,["-0.005","-0.005","0","-0.01","0","-0.01","-1%","-0.50%","¥0","#"]],[0.0049,["0.0049","0.0049","0","0.00","0","0.00","0%","0.49%","¥0","1900/01/00"]],
+    [1234567.5,["1234567.5","1234567.5","1234568","1234567.50","1,234,568","1,234,567.50","123456750%","123456750.00%","¥1,234,568","5280/02/15"]],[2958465.99999,["2958466","2958466","2958466","2958466.00","2,958,466","2,958,466.00","295846600%","295846600.00%","¥2,958,466","9999/12/31"]]];
+  assert.equal(C.display(0.145,'0%'),'15%','F-19: 0.145 is 15% in Excel (measured), the 15 digits rounded, not 14.499999999999998');
+  for(const [v,texts] of EXCEL)FMTS.forEach((fmt,i)=>{const got=C.display(v,fmt);if(texts[i]==='#')assert.match(got,/^#+$/,fmt+' '+v+': # across the cell');else assert.equal(got,texts[i],fmt+' '+v);});
+  // Every other format shows what TEXT (formulas.js) writes for it, which follows Excel's rules of formats.
+  const F=require('../assets/formulas.js'),values=[0,1,-1,0.5,-0.5,1.005,2.675,0.125,0.0005,-0.0049,1234.5,-1234.5,999999.995,12345678.9,-98765.4321,1e15,-1e15,1.23e-7,46023.5];
+  for(let i=0;i<200;i++)values.push((Math.sin(i)*10**(i%12))*(i%3?1:-1));
+  for(const fmt of C.FORMATS.filter(f=>f!=='General'&&f!=='@'))for(const v of values){let want;try{want=F.formatValue(v,fmt);}catch(e){want='########';}assert.equal(C.display(v,fmt),want,fmt+' '+v);}
   // The fastest of 20 runs of 1000 calls, not the time of one run of 20000: the test files run at once, so a run also
   // counts the time it waits for a CPU. A formatter prepared on every call (about 30µs) is too slow in every run.
   const runs=[];for(let n=0;n<20;n++){const start=performance.now();for(let i=n*1000;i<(n+1)*1000;i++)C.display(i*1.25,i%2?'#,##0':'0.00%');runs.push(performance.now()-start);}
@@ -333,7 +377,7 @@ test('copying a formula moves its cell references only: not the name of a functi
   const w=make(),s=w.sheets[0];s.cells={A1:{t:'n',v:100},A2:{t:'n',v:1000},B1:{t:'f',f:'=LOG10(A1)'},B2:{t:'f',f:C.shiftFormula('=LOG10(A1)',1,0)}};
   assert.deepEqual([C.calculate(w,s,0,1),C.calculate(w,s,1,1)],[2,3]);
 });
-test('two different lines on one cell edge are a border conflict; a merged cell is one block with the lines of its top-left cell, and the default style counts',()=>{
+test('two different lines on one cell edge are a border conflict; a merged cell is one block with the lines of its edges (of the top-left cell where the edge has none), and the default style counts',()=>{
   const w=make(),s=w.sheets[0],L='1px solid #808080';
   s.merges=[C.range('B2:C3')];
   s.cells={
@@ -345,8 +389,8 @@ test('two different lines on one cell edge are a border conflict; a merged cell 
   };
   assert.deepEqual(C.borderConflicts(w,s),[
     {a:'A1',b:'A2',edge:'下/上',lines:[L,'2px solid #217346'],cells:['A1','A2']},
-    {a:'C3',b:'D3',edge:'右/左',lines:['2px solid #000000','1px solid #000000'],cells:['B2:C3','D3']},
-  ],'同じ線・大文字と小文字だけ違う色・片方だけの線・結合で隠れたセルの線は食い違いではない');
+    {a:'C3',b:'D3',edge:'右/左',lines:['3px double #ff0000','1px solid #000000'],cells:['B2:C3','D3']},
+  ],'同じ線・大文字と小文字だけ違う色・片方だけの線は食い違いではない。結合セル B2:C3 の右の辺は、辺のセル C2 の線（Excelの持ち方）');
   assert.deepEqual(C.borderConflicts(w,s,C.range('A1:A1')),[],'範囲を渡すと、その中の境界だけを見る');
   assert.equal(C.borderConflicts(w,s,C.range('A1:A2')).length,1);
   const d=make(),ds=d.sheets[0];ds.defaultStyle={borderTop:L};ds.cells={B1:{t:'s',v:'',s:{borderBottom:'2px solid #000000'}},C1:{t:'s',v:'',s:{borderBottom:L}}};
@@ -367,7 +411,7 @@ test('cautions tell formulas the page cannot read, ones it cannot compute that E
   };
   const c=C.cautions(w);
   assert.deepEqual(c.unreadable,['Sheet1!A1 =A2*Tax','Sheet1!A2 =SUM(B1','Sheet1!A3 =Sheet2!A1']);
-  assert.deepEqual(c.uncomputable,['Sheet1!B1 #NAME?（TEXTBEFORE はHTMLで計算できない関数）','Sheet1!B2 #REF!（E99・P1 はシートの外。シートは30行・15列）','Sheet1!B3 #CIRC!（循環参照）']);
+  assert.deepEqual(c.uncomputable,['Sheet1!B1 #NAME?（TEXTBEFORE はHTMLで計算できない関数）','Sheet1!B2 #REF!（E99・P1 はシートの外。シートは30行・15列）','Sheet1!B3 0（循環参照）']);
   assert.deepEqual(c.dependent,['Sheet1!C1 #NAME?','Sheet1!C4 #REF!'],'参照先のエラーを受けているだけの数式');
   assert.deepEqual(c.errors,['Sheet1!C2 #REF!','Sheet1!C3 #REF!'],'Excelでも同じエラーになる数式');
   assert.deepEqual(c.textFormulas,[]);
@@ -444,6 +488,9 @@ test('find looks in the formula bar text (formulas) or the shown text (values), 
     E1:{t:'f',f:'=ROUNDDOWN(B1*0.1,0)'},F1:{t:'b',v:true},L1:{t:'n',v:1.5,s:{numFmt:'0.00'}},M1:{t:'s',v:'00123',s:{numFmt:'@'}},N1:{t:'n',v:1234567.891,s:{numFmt:'#,##0.00'}},
     O1:{t:'s',v:'1行目\n2行目'},P1:{t:'s',v:' 空白 '},A3:{t:'s',v:'結合した見出し'}},[C.range('A3:C3')]);
   assert.deepEqual(['B1','C1','D1','E1','F1'].map(a=>C.findText(w,w.sheets[0],...C.coord(a))),['30000','12.5%','2026/1/1','=ROUNDDOWN(B1*0.1,0)','TRUE'],'数式バーの文字');
+  const more=findBook({A1:{t:'n',v:0.375,s:{numFmt:'h:mm'}},B1:{t:'n',v:46023.5,s:{numFmt:'yyyy/m/d h:mm'}},C1:{t:'n',v:46023,s:{numFmt:'m"月"d"日"'}},D1:{t:'n',v:0.125,s:{numFmt:'0.0%'}}});
+  assert.deepEqual(['A1','B1','C1','D1'].map(a=>C.findText(more,more.sheets[0],...C.coord(a))),['9:00:00','2026/1/1 12:00:00','2026/1/1','12.5%'],'どの日付・時刻の形式でも数式バーの文字で探す');
+  assert.equal(found(more,'46023',{lookIn:'formulas'}),'','日付の通し番号では見つからない');
   for(const [what,formulas,values] of [['30000','B1',''],['30,000','','B1'],['¥30,000','','B1'],['12.5','C1','C1'],['12.50','','C1'],['0.125','',''],['12.5%','C1',''],
     ['2026/1/1','D1',''],['2026/01/01','','D1'],['46023','',''],['rounddown','E1',''],['3000','B1','E1'],['true','F1','F1'],['1.5','L1','L1'],['1.50','','L1'],
     ['123','M1,N1','M1'],['1,234,567.89','','N1'],['行目','O1','O1'],['1行目 2行目','',''],['空白','P1','P1'],['結合','A3','A3']]){
@@ -495,9 +542,13 @@ test('a replaced cell is its formula bar text typed in again: numbers, dates and
     [{t:'n',v:0.125,s:pct},'12.5','15',{t:'n',v:0.15,s:pct}],[{t:'n',v:0.125,s:pct},'%','',{t:'n',v:12.5,s:pct}],[{t:'n',v:1.5,s:{numFmt:'0.00'}},'1.5','2',{t:'n',v:2,s:{numFmt:'0.00'}}],
     [{t:'n',v:30000,s:yen},'0','a',{t:'s',v:'3aaaa',s:yen}],[{t:'n',v:46023,s:day},'/1/1','年',{t:'s',v:'2026年',s:day}],[{t:'n',v:123},'123','0123',{t:'n',v:123}],
     [{t:'f',f:'=ROUNDDOWN(30000*0.1,0)'},'0.1','0.08',{t:'f',f:'=ROUNDDOWN(30000*0.08,0)'}],[{t:'f',f:'=SUM(1,2)'},'SUM','XYZ',{t:'f',f:'=XYZ(1,2)'}],[{t:'f',f:'=A1&"!"'},'A1','A2',{t:'f',f:'=A2&"!"'}],
-    [{t:'b',v:true},'TRUE','FALSE',{t:'b',v:false}],[{t:'s',v:'abc'},'abc','TRUE',{t:'b',v:true}],[{t:'s',v:'1a'},'a','',{t:'n',v:1}],[{t:'s',v:'2026年'},'年','/1/1',{t:'n',v:46023,s:day}],
+    [{t:'b',v:true},'TRUE','FALSE',{t:'b',v:false}],[{t:'s',v:'abc'},'abc','TRUE',{t:'b',v:true}],[{t:'s',v:'1a'},'a','',{t:'n',v:1}],[{t:'s',v:'2026年'},'年','/1/1',{t:'n',v:46023,s:{numFmt:'yyyy/m/d'}}],
     [{t:'s',v:'12'},'12','12%',{t:'n',v:0.12,s:{numFmt:'0%'}}],[{t:'s',v:'abc'},'b',"'",{t:'s',v:"a'c"}],[{t:'s',v:'x'},'x','',{t:'s',v:''}],[{t:'n',v:5},'5','',{t:'s',v:''}],
     [{t:'s',v:'00123'},'1','9',{t:'s',v:'00923'}],[{t:'s',v:'00123',s:{numFmt:'@'}},'1','9',{t:'s',v:'00923',s:{numFmt:'@'}}],
+    // Read as typing reads it: a time, the new date formats, a number cell keeping a number with leading zeros.
+    [{t:'s',v:'9:00'},'9','10',{t:'n',v:0.4166666666666667,s:{numFmt:'h:mm'}}],[{t:'n',v:0.375,s:{numFmt:'h:mm'}},'9','10',{t:'n',v:0.4166666666666667,s:{numFmt:'h:mm'}}],
+    [{t:'n',v:46023,s:{numFmt:'m"月"d"日"'}},'2026','2027',{t:'n',v:46388,s:{numFmt:'m"月"d"日"'}}],[{t:'n',v:30000},'3','0',{t:'n',v:0}],
+    [{t:'s',v:'１２'},'１','３',{t:'n',v:32}],
   ])assert.deepEqual(at(cell,what,by)?.cell,want,JSON.stringify(cell)+' '+what+'→'+by);
   assert.deepEqual(at({t:'f',f:'=SUM(1,2)'},')',''),{invalid:true},'読めない式になる置換はしない（Excelもセルを変えない）');
   assert.deepEqual(at({t:'s',v:'ab'},'a','=1+1'),{invalid:true});

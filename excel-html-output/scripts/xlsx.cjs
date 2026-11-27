@@ -24,9 +24,12 @@ const TYPE = {
   drawing: 'application/vnd.openxmlformats-officedocument.drawing+xml',
   core: 'application/vnd.openxmlformats-package.core-properties+xml',
 };
-// Excel's built-in number formats, by id. The other two formats are defined in the file, spelt as Excel writes them.
-const BUILTIN_FORMAT = {'General': 0, '0': 1, '0.00': 2, '#,##0': 3, '#,##0.00': 4, '0%': 9, '0.00%': 10, '@': 49};
-const CUSTOM_FORMAT = {'yyyy/mm/dd': 'yyyy/mm/dd', '¥#,##0': '"¥"#,##0'};
+// Excel's built-in number formats, by id: those that every language of Excel shows alike. The other formats are defined
+// in the file, spelt as Excel writes them (core.js EXCEL_FORMAT: "¥"#,##0, #,##0;[Red]\-#,##0, yyyy/m/d ...), also the
+// dates that the Japanese Excel has built in (14 yyyy/m/d, 56 m"月"d"日"), which another language would show otherwise.
+const BUILTIN_FORMAT = {'General': 0, '0': 1, '0.00': 2, '#,##0': 3, '#,##0.00': 4, '0%': 9, '0.00%': 10, '0.00E+00': 11, '# ?/?': 12, 'h:mm AM/PM': 18,
+  'h:mm:ss AM/PM': 19, 'h:mm': 20, 'h:mm:ss': 21, '[h]:mm:ss': 46, '@': 49};
+const CUSTOM_FORMAT = C.EXCEL_FORMAT;
 const FIRST_CUSTOM_ID = 176; // Japanese Excel numbers its own custom formats from 176 on.
 const BORDER = {'0.5px solid': 'hair', '1px solid': 'thin', '2px solid': 'medium', '3px solid': 'thick', '1px dashed': 'dashed',
   '2px dashed': 'mediumDashed', '1px dotted': 'dotted', '3px double': 'double'};
@@ -60,14 +63,15 @@ const ref = q => q.r1 === q.r2 && q.c1 === q.c2 ? C.addr(q.r1, q.c1) : C.addr(q.
 // ones of FUNCTIONS that desktop Excel 16.0 saved so (tests/fixtures/excel-functions.xlsx; NETWORKDAYS.INTL, WORKDAY.INTL
 // and CONCATENATE it saved as they are). Without it, Excel shows #NAME? for the formula, even after it computes the
 // formulas again.
-const NEWER_FUNCTIONS = ['CEILING.MATH', 'CONCAT', 'DAYS', 'FLOOR.MATH', 'IFNA', 'IFS', 'ISOWEEKNUM', 'MAXIFS', 'MINIFS', 'MODE.SNGL', 'RANK.EQ',
-  'STDEV.P', 'STDEV.S', 'SWITCH', 'TEXTJOIN', 'UNICHAR', 'UNICODE', 'VAR.P', 'VAR.S', 'XLOOKUP', 'XMATCH', 'XOR'];
+const NEWER_FUNCTIONS = ['CEILING.MATH', 'CONCAT', 'DAYS', 'FLOOR.MATH', 'IFNA', 'IFS', 'ISOWEEKNUM', 'MAXIFS', 'MINIFS', 'MODE.SNGL', 'PERCENTILE.EXC',
+  'PERCENTILE.INC', 'QUARTILE.EXC', 'QUARTILE.INC', 'RANK.EQ', 'STDEV.P', 'STDEV.S', 'SWITCH', 'TEXTJOIN', 'UNICHAR', 'UNICODE', 'VAR.P', 'VAR.S', 'XLOOKUP',
+  'XMATCH', 'XOR'];
 // The formula as Excel stores it: without "=", with function names and references in capitals (strings left alone), the
 // names every Excel reads (=JIS( is written DBCS(, the name of the function the Japanese Excel shows as JIS) and _xlfn.
 // before the newer functions. Returns null when the page's formula reader cannot read it, since Excel would refuse the
-// whole file for it.
-function excelFormula(f) {
-  try { C.evalFormula(f, null, true); } catch { return null; }
+// whole file for it (a reference that names the formula's own sheet, =Sheet1!A2 on Sheet1, is read).
+function excelFormula(f, sheet) {
+  try { C.evalFormula(f, null, true, {sheet}); } catch { return null; }
   return F.englishNames(f).slice(1).replace(/"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_.]*/g, (t, at, all) => {
     if (t[0] === '"') return t;
     const name = t.toUpperCase();
@@ -151,9 +155,10 @@ function cellXml(w, s, r, c, ctx) {
   const {styles, strings, warnings} = ctx;
   const merge = C.mergeAt(s, r, c), owner = merge ? C.get(s, merge.r1, merge.c1) : C.get(s, r, c);
   const cell = merge && (r !== merge.r1 || c !== merge.c1) ? {t: 's', v: ''} : owner;
-  const st = C.style(w, s, owner), a = C.addr(r, c);
+  const st = merge ? C.mergeStyle(w, s, merge) : C.style(w, s, owner), a = C.addr(r, c);
   const edges = {borderTop: st.borderTop, borderRight: st.borderRight, borderBottom: st.borderBottom, borderLeft: st.borderLeft};
-  // A merged cell keeps its outline: each cell in it draws only the sides that lie on the outline (as Excel stores it).
+  // A merged cell keeps its outline (the lines of its edges, C.mergeStyle): each cell in it draws only the sides that lie
+  // on the outline (as Excel stores it).
   if (merge) {
     if (r !== merge.r1) edges.borderTop = 'none';
     if (r !== merge.r2) edges.borderBottom = 'none';
@@ -162,7 +167,7 @@ function cellXml(w, s, r, c, ctx) {
   }
   let formula = null, asText = null;
   if (cell.t === 'f') {
-    formula = excelFormula(cell.f);
+    formula = excelFormula(cell.f, s.name);
     if (formula === null) {
       asText = cell.f;
       warnings.push(`シート「${s.name}」の ${a}：数式「${cell.f}」は、HTMLの数式として読めないため、文字のまま文字列として書き出した`);
@@ -177,9 +182,10 @@ function cellXml(w, s, r, c, ctx) {
   if (cell.t === 'n') return `${at}><v>${num(cell.v)}</v></c>`;
   if (cell.t === 'b') return `${at} t="b"><v>${cell.v ? 1 : 0}</v></c>`;
   const f = `<f>${attr(formula)}</f>`, value = C.calculate(w, s, r, c, new Set(), ctx.values);
+  // A circular reference gets no value (the page's 0 is no computed value): Excel finds the circular reference itself.
+  if (ctx.values.circular?.has(s.id + '!' + a)) return `${at}>${f}</c>`;
   if (typeof value === 'number') return `${at}>${f}<v>${num(value)}</v></c>`;
   if (typeof value === 'boolean') return `${at} t="b">${f}<v>${value ? 1 : 0}</v></c>`;
-  if (value === '#CIRC!') return `${at}>${f}</c>`; // not an Excel value: Excel finds the circular reference itself
   if (C.isErr(value)) return `${at} t="e">${f}<v>${value}</v></c>`;
   return `${at} t="str">${f}<v>${text(value)}</v></c>`;
 }
@@ -299,7 +305,9 @@ const rels = list => HEAD + `<Relationships xmlns="${PACKAGE_REL}">` + list.map(
 
 /** The worksheet part of sheet s (the index-th sheet), and the parts it refers to. */
 function sheetParts(w, s, index, ctx) {
-  const isActive = s.id === w.activeSheet, view = w.view || {}, zoom = Math.round(view.zoom || 100);
+  // Each sheet has its own view (zoom and selection) as in Excel; an older book has one, of the sheet that opens first,
+  // and one zoom for every sheet (core.js sheetView).
+  const isActive = s.id === w.activeSheet, view = C.sheetView(w, s), zoom = Math.round(view.zoom);
   const used = new Map(), mark = (r, c) => { if (!used.has(r)) used.set(r, new Set()); used.get(r).add(c); };
   for (const key of Object.keys(s.cells)) mark(...C.coord(key));
   for (const m of s.merges) C.each(m, mark);
@@ -326,9 +334,12 @@ function sheetParts(w, s, index, ctx) {
     const width = num(C.width(s, c) / DIGIT_PX), last = cols[cols.length - 1];
     if (last && last.width === width) last.max = c + 1; else cols.push({min: c + 1, max: c + 1, width});
   }
-  const fr = s.freeze?.rows || 0, fc = s.freeze?.cols || 0, pane = fr && fc ? 'bottomRight' : fr ? 'bottomLeft' : fc ? 'topRight' : null;
-  let viewXml = (pane ? `<pane${fc ? ` xSplit="${fc}"` : ''}${fr ? ` ySplit="${fr}"` : ''} topLeftCell="${C.addr(fr, fc)}" activePane="${pane}" state="frozen"/>` : '');
-  if (isActive && (view.active || view.selection)) {
+  // Frozen panes as Excel writes them: xSplit / ySplit count the frozen columns and rows, and when they were frozen while
+  // scrolled (topRow / leftCol), the sheet view's topLeftCell is where the frozen part starts.
+  const fr = s.freeze?.rows || 0, fc = s.freeze?.cols || 0, top = fr ? s.freeze.topRow || 0 : 0, left = fc ? s.freeze.leftCol || 0 : 0;
+  const pane = fr && fc ? 'bottomRight' : fr ? 'bottomLeft' : fc ? 'topRight' : null, scrolled = top || left ? ` topLeftCell="${C.addr(top, left)}"` : '';
+  let viewXml = (pane ? `<pane${fc ? ` xSplit="${fc - left}"` : ''}${fr ? ` ySplit="${fr - top}"` : ''} topLeftCell="${C.addr(fr, fc)}" activePane="${pane}" state="frozen"/>` : '');
+  if (view.active || view.selection) {
     const active = view.active || [view.selection.r1, view.selection.c1];
     viewXml += `<selection${pane ? ` pane="${pane}"` : ''} activeCell="${C.addr(...active)}" sqref="${view.selection ? ref(view.selection) : C.addr(...active)}"/>`;
   } else if (pane) viewXml += `<selection pane="${pane}"/>`;
@@ -372,7 +383,7 @@ function sheetParts(w, s, index, ctx) {
   // 「すべての列を1ページに印刷」, written as Excel writes it. The paper is written too (A4 portrait, the default of
   // Japanese Excel), since Excel reads a page setup without a paper size as Letter (desktop Excel 16.0).
   const sheet = HEAD + `<worksheet xmlns="${MAIN}" xmlns:r="${REL}"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><dimension ref="${box ? ref(box) : 'A1'}"/>` +
-    `<sheetViews><sheetView${viewAttrs} workbookViewId="0"${viewXml ? `>${viewXml}</sheetView>` : '/>'}</sheetViews>` +
+    `<sheetViews><sheetView${viewAttrs}${scrolled} workbookViewId="0"${viewXml ? `>${viewXml}</sheetView>` : '/>'}</sheetViews>` +
     // Rows without a height of their own are the page's 22px (16.5pt).
     `<sheetFormatPr defaultRowHeight="${num(DEFAULT_ROW_PX * 0.75)}" customHeight="1"/>` +
     `<cols>${cols.map(c => `<col min="${c.min}" max="${c.max}" width="${c.width}" customWidth="1"/>`).join('')}</cols>` +

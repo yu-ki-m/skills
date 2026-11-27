@@ -272,7 +272,6 @@ test('行を挿入すると bind の番地も数式と同じくずれ、結ん�
   assert.equal(await pictureText(x), '合計 85 分', '番地がずれても同じセルを表示する');
   await x.clickCell('A11');
   await x.action('delete-row');
-  await x.answer('ok');
   assert.deepEqual((await x.state()).sheet('main').images[0].bind, {total: '#REF!'});
   assert.equal(await pictureText(x), '合計 #REF! 分');
   await x.press('Control+z');

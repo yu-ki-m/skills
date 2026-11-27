@@ -37,17 +37,12 @@ test('行や列を挿入しても、別のシートを指す番地とシート�
   assert.equal(sheet.cells.I4.f, "='Q1 data'!A5+予備!A5+明細!B6+B6+SUM(予備!A5:B6)+SUM(B6:C7)");
 });
 
-test('行の削除は確認してから行い、消えたセルを参照する数式は #REF! になる', async t => {
+test('行の削除は、Excelと同じく確認せずに行い、消えたセルを参照する数式は #REF! になる（元に戻すで戻る）', async t => {
   const x = await env.open(t, book);
   await x.enter('F4', '=C5*2');
   await x.clickCell('A5');
   await x.action('delete-row');
-  const dialog = await x.dialog();
-  assert.equal(dialog?.title, '選択した行を削除');
-  await x.answer('cancel');
-  assert.equal(await x.text('A5'), '00124', 'キャンセルでは何もしない');
-  await x.action('delete-row');
-  await x.answer('ok');
+  assert.equal(await x.dialog(), null, '確認のダイアログは出ない');
   const sheet = (await x.state()).sheet('main');
   assert.equal(sheet.rows, 29);
   assert.equal(sheet.cells.A5.v, '00230', '下の行が上がる');
@@ -70,7 +65,6 @@ test('列の挿入と削除で右の列がずれ、数式と列幅が追従す�
   assert.equal(await x.text('F9'), '¥83,600');
   await x.clickCell('B4');
   await x.action('delete-col');
-  await x.answer('ok');
   sheet = (await x.state()).sheet('main');
   assert.equal(sheet.cols, 10);
   assert.equal(sheet.cells.B4.v, '保守作業');
@@ -87,20 +81,20 @@ test('列見出し・行見出しを右クリックして挿入すると、選�
   const x = await env.open(t, book);
   await x.clickCell('E5');
   await openContextMenu(x, '#grid thead th[data-col="2"]');
-  assert.equal(await x.nameBox(), 'C1:C30', 'Excelと同じく、右クリックした列を選ぶ');
+  assert.equal(await x.selection(), 'C1:C30', 'Excelと同じく、右クリックした列を選ぶ');
   await x.click('#context-menu [data-action="insert-col"]');
   let sheet = (await x.state()).sheet('main');
   assert.deepEqual(['C4', 'D4', 'E4', 'F4'].map(a => content(sheet, a)), ['', 3, 12000, '=D4*E4'], 'C列に空の列が入り、元のC列から右がずれる');
   await x.clickCell('E9');
   await openContextMenu(x, '#grid th[data-row="4"]');
-  assert.equal(await x.nameBox(), 'A5:K5', '右クリックした行を選ぶ');
+  assert.equal(await x.selection(), 'A5:K5', '右クリックした行を選ぶ');
   await x.click('#context-menu [data-action="insert-row"]');
   sheet = (await x.state()).sheet('main');
   assert.deepEqual(['A5', 'A6'].map(a => content(sheet, a)), ['', '00124'], '5行目に空の行が入り、元の5行目から下がずれる');
   await x.click('#grid thead th[data-col="1"]');
   await x.click('#grid thead th[data-col="3"]', {shift: true});
   await openContextMenu(x, '#grid thead th[data-col="2"]');
-  assert.equal(await x.nameBox(), 'B1:D31', '選んでいた列の中で右クリックしたときは、選択を変えない');
+  assert.equal(await x.selection(), 'B1:D31', '選んでいた列の中で右クリックしたときは、選択を変えない');
   await x.click('#context-menu [data-action="insert-col"]');
   assert.equal((await x.state()).sheet('main').cols, 14, '選んでいた3列分が入る');
 });
@@ -109,17 +103,16 @@ test('列・行を挿入・削除しても、選んでいた範囲は同じ番�
   const x = await env.open(t, blankBook({sheet: {cells: {A1: {t: 's', v: '題名'}}, merges: [{r1: 0, c1: 0, r2: 0, c2: 4}]}}));
   await x.click('#grid thead th[data-col="2"]');
   await x.action('insert-col');
-  assert.equal(await x.nameBox(), 'C1:C30', 'Excelと同じく、挿入した列を選んだまま');
+  assert.equal(await x.selection(), 'C1:C30', 'Excelと同じく、挿入した列を選んだまま');
   await x.action('insert-col');
   let sheet = (await x.state()).sheet('main');
   assert.equal(sheet.cols, 14, '続けて押すと、同じ位置にもう1列だけ入る');
   assert.deepEqual(sheet.merges, [{r1: 0, c1: 0, r2: 0, c2: 6}], '題名の結合は、入った列の分だけ広がる');
   await x.action('delete-col');
-  await x.answer('ok');
-  assert.equal(await x.nameBox(), 'C1:C30', '削除した後も同じ列を選んだまま');
+  assert.equal(await x.selection(), 'C1:C30', '削除した後も同じ列を選んだまま');
   await x.select('B4:C5');
   await x.action('insert-row');
-  assert.equal(await x.nameBox(), 'B4:C5');
+  assert.equal(await x.selection(), 'B4:C5');
   sheet = (await x.state()).sheet('main');
   assert.equal(sheet.rows, 32);
 });
@@ -129,10 +122,9 @@ test('全列にかかる題名の結合がある表でも、見出しで選ん�
   await x.click('#grid thead th[data-col="2"]');
   for (const cols of [11, 10]) {
     await x.action('delete-col');
-    assert.equal((await x.dialog())?.title, '選択した列を削除', '「すべての行または列は削除できません」ではなく、削除の確認になる');
-    await x.answer('ok');
+    assert.equal(await x.dialog(), null, '「すべての行または列は削除できません」で止めず、確認もせずに削除する');
     assert.equal((await x.state()).sheet('main').cols, cols, '1列だけ消える');
-    assert.equal(await x.nameBox(), 'C1:C30', '削除した後も列Cを選んだまま');
+    assert.equal(await x.selection(), 'C1:C30', '削除した後も列Cを選んだまま');
   }
   assert.deepEqual((await x.state()).sheet('main').merges, [{r1: 0, c1: 0, r2: 0, c2: 9}], '題名の結合は、削除した列の分だけ狭まる');
 });
@@ -275,7 +267,7 @@ test('元に戻すと選択範囲も戻り、戻した後に新しく編集す�
   await x.press('Delete');
   await x.clickCell('H1');
   await x.press('Control+z');
-  assert.equal(await x.nameBox(), 'C4:D5', '操作した時の選択に戻る');
+  assert.equal(await x.selection(), 'C4:D5', '操作した時の選択に戻る');
   assert.equal(await x.text('C4'), '3');
   await x.enter('H2', '新しい編集');
   assert.equal(await buttonDisabled(x, 'redo'), true);
@@ -316,26 +308,28 @@ test('フィルハンドルのドラッグで、相対参照の数式・連続�
 test('数字を含む名前の関数（LOG10）や指数で書いた数の数式も、オートフィルと貼り付けでは参照だけがずれる', async t => {
   const x = await env.open(t, book);
   await x.enter('G4', '=LOG10(C4*1E2)');
+  let cells = await x.cells();
+  assert.equal(cells.G4.f, '=LOG10(C4*100)', 'Excelと同じく、指数で書いた数は入力のときに 100 と書き直される');
   await x.clickCell('G4');
   await x.page.drag(await x.point('#fill-handle'), await x.point('#cell-G5'));
-  let cells = await x.cells();
-  assert.equal(cells.G5.f, '=LOG10(C5*1E2)', 'LOG10 と 1E2 は番地ではないので変えない');
+  cells = await x.cells();
+  assert.equal(cells.G5.f, '=LOG10(C5*100)', 'LOG10 は番地ではないので変えない');
   assert.equal(await x.text('G5'), '2.301029996', 'LOG10(200)');
   await x.clickCell('G4');
   const copied = await x.copy();
   await x.clickCell('H6');
   await x.paste(copied);
   cells = await x.cells();
-  assert.equal(cells.H6.f, '=LOG10(D6*1E2)');
+  assert.equal(cells.H6.f, '=LOG10(D6*100)');
 });
 
-test('結合セルにかかるオートフィルは、理由を知らせて行わない', async t => {
+test('結合セルの一部にかかるオートフィルは、理由を知らせて行わない', async t => {
   const x = await env.open(t, book);
   await x.enter('A10', 'x');
   await x.clickCell('A10');
   await x.page.drag(await x.point('#fill-handle'), await x.point('#cell-A11'));
   const dialog = await x.dialog();
-  assert.match(dialog?.body ?? '', /結合セルを含むオートフィル/);
+  assert.equal(dialog?.body, 'この操作を行うには、すべての結合セルを同じサイズにする必要があります。', 'Excelの文言');
   await x.answer('ok');
   assert.equal(await x.text('A11'), '結合セル');
 });
@@ -353,15 +347,18 @@ test('Ctrl+D は上のセルを下へ、Ctrl+R は左のセルを右へコピー
   assert.deepEqual([cells.G20.v, cells.H20.v], ['abc', 'abc']);
 });
 
-test('Σ は、上に続く数値の範囲を SUM する数式を入れる', async t => {
+test('Σ は、上に続く数値の範囲を SUM する数式をセルの入力として出し、Enter で入れる', async t => {
   const x = await env.open(t, book);
   await x.clickCell('C7');
   await x.action('sum');
+  assert.deepEqual([await x.editing(), await x.value('cell-editor')], [true, '=SUM(C4:C6)']);
+  await x.press('Enter');
   assert.equal((await x.cells()).C7.f, '=SUM(C4:C6)');
   assert.equal(await x.text('C7'), '6');
   await x.clickCell('A2');
   await x.action('sum');
-  assert.equal(await x.status(), '上に連続した数値がありません');
+  assert.equal(await x.value('cell-editor'), '=SUM()', '合計する数値がなければ、かっこの中に範囲を入れるのを待つ');
+  await x.press('Escape');
 });
 
 test('シートタブで切り替え、ダブルクリックで名前を変え、＋で追加し、追加は元に戻せる', async t => {
@@ -390,12 +387,15 @@ test('シートタブで切り替え、ダブルクリックで名前を変え�
 
 test('シート名に使えない文字や重複した名前は、理由を知らせて変えない', async t => {
   const x = await env.open(t, book);
-  for (const name of ['a/b', '明細', '']) {
+  // Excel's own messages (measured); the rules in full are in ui-sheets.test.mjs.
+  for (const [name, reason] of [['a/b', /^入力されたシートまたはグラフの名前が正しくありません。/], ['明細', /^この名前は既に使用されています。/], ['', /名前が空白でないこと/]]) {
     await x.page.dblclick(await x.point('#sheet-tabs [data-sheet="sub"]'));
     await x.answer('ok', name);
     const dialog = await x.dialog();
-    assert.match(dialog?.body ?? '', /シート名/, `「${name}」は受け付けない`);
+    assert.match(dialog?.body ?? '', reason, `「${name}」は受け付けない`);
     await x.answer('ok');
+    assert.equal((await x.dialog())?.input, name, '名前の欄が開き直す');
+    await x.answer('cancel');
   }
   assert.deepEqual((await x.state()).book.sheets.map(s => s.name), ['明細', '予備']);
 });
@@ -416,14 +416,15 @@ test('ズームのボタンとスライダーで50%〜200%に拡大・縮小し�
   assert.ok(await x.selectionFrameGap('C4', 'C4') <= 2, '50% での選択枠');
   await x.clickCell('D5');
   assert.equal(await x.nameBox(), 'D5', '縮小した表示でも、クリックしたセルが選ばれる');
-  assert.equal((await x.state()).book.view.zoom, 50);
+  assert.equal((await x.state()).sheet().view.zoom, 50, '状態テキストには、シートの倍率として入る');
 });
 
 test('リボンと右クリックメニューのボタンは、どれを押してもエラーにならない（動かないボタンを作らない）', async t => {
   const x = await env.open(t, book);
   // 図形の書式 is there only while a shape is chosen; its buttons are pressed in ui-shapes.test.mjs.
   const ribbon = await x.evaluate(() => [...new Set([...document.querySelectorAll('.ribbon:not(#ribbon-shape) [data-action]')].map(b => b.dataset.action))]);
-  const menu = await x.evaluate(() => [...document.querySelectorAll('#context-menu [data-action]')].map(b => b.dataset.action));
+  // The items of a cell's right-click menu (the items of the header menus are pressed in ui-ribbon-menus.test.mjs).
+  const menu = await x.evaluate(() => [...document.querySelectorAll('#context-menu [data-action]:not([hidden])')].map(b => b.dataset.action));
   assert.ok(ribbon.length >= 10 && menu.length >= 5, `ボタンが見つかっている: リボン ${ribbon.length}、メニュー ${menu.length}`);
   const settle = async () => {
     await x.evaluate(() => new Promise(resolve => setTimeout(resolve, 50)));
@@ -461,7 +462,7 @@ test('使い方の「数式」は、Excelと同じ値で計算する関数の範
     const dt = [...document.querySelectorAll('#help-dialog dt')].find(d => d.textContent === '数式');
     return dt?.nextElementSibling?.textContent ?? null;
   });
-  assert.match(formulas, /139の関数/, '計算できる関数の数');
+  assert.match(formulas, /151の関数/, '計算できる関数の数');
   assert.match(formulas, /#NAME\?/, '計算できない関数の表示');
   assert.ok(!/MOD。未対応の式/.test(formulas), '17個の関数だけを挙げた古い説明ではない');
 });
@@ -472,10 +473,10 @@ test('行や列を挿入しても、数字を含む名前の関数（LOG10）や
   await x.clickCell('A2');
   await x.action('insert-row');
   let cells = (await x.state()).sheet('main').cells;
-  assert.equal(cells.G5.f, '=LOG10(C5*1E2)', '行の挿入');
+  assert.equal(cells.G5.f, '=LOG10(C5*100)', '行の挿入（1E2 は入力のときに 100 になる）');
   await x.clickCell('A1');
   await x.action('insert-col');
   cells = (await x.state()).sheet('main').cells;
-  assert.equal(cells.H5.f, '=LOG10(D5*1E2)', '列の挿入');
+  assert.equal(cells.H5.f, '=LOG10(D5*100)', '列の挿入');
   assert.equal(await x.text('H5'), '2.477121255', 'LOG10(300)');
 });

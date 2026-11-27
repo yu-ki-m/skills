@@ -99,6 +99,10 @@ const math = {
     '=QUOTIENT(7,TRUE)', '=QUOTIENT("7","2")', '=QUOTIENT(B4,1)', '=QUOTIENT(B3,2)', '=PRODUCT(5,)', '=PRODUCT(,,5)', '=PRODUCT(2,,3)', '=PRODUCT(,)',
     // Numbers are equal when they are the same to 15 significant digits.
     '=1+22*2^-52=1', '=1+23*2^-52=1', '=1-10*2^-53=1', '=1-2^-53=1', '=1000+30*2^-43=1000', '=1<1+23*2^-52', '=1<1+22*2^-52', '=1.5+22*2^-52=1.5', '=1.99+23*2^-52=1.99',
+    // RAND and RANDBETWEEN, only where the value is sure: RANDBETWEEN takes both ends up to a whole number.
+    '=RAND()<1', '=RAND()>=0', '=ISNUMBER(RAND())', '=INT(RAND())', '=RAND()=RAND()', '=AND(RANDBETWEEN(1,3)>=1,RANDBETWEEN(1,3)<=3)',
+    ...['2,2', '2.5,2.6', '1.2,1.8', '0.1,0.9', '3,2', 'TRUE,1', '"a",1', '"2","2"', '-1.5,-1.2', '0,0', '1E+15,1E+15', 'B1,B1', 'B8,1', '1,B4', 'B3,B3', 'E2,E2', 'C1:C1,1']
+      .map(a => `=RANDBETWEEN(${a})`),
   ],
 };
 
@@ -123,6 +127,13 @@ const stats = {
     // k between two whole numbers: LARGE takes the next, SMALL the one before; k must lie between 1 and the count.
     ...['0.5', '8.5', '7.1', '1.01', '7.99', '8', '1'].flatMap(k => [`=SMALL(A1:A8,${k})`, `=LARGE(A1:A8,${k})`]),
     '=RANK(8,A1:A8,"0")', '=RANK(8,A1:A8,A10)', '=RANK(8,A1:A8,A12)', '=RANK(8,A1:A8,A11)', '=RANK(TRUE,A1:A8)', '=RANK(8,A1:A8,0.5)', '=RANK(8,A1:A8,-1)',
+    // SUMSQ takes the numbers as SUM does; PERCENTILE and QUARTILE (and their .INC and .EXC forms) lie between the sorted numbers.
+    ...each(['SUMSQ'], ['A1:A8', '1,2,3', '"2",TRUE', '1,,2', 'A11', 'A10', 'E1:E2', '-3', '1E+154', '1E+155', '0.1,0.2', 'A1:A13', 'D1:D4', '"a"', 'A12']),
+    ...['PERCENTILE', 'PERCENTILE.INC', 'PERCENTILE.EXC'].flatMap(name => ['A1:A8,0', 'A1:A8,0.1', 'A1:A8,0.25', 'A1:A8,1/3', 'A1:A8,0.5', 'A1:A8,0.9', 'A1:A8,1',
+      'A1:A8,-0.1', 'A1:A8,1.1', 'A1:A8,"0.5"', 'A1:A8,TRUE', 'B1:B4,0.05', 'B1:B4,0.95', 'D1:D4,0.3', 'A1:A13,0.5', 'E1:E2,0.5', 'A10:A13,0.5', '1,0.5', 'B1:B4,1/5',
+      'B1:B4,4/5', 'B1:B4,0.19', 'A1:A8,A12', 'A1:A8,A11', 'A1:A8,E1'].map(a => `=${name}(${a})`)),
+    ...['QUARTILE', 'QUARTILE.INC', 'QUARTILE.EXC'].flatMap(name => ['A1:A8,0', 'A1:A8,1', 'A1:A8,2', 'A1:A8,3', 'A1:A8,4', 'A1:A8,5', 'A1:A8,-1', 'A1:A8,1.9', 'A1:A8,"2"',
+      'A1:A8,TRUE', 'B1:B4,1', 'D1:D4,3', 'E1:E2,1', 'A10:A13,2', 'C1:C3,2'].map(a => `=${name}(${a})`)),
   ],
 };
 
@@ -219,6 +230,9 @@ const texts = {
     A13: '東京都千代田区', A14: 'a*b?c~d', A15: {f: '=""'}, A16: 'ｶﾞｷﾞ', B1: 2, B2: 'ab', B3: '１２３'},
   formulas: [
     ...each(['LEN'], ['A1', 'A2', 'A3', 'A4', 'A8', 'A11', 'A15', '""', '" a "', '123.45', '1/3', 'TRUE', '"😀"', 'A10', '-0.5', 'A16', '1E+21', '1E-7']),
+    // LENB counts the bytes in the Japanese Excel's code page (a character it cannot write is 1).
+    ...each(['LENB'], ['A1', 'A2', 'A3', 'A4', 'A7', 'A8', 'A11', 'A13', 'A15', 'A16', 'B3', '""', '"€é™©"', '"〜～−－‐―"', '"①Ⅰ髙・"', '"😀"', 'A10', 'TRUE', '1/3',
+      '"ﾊﾟ¥"', '-0.5', '1E+21']),
     ...['A1', 'A1,0', 'A1,5', 'A1,100', 'A1,-1', 'A1,"2"', 'A1,2.9', 'A3,2', 'A4,2', 'A8,1', 'A8,2', 'A2,1', 'A10,1', 'A1,A2', 'A11,4', 'A1,TRUE', '1234.5,3', 'A16,1']
       .flatMap(a => [`=LEFT(${a})`, `=RIGHT(${a})`]),
     ...['A1,1,5', 'A1,0,1', 'A1,20,1', 'A1,2,0', 'A1,2,-1', 'A1,1.9,2.9', 'A3,2,3', 'A8,1,1', 'A8,2,2', 'A1,7,100', 'A1,"2","3"', 'A4,2,2', 'A10,1,1', 'A1,1,0', 'A2,1,1', 'A5,4,1']
@@ -345,6 +359,21 @@ const dates = {
   ],
 };
 
+// The same cells as 日付 (a sheet of the page holds at most 500 rows).
+const dates2 = {
+  name: '日付2', cells: {...dates.cells},
+  formulas: [
+    // YEARFRAC on its five bases, and DAYS360 the US and the European way (formulas.js says how Excel counts).
+    ...[['DATE(2026,1,1)', 'DATE(2026,7,1)'], ['DATE(2024,2,29)', 'DATE(2025,2,28)'], ['DATE(2023,2,28)', 'DATE(2024,2,29)'], ['DATE(2026,2,28)', 'DATE(2026,3,31)'],
+      ['DATE(2026,3,31)', 'DATE(2026,2,28)'], ['DATE(2020,1,15)', 'DATE(2026,6,30)'], ['DATE(2022,12,31)', 'DATE(2024,1,1)'], ['DATE(1900,2,28)', 'DATE(1900,3,1)'],
+      ['DATE(2024,1,31)', 'DATE(2024,2,29)'], ['DATE(2026,5,30)', 'DATE(2026,5,31)'], ['46023.5', '46100.25'], ['A1', 'A3'], ['DATE(2026,2,28)', 'DATE(2026,2,28)'], ['60', '61'],
+      ['59', '60'], ['DATE(2024,12,31)', 'DATE(2025,2,28)'], ['DATE(2023,6,15)', 'DATE(2024,6,14)']]
+      .flatMap(([a, b]) => [...['', ',0', ',1', ',2', ',3', ',4'].map(k => `=YEARFRAC(${a},${b}${k})`), ...['', ',FALSE', ',TRUE'].map(k => `=DAYS360(${a},${b}${k})`)]),
+    ...['1,2,5', '1,2,-1', '1,2,1.9', '"2026/1/1","2026/7/1"', 'TRUE,2', '-1,2', '1,2,"1"', 'A7,1', 'A10,1', 'A9,A1', 'A11,2', '1,2,TRUE'].map(a => `=YEARFRAC(${a})`),
+    ...['1,2,1', '"2026/1/1","2026/2/1"', 'TRUE,2', '-1,2', '1,2,"x"', '1,2,"TRUE"', 'A7,1', 'A10,1', 'A9,A1', 'A11,2', '1,2,A11', '2958465,1'].map(a => `=DAYS360(${a})`),
+  ],
+};
+
 const subtotals = {
   name: '小計',
   cells: {A1: 1, A2: 2, A3: 3, A4: {f: '=SUBTOTAL(9,A1:A3)'}, A5: 10, A6: {f: '=SUM(A1:A3)'}, A7: {f: '=SUBTOTAL(109,A5)'}, B1: 'x', B2: true, B3: '5', C1: {f: '=1/0'}, C2: 4},
@@ -355,7 +384,7 @@ const subtotals = {
   ],
 };
 
-export const SHEETS = [logical, math, stats, conditions, lookup, texts, texts2, dates, subtotals];
+export const SHEETS = [logical, math, stats, conditions, lookup, texts, texts2, dates, dates2, subtotals];
 
 /** The book for make-excel-book.ps1: each sheet's cells, its formulas in column H from row 1, and the placed formulas. */
 export function bookSpec() {

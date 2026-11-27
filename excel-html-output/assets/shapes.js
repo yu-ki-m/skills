@@ -600,7 +600,9 @@
     let out = '<text font-family="' + esc(st.font) + ', Meiryo, sans-serif" font-size="' + num(size * PX_PER_PT) + '" fill="' + st.color + '" text-anchor="' + anchor + '"' +
       (st.bold ? ' font-weight="bold"' : '') + (st.italic ? ' font-style="italic"' : '') + (deco ? ' text-decoration="' + deco + '"' : '') + '>';
     lines.forEach((l, i) => { out += '<tspan x="' + num(x) + '" y="' + num(top + lh * i + (lh + size * PX_PER_PT * 0.75) / 2) + '">' + esc(l) + '</tspan>'; });
-    return out + '</text>';
+    out += '</text>';
+    // A shape flipped upside down shows its text upside down (Excel turns it 180° in its box).
+    return item.flipV ? '<g transform="rotate(180 ' + num(box.left + box.width / 2) + ' ' + num(box.top + box.height / 2) + ')">' + out + '</g>' : out;
   }
   function shapePicture(item, text = '', measure = estimate) {
     const w = Math.max(0, item.w), h = Math.max(0, item.h), st = look(item), rot = ((item.rot || 0) % 360 + 360) % 360, a = rot * Math.PI / 180, words = textSvg(item, w, h, text, measure);

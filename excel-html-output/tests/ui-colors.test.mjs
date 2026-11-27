@@ -43,7 +43,7 @@ test('ホームの「塗りつぶしの色」の一覧で、セルにExcelと同
   await x.palette('#fill-color-menu', '濃い赤');
   assert.equal((await cellStyle(x, 'E5')).fill, '#c00000', '標準の色');
   await x.palette('#fill-color-menu', '塗りつぶしなし');
-  assert.equal((await cellStyle(x, 'E5')).fill, 'none');
+  assert.equal((await cellStyle(x, 'E5')).fill ?? 'none', 'none', '塗りつぶしなし（既定と同じなので、セルには書かない）');
   assert.equal(await x.evaluate(() => document.querySelector('#fill-color .bar').style.background), 'rgb(192, 0, 0)', '塗りつぶしなしは、ボタンの色を変えない');
   await undoSteps(x, 3);
   assert.equal((await cellStyle(x, 'E5')).fill, undefined, '1回の色の変更は、元に戻す1回');

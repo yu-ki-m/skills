@@ -41,8 +41,8 @@ test('ドラッグで列見出しや行番号の上まで動かして上や左�
   await dragAndHold(x, await x.point('#cell-B55'), await x.point('#grid th[data-col="3"]'), 12);
   assert.ok((await scrolled(x)).top < before.top - 200, '前提: ドラッグの間に表が上へスクロールした');
   const {rows} = await besideHeaders(x);
-  assert.ok(rows.map(r => 'B' + r + ':D55').includes(await x.nameBox()),
-    `選択（${await x.nameBox()}）が、列見出しのすぐ下に見えている ${rows.join('〜')} 行目まで広がる（起点の55行目だけに縮まない）`);
+  assert.ok(rows.map(r => 'B' + r + ':D55').includes(await x.selection()),
+    `選択（${await x.selection()}）が、列見出しのすぐ下に見えている ${rows.join('〜')} 行目まで広がる（起点の55行目だけに縮まない）`);
   assert.equal(await x.activeCell(), 'B55', '起点のセルがアクティブのまま');
 
   await x.select('A5');
@@ -52,8 +52,8 @@ test('ドラッグで列見出しや行番号の上まで動かして上や左�
   await dragAndHold(x, await x.point('#cell-U5'), await x.point('#grid th[data-row="7"]'), 12);
   assert.ok((await scrolled(x)).left < start.left - 200, '前提: ドラッグの間に表が左へスクロールした');
   const {cols} = await besideHeaders(x);
-  assert.ok(cols.map(c => c + '5:U8').includes(await x.nameBox()),
-    `選択（${await x.nameBox()}）が、行番号のすぐ右に見えている ${cols.join('〜')} 列まで広がる（起点のU列だけに縮まない）`);
+  assert.ok(cols.map(c => c + '5:U8').includes(await x.selection()),
+    `選択（${await x.selection()}）が、行番号のすぐ右に見えている ${cols.join('〜')} 列まで広がる（起点のU列だけに縮まない）`);
 });
 
 // Frozen rows stay right below the column headers, so they are the rows in view there: a drag that goes from a frozen
@@ -63,7 +63,7 @@ test('枠を固定した表で、固定した行のセルから列見出しの�
   await x.select('C60');
   assert.ok((await scrolled(x)).top > 0, '前提: 下へスクロールしている');
   await dragAndHold(x, await x.point('#cell-C2'), await x.point('#grid th[data-col="3"]'), 3);
-  assert.equal(await x.nameBox(), 'C1:D2');
+  assert.equal(await x.selection(), 'C1:D2');
 });
 
 // The drag scrolls while the pointer is past the edge of the cells, that is over the column headers or the row numbers,
@@ -106,19 +106,19 @@ test('列見出しや行番号をドラッグして列・行を選ぶ間は、�
   let from = await x.point('#grid th[data-col="2"]'), to = await x.point('#grid th[data-col="4"]'), before = await scrolled(x);
   assert.ok(before.top > 0, '前提: 下へスクロールしている');
   await dragAndHold(x, from, to, 12);
-  assert.equal(await x.nameBox(), 'C1:E300');
+  assert.equal(await x.selection(), 'C1:E300');
   assert.equal((await scrolled(x)).top, before.top, '列見出しの上でドラッグしても、表は上へ流れない');
   await dragAndHold(x, from, {x: from.x, y: middle(await box(x, '.statusbar')).y}, 12);
-  assert.equal(await x.nameBox(), 'C1:C300');
+  assert.equal(await x.selection(), 'C1:C300');
   assert.equal((await scrolled(x)).top, before.top, '列見出しからステータスバーの上まで動かしても、表は下へ流れない');
   await x.select('AH16');
   from = await x.point('#grid th[data-row="15"]'); to = await x.point('#grid th[data-row="18"]'); before = await scrolled(x);
   assert.ok(before.left > 0, '前提: 右へスクロールしている');
   await dragAndHold(x, from, to, 12);
-  assert.equal(await x.nameBox(), 'A16:BH19');
+  assert.equal(await x.selection(), 'A16:BH19');
   assert.equal((await scrolled(x)).left, before.left, '行番号の上でドラッグしても、表は左へ流れない');
   await dragAndHold(x, from, {x: (await box(x, '#viewport')).right - 4, y: from.y}, 12);
-  assert.equal(await x.nameBox(), 'A16:BH16');
+  assert.equal(await x.selection(), 'A16:BH16');
   assert.equal((await scrolled(x)).left, before.left, '行番号から縦のスクロールバーの上まで動かしても、表は右へ流れない');
 });
 
@@ -147,8 +147,8 @@ test('ドラッグで見出しを越えて数式バーや左上の角、表の�
   await dragAndHold(x, await x.point('#cell-B55'), {x: middle(await box(x, '#grid th[data-col="1"]')).x, y: middle(await box(x, '.formula-bar')).y}, 12);
   assert.ok((await scrolled(x)).top < before.top - 200, '前提: ドラッグの間に表が上へスクロールした');
   const {rows} = await besideHeaders(x);
-  assert.ok(rows.map(r => 'B' + r + ':B55').includes(await x.nameBox()),
-    `数式バーの上: 選択（${await x.nameBox()}）が、列見出しのすぐ下に見えている ${rows.join('〜')} 行目まで広がる`);
+  assert.ok(rows.map(r => 'B' + r + ':B55').includes(await x.selection()),
+    `数式バーの上: 選択（${await x.selection()}）が、列見出しのすぐ下に見えている ${rows.join('〜')} 行目まで広がる`);
 
   await x.select('AD97');
   before = await scrolled(x);
@@ -156,7 +156,7 @@ test('ドラッグで見出しを越えて数式バーや左上の角、表の�
   const now = await scrolled(x);
   assert.ok(now.top < before.top - 200 && now.left < before.left - 200, '前提: ドラッグの間に表が上と左へスクロールした');
   const seen = await besideHeaders(x), corner = seen.cols.flatMap(c => seen.rows.map(r => c + r + ':AD97'));
-  assert.ok(corner.includes(await x.nameBox()), `左上の角の上: 選択（${await x.nameBox()}）が、左上に見えているセル（${corner.join('、')}）まで広がる`);
+  assert.ok(corner.includes(await x.selection()), `左上の角の上: 選択（${await x.selection()}）が、左上に見えているセル（${corner.join('、')}）まで広がる`);
 
   await x.select('B5');
   before = await scrolled(x);
@@ -164,8 +164,8 @@ test('ドラッグで見出しを越えて数式バーや左上の角、表の�
   await dragAndHold(x, start, {x: start.x, y: middle(await box(x, '.statusbar')).y}, 12);
   assert.ok((await scrolled(x)).top > before.top + 200, '前提: ドラッグの間に表が下へスクロールした');
   const last = (await atEnd(x)).rows;
-  assert.ok(last.map(r => 'B5:B' + r).includes(await x.nameBox()),
-    `ステータスバーの上: 選択（${await x.nameBox()}）が、下の端に見えている ${last.join('〜')} 行目まで広がる`);
+  assert.ok(last.map(r => 'B5:B' + r).includes(await x.selection()),
+    `ステータスバーの上: 選択（${await x.selection()}）が、下の端に見えている ${last.join('〜')} 行目まで広がる`);
 
   // The page's right edge is the sheet's, so a drag to the right runs onto the vertical scroll bar, where no column header
   // is under the pointer.
@@ -176,14 +176,14 @@ test('ドラッグで見出しを越えて数式バーや左上の角、表の�
   await dragAndHold(x, from, bar, 12);
   assert.ok((await scrolled(x)).left > before.left + 200, '前提: ドラッグの間に表が右へスクロールした');
   const right = (await atEnd(x)).cols;
-  assert.ok(right.map(c => 'B5:' + c + '5').includes(await x.nameBox()),
-    `縦のスクロールバーの上: 選択（${await x.nameBox()}）が、右の端に見えている ${right.join('〜')} 列まで広がる`);
+  assert.ok(right.map(c => 'B5:' + c + '5').includes(await x.selection()),
+    `縦のスクロールバーの上: 選択（${await x.selection()}）が、右の端に見えている ${right.join('〜')} 列まで広がる`);
 
   const small = await env.open(t, blankBook({sheet: {rows: 12, cols: 8}}));
   const table = await box(small, '#grid'), view = await box(small, '#viewport');
   assert.ok(table.right < view.right - 100 && table.bottom < view.bottom - 100, '前提: 表の右と下に空きがある');
   await dragAndHold(small, await small.point('#cell-B5'), {x: table.right + 50, y: table.bottom + 50}, 2);
-  assert.equal(await small.nameBox(), 'B5:H12', '表の右下の外まで動かすと、最後の行と列まで広がる');
+  assert.equal(await small.selection(), 'B5:H12', '表の右下の外まで動かすと、最後の行と列まで広がる');
 });
 
 // The fill handle is drawn over the selection's bottom-right corner, so part of it lies over the cells right of and below
@@ -218,7 +218,7 @@ test('フィルハンドルをステータスバーや列見出しの上まで�
   let before = await scrolled(x);
   await dragAndHold(x, await x.point('#fill-handle'), {x: columnB.x, y: middle(await box(x, '.statusbar')).y}, 12);
   assert.ok((await scrolled(x)).top > before.top + 200, 'ステータスバーの上: 表が下へ流れる');
-  const last = (await atEnd(x)).rows, down = await x.nameBox();
+  const last = (await atEnd(x)).rows, down = await x.selection();
   assert.ok(last.map(r => 'B5:B' + r).includes(down), `ステータスバーの上: フィル（${down}）が、下の端に見えている ${last.join('〜')} 行目まで広がる`);
   assert.equal(await x.text(down.split(':')[1]), '7', `${down.split(':')[1]} まで 7 で埋まる`);
 
@@ -227,7 +227,7 @@ test('フィルハンドルをステータスバーや列見出しの上まで�
   before = await scrolled(x);
   await dragAndHold(x, await x.point('#fill-handle'), columnB, 12);
   assert.ok((await scrolled(x)).top < before.top - 200, '列見出しの上: 表が上へ流れる');
-  const {rows} = await besideHeaders(x), up = await x.nameBox();
+  const {rows} = await besideHeaders(x), up = await x.selection();
   assert.ok(rows.map(r => 'B' + r + ':B55').includes(up), `列見出しの上: フィル（${up}）が、列見出しのすぐ下に見えている ${rows.join('〜')} 行目まで広がる`);
   assert.equal(await x.text(up.split(':')[0]), '8', `${up.split(':')[0]} まで 8 で埋まる`);
 });

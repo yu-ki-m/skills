@@ -15,9 +15,8 @@
   "title": "見積明細",
   "activeSheet": "main",
   "defaultStyle": {"font": "Yu Gothic", "size": 11},
-  "view": {"zoom": 100},
   "sheets": [{
-    "id": "main", "name": "見積", "rows": 30, "cols": 8,
+    "id": "main", "name": "見積", "rows": 30, "cols": 8, "view": {"zoom": 100},
     "colWidths": [90, 220, 70, 100, 110], "rowHeights": [32, 24, 24, 44],
     "freeze": {"rows": 3, "cols": 0},
     "merges": ["A1:E1"],
@@ -60,7 +59,8 @@
   ユーザーから戻ってきた編集状態は、このIDとリビジョンで元のHTMLと照合する。
 - `activeSheet` は最初に開くシートのID。
   シートは1〜30枚。
-  シート名はExcelと同じく31文字以内で、`\ / ? * [ ] :` を含まず、重複しない。
+  シート名はExcelと同じく31文字以内で、`\ / ? * [ ] :` を含まず、先頭と末尾を `'` にしない（空白だけの名前は使える）。
+  ほかのシートの名前と、大文字・小文字や全角・半角の違いだけで重ならない（`Sheet1` と `ＳＨＥＥＴ１`、`ｶﾞ` と `ガ` は同じ名前になる。ひらがなとカタカナは別の名前）。
 - `rows` と `cols` は表示する行数と列数で、上限は500行・100列。
   全セルを描画するので、大きな表は表示速度を確かめる。
 - `colWidths` は列幅、`rowHeights` は行の高さで、CSSピクセルで書く。
@@ -73,13 +73,23 @@
   重複は不可。
   左上以外のセルに値を置かない。
   結合範囲の書式（塗り・罫線を含む）は、`cells` では左上のセルに書き、[styles](#範囲でまとめて書く) では結合セル全体を含む範囲に書く（左上だけの範囲では止まる）。
-  左上以外のセルの書式は画面に出ず、Excelにも渡らない。
-  結合が固定行・固定列の境界をまたぐことはできない（またぐと、どの結合がどの境目をまたぐかを示して止まる）。
+  左上以外のセルの書式は、罫線を除いて画面に出ず、Excelにも渡らない。
+  罫線は辺にあるセル（右の辺は右上、下の辺は左下）の線も使い、そのセルに線がない辺は左上のセルの線になる。
+  結合は固定行・固定列の境界をまたいでよい（Excelと同じ）。
 - `freeze` は先頭から固定する行数と列数で、`{"rows": 3, "cols": 0}` のように `rows` と `cols` の両方を書く（固定しない方は 0）。
   固定しないなら `freeze` を書かない。
+  スクロールしてから固定した表は、固定した部分の一番上の行と一番左の列を `topRow`・`leftCol`（0から数え、`rows`・`cols` より小さい）に書く。
+  その上の行と左の列は固定している間は見えない。
+  書かなければ 0。
   `gridlines` は true か false で、false で補助の枠線を隠す（セルの罫線は残る）。
-- `view` は `zoom`（50〜200）、`active:[行,列]`、`selection:{r1,c1,r2,c2}`、`scrollTop`、`scrollLeft`。
-  編集状態を書き出すと、その時点の位置が入る。
+- シートの `view` は、そのシートを開いたときの表示で、`zoom`（倍率。50〜200）、`active:[行,列]`（アクティブセル）、`selection:{r1,c1,r2,c2}`（選択範囲）、`scrollTop`・`scrollLeft`（スクロールの位置。px）を持つ。
+  Excelと同じく、倍率と選択位置はシートごとにある。
+  どの項目も省いてよい。倍率を省くとブックの `view` の倍率（それもなければ100）になり、アクティブセルを省くと選択範囲の左上（それもなければA1）になる。
+  編集状態を書き出すと、すべてのシートに、その時点の `view` が入る。
+- ブックの `view` は以前の書き方で、最初に開くシート（`activeSheet`）の表示を表す（項目はシートの `view` と同じで、`zoom` は省けない）。
+  シートに `view` があれば、そちらを使う。
+  ブックの `view` の `zoom` は、倍率を持たないほかのシートの倍率にもなる。
+  新しく書くときは、シートの `view` を使う。
 
 ## セル
 
@@ -98,7 +108,7 @@
 - 日付は、1899-12-30 を0日目とするシリアル値（2026-01-01 は 46023）に `yyyy/mm/dd` を付ける。
   1900年のうるう年の互換やタイムゾーン付きの日時は扱わない。
 - 比率は 0.25 のように小数で持ち、`0%` か `0.00%` を付ける。
-- `link` に http(s) のURLを書くとリンクになる。
+- `link` に http(s) のURLか mailto: のアドレスを書くとリンクになる。
 - セルの文字列はHTMLやJavaScriptとして実行されない。
 
 ## 書式（`s`）
@@ -109,7 +119,7 @@
 | キー | 値 | 既定 |
 |---|---|---|
 | `font` | フォント名（埋め込まない） | `Yu Gothic` |
-| `size` | 6〜96（pt） | 11 |
+| `size` | 1〜409（pt） | 11 |
 | `bold`, `italic`, `underline`, `strike` | true / false | false |
 | `color` | `#rrggbb` | `#000000` |
 | `fill` | `#rrggbb`、または `none` | `none`（塗りなし） |
@@ -118,7 +128,7 @@
 | `wrap` | true / false | false |
 | `indent` | 0〜15（`align` は `left` か `right` と組み合わせる。`general` のままなら、Excelと同じく左詰めになり、数値も左に寄る） | 0 |
 | `borderTop`, `borderRight`, `borderBottom`, `borderLeft` | `none` または下の表の線＋色（例 `1px solid #808080`） | `none` |
-| `numFmt` | `General` / `@` / `0` / `0.00` / `#,##0` / `#,##0.00` / `0%` / `0.00%` / `¥#,##0` / `yyyy/mm/dd` | `General` |
+| `numFmt` | `General` / `@` / `0` / `0.00` / `#,##0` / `#,##0.00` / `#,##0;[赤]-#,##0` / `#,##0.00;[赤]-#,##0.00` / `¥#,##0` / `¥#,##0.00` / `¥#,##0;[赤]¥-#,##0` / `¥#,##0.00;[赤]¥-#,##0.00` / `0%` / `0.0%` / `0.00%` / `0.00E+00` / `# ?/?` / `yyyy/m/d` / `yyyy/mm/dd` / `yyyy"年"m"月"d"日"` / `m"月"d"日"` / `[$-411]ggge"年"m"月"d"日"` / `[$-411]ge.m.d` / `yyyy/m/d h:mm` / `h:mm` / `h:mm:ss` / `h:mm AM/PM` / `h:mm:ss AM/PM` / `[h]:mm:ss` | `General` |
 
 罫線は、Excelで表せる次の線だけを受け付ける。
 値は、線のあとに空白と `#rrggbb` の色を続けて書く（例 `3px solid #000000`）。
@@ -148,18 +158,22 @@ Excelはセルの辺ごとに線を1本しか持てない。
 
 ## 数式
 
-HTMLで計算できるのは、同じシートのA1参照（`$` 付きを含む）と範囲、数値・文字列・`TRUE`/`FALSE`・エラー値（`#N/A` など）、演算子、括弧、次の139の関数である。
+HTMLで計算できるのは、同じシートのA1参照（`$` 付きを含む）と範囲、数値・文字列・`TRUE`/`FALSE`・エラー値（`#N/A` など）、演算子、括弧、次の151の関数である。
+自分のシート名を付けた参照（`=Sheet1!A2`）も、同じシートの参照として計算する。
+参照の間の空白は共通部分の演算子で、`=A1:B3 B2:C4` は B2:B3 になる（重ならなければ `#NULL!`）。
 数式の読み取りと計算は `assets/formulas.js` が行い、式の評価に `eval` や `Function` は使っていない。
 
 | 分類 | 関数 |
 |---|---|
 | 論理・情報 | IF, IFS, IFERROR, IFNA, AND, OR, XOR, NOT, TRUE, FALSE, NA, SWITCH, CHOOSE, ISBLANK, ISNUMBER, ISTEXT, ISNONTEXT, ISLOGICAL, ISERROR, ISERR, ISNA, ISEVEN, ISODD, N, T |
-| 数学 | SUM, PRODUCT, SUMPRODUCT, ROUND, ROUNDUP, ROUNDDOWN, TRUNC, INT, ABS, MOD, QUOTIENT, SIGN, SQRT, POWER, EXP, LN, LOG, LOG10, PI, CEILING, FLOOR, CEILING.MATH, FLOOR.MATH, MROUND |
-| 統計 | AVERAGE, MIN, MAX, COUNT, COUNTA, COUNTBLANK, MEDIAN, MODE, MODE.SNGL, LARGE, SMALL, RANK, RANK.EQ, STDEV, STDEV.S, STDEVP, STDEV.P, VAR, VAR.S, VARP, VAR.P, SUBTOTAL |
+| 数学 | SUM, PRODUCT, SUMPRODUCT, ROUND, ROUNDUP, ROUNDDOWN, TRUNC, INT, ABS, MOD, QUOTIENT, SIGN, SQRT, POWER, EXP, LN, LOG, LOG10, PI, CEILING, FLOOR, CEILING.MATH, FLOOR.MATH, MROUND, RAND, RANDBETWEEN, SUMSQ |
+| 統計 | AVERAGE, MIN, MAX, COUNT, COUNTA, COUNTBLANK, MEDIAN, MODE, MODE.SNGL, LARGE, SMALL, RANK, RANK.EQ, STDEV, STDEV.S, STDEVP, STDEV.P, VAR, VAR.S, VARP, VAR.P, SUBTOTAL, PERCENTILE, PERCENTILE.INC, PERCENTILE.EXC, QUARTILE, QUARTILE.INC, QUARTILE.EXC |
 | 条件つきの集計 | COUNTIF, COUNTIFS, SUMIF, SUMIFS, AVERAGEIF, AVERAGEIFS, MAXIFS, MINIFS |
 | 検索・参照 | VLOOKUP, HLOOKUP, XLOOKUP, LOOKUP, MATCH, XMATCH, INDEX, ROW, COLUMN, ROWS, COLUMNS |
-| 文字列 | LEN, LEFT, RIGHT, MID, FIND, SEARCH, SUBSTITUTE, REPLACE, TRIM, CLEAN, UPPER, LOWER, PROPER, REPT, EXACT, CHAR, CODE, UNICHAR, UNICODE, ASC, JIS（DBCS）, VALUE, TEXT, CONCATENATE, CONCAT, TEXTJOIN |
-| 日付・時刻 | TODAY, NOW, DATE, TIME, YEAR, MONTH, DAY, HOUR, MINUTE, SECOND, WEEKDAY, WEEKNUM, ISOWEEKNUM, EDATE, EOMONTH, DATEDIF, DAYS, NETWORKDAYS, NETWORKDAYS.INTL, WORKDAY, WORKDAY.INTL, DATEVALUE, TIMEVALUE |
+| 文字列 | LEN, LEFT, RIGHT, MID, FIND, SEARCH, SUBSTITUTE, REPLACE, TRIM, CLEAN, UPPER, LOWER, PROPER, REPT, EXACT, CHAR, CODE, UNICHAR, UNICODE, ASC, JIS（DBCS）, VALUE, TEXT, CONCATENATE, CONCAT, TEXTJOIN, LENB |
+| 日付・時刻 | TODAY, NOW, DATE, TIME, YEAR, MONTH, DAY, HOUR, MINUTE, SECOND, WEEKDAY, WEEKNUM, ISOWEEKNUM, EDATE, EOMONTH, DATEDIF, DAYS, NETWORKDAYS, NETWORKDAYS.INTL, WORKDAY, WORKDAY.INTL, DATEVALUE, TIMEVALUE, DAYS360, YEARFRAC |
+
+RAND と RANDBETWEEN は、表を描き直すたびと F9 を押したときに変わる。
 
 どの関数も、デスクトップ版Excelで同じ数式を計算させた値と比べて、同じ値を返すように作ってある（[Excelとの互換性](excel-compatibility.md#関数の計算)）。
 引数の扱いもExcelと同じである。
@@ -178,8 +192,8 @@ TEXTBEFORE や TEXTAFTER のように、Microsoft 365 にだけある関数も�
 列全体や行全体の参照（`B:B`、`2:2`）、配列定数（`{1,2,3}`）、別のシートの参照、名前、結果が複数のセルに広がる数式（動的配列）は使えない。
 
 日付は、1900年1月1日を1とする通し番号（シリアル値）で計算する。
-`=DATE(2026,1,2)` や `=TODAY()` の結果を日付として見せるには、セルに `numFmt:"yyyy/mm/dd"` を付ける。
-Excelはこれらの数式を入力したセルに日付の表示形式を自動で付けるが、HTMLは付けないので、付けないと `46024` のような数で表示される。
+画面で数式を入力すると、Excelと同じく、表示形式が標準のセルに数式から決まる表示形式が付く（`=TODAY()` は `yyyy/m/d`、`=NOW()` は `yyyy/m/d h:mm`、`¥#,##0` のセルの合計は `¥#,##0`）。
+ブックJSONに書く数式には付かないので、`=DATE(2026,1,2)` や `=TODAY()` の結果を日付として見せるセルには `numFmt:"yyyy/m/d"` を付ける（付けないと `46024` のような数で表示される）。
 TODAY と NOW は、計算したときのパソコンの時計の日付と時刻を返す。
 
 文字をつなぐ数式（`&`・CONCATENATE・CONCAT・TEXTJOIN）は、Excelと同じ文字を返す。
@@ -190,13 +204,14 @@ TEXT関数は、Excelの表示形式の書き方（和暦の `ggge`、曜日の 
 範囲のセルをまとめてつなぐときは、CONCAT か TEXTJOIN を使う（`=TEXTJOIN("、",TRUE,B2:D2)` は空のセルを除いて「、」でつなぐ）。
 細かい規則は [Excelとの互換性](excel-compatibility.md#文字をつなぐ数式) にある。
 
-不正な引数は `#VALUE!` のようにExcelと同じエラーを表示し、循環参照は `#CIRC!` と表示する。
+不正な引数は `#VALUE!` のようにExcelと同じエラーを表示する。
+循環参照はExcelと同じく 0 と表示し、ステータスバーに「循環参照があります（セル …）。計算結果は 0 になります。」と出す。
 ビルドは、数式を次のように調べる。
 
 | 数式 | 例 | ビルドの扱い |
 |---|---|---|
 | HTMLの数式として読めない | 名前（`=A1*税率`）、別のシートの参照（`=Sheet2!A1`）、閉じていないかっこ（`=SUM(A1`） | `--input` は式を示して止まる。編集状態の反映では「注意:」（画面では `#NAME?` か `#VALUE!`、xlsxでは文字列） |
-| HTMLでは計算できず、Excelでは計算されることがある | 表にない関数（`#NAME?`）、シートの `rows`・`cols` の外の参照（`#REF!`）、循環参照（`#CIRC!`） | 関数名や番地と直し方を「注意:」で示す |
+| HTMLでは計算できず、Excelでは計算されることがある | 表にない関数（`#NAME?`）、シートの `rows`・`cols` の外の参照（`#REF!`）、循環参照（0） | 関数名や番地と直し方を「注意:」で示す |
 | エラーのセルを参照しているだけ | 上のセルを参照する `=A1*2` | 「注意:」で示す（参照先を直すと直る） |
 | Excelでも同じエラーになる | `=INDEX(B1:B3,5)`、`=#REF!` | 「注意:」で示す |
 | 表示形式が「@」のセルにある | `numFmt:"@"` の合計 | 「注意:」で示す（画面やExcelで編集すると文字になる） |
@@ -536,13 +551,13 @@ workbook:
   defaultStyle:
     font: Yu Gothic
     size: 11
-  view:
-    zoom: 100
   sheets[1]:
     - id: main
       name: 見積
       rows: 30
       cols: 8
+      view:
+        zoom: 100
       colWidths[5]: 90,220,70,100,110
       rowHeights[4]: 32,24,24,44
       freeze:
@@ -589,7 +604,7 @@ EXCEL_HTML_STATE_END
 ```
 
 これは冒頭の例から作ったHTMLの編集状態で、`cells` はA1・A4・B4・E4だけを示している（実際のテキストには、すべてのセルが入る）。
-`view` も `zoom` だけを示している（実際には、書き出した時点の `selection`・`active`・`scrollTop`・`scrollLeft` も入る）。
+シートの `view` も `zoom` だけを示している（実際には、どのシートにも、書き出した時点の `active`・`selection`・`scrollTop`・`scrollLeft` が入る）。
 `values` などの省略形は、セルごとの形に広がっている。
 
 TOONの読み方は次のとおりである。
@@ -612,7 +627,7 @@ EXCEL_HTML_STATE_V1
 
 `build.py --state` は、どちらの形式も読む。
 差分ではなく、ブック全体の写しである。
-値、型、数式、書式、空セル、結合、寸法、シートの順、表示位置を含む。
+値、型、数式、書式、空セル、結合、寸法、シートの順、開いているシート、シートごとの表示位置と倍率を含む。
 画像を貼った場合は、使われている画像の中身（`assets`）も入るので、数MBになることがある。
 途中で切れたテキストは拒否し、推測で補わない。
 TOONでは、最後の行がないテキストと、`[ ]` の数が合わないテキストを、途中で切れたものとして扱う。

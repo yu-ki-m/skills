@@ -109,7 +109,7 @@ test('計算できない数式は、Excelと同じエラー値を表示する', 
   await x.enter('G6', '=NOSUCH(1)');
   await x.enter('G7', '=B4+1');
   assert.equal(await x.text('G4'), '#DIV/0!');
-  assert.equal(await x.text('G5'), '#CIRC!');
+  assert.equal(await x.text('G5'), '0', '循環参照は、Excelと同じく 0');
   assert.equal(await x.text('G6'), '#NAME?');
   assert.equal(await x.text('G7'), '#VALUE!');
 });
@@ -151,7 +151,7 @@ test('検索・条件つきの集計・日付・TEXT などの関数も、Excel�
   await x.enter('C6', '2');
   assert.deepEqual([await x.text('F4'), await x.text('F5'), await x.text('G7'), await x.text('H5')], ['25000', '121000', '設定作業', '121000']);
   await x.clickCell('G8');
-  assert.equal(await x.formula(), '=jis("ABC")', '数式は打ったとおりに残る');
+  assert.equal(await x.formula(), '=JIS("ABC")', '数式は、Excelと同じく関数名を大文字にして残る');
 });
 
 test('範囲を選んで入力すると、Enter のたびに範囲の中の次のセルへ進む', async t => {
@@ -164,7 +164,7 @@ test('範囲を選んで入力すると、Enter のたびに範囲の中の次�
   assert.equal(await x.text('H4'), '1');
   assert.equal(await x.text('H5'), '2');
   assert.equal(await x.activeCell(), 'H4', '範囲の終わりから先頭に戻る');
-  assert.equal(await x.nameBox(), 'H4:H5');
+  assert.equal(await x.selection(), 'H4:H5');
 });
 
 test('編集中の Alt+Enter はセル内で改行し、確定すると折り返しが有効になって行が高くなる', async t => {

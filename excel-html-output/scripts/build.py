@@ -8,9 +8,10 @@ A book written by hand (--input) may use the shorthand (values, formulas,
 styles), made into cells first. What Excel would not keep is found from the
 book alone: border conflicts, texts too long for Excel and formulas the page
 cannot read stop a book written by hand (unless --keep-user-content, for a
-book taken out of the person's edits); formulas the page shows as #NAME?,
-#REF! or #CIRC! are told with their cause. In anything else (a state, an
-.xlsx file) they are what the person made, and are told.
+book taken out of the person's edits); formulas the page shows as #NAME? or
+#REF!, and circular references (0, as in Excel), are told with their cause.
+In anything else (a state, an .xlsx file) they are what the person made, and
+are told.
 The .xlsx file is written by scripts/xlsx.cjs from the same workbook.
 Never executes input HTML or cell data.
 An existing output file is never overwritten: it is first renamed to

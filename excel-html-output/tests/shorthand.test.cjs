@@ -252,8 +252,8 @@ test('a wrong style value stops with where it is and what is taken: the styles e
   const cases = [
     [{styles: [{range: 'A1', s: {valign: 'center'}}]}, /sheets\[0\]\.styles\[0\]\.s\.valign "center"（top \/ middle \/ bottom）/],
     [{styles: [{range: 'A1:B2', s: {borderBottom: '3px solid'}}]}, /sheets\[0\]\.styles\[0\]\.s\.borderBottom "3px solid"（none か、線と色（例 1px solid #808080）。線は 0\.5px solid \/ 1px solid \/ 2px solid \/ 3px solid \/ 1px dashed \/ 2px dashed \/ 1px dotted \/ 3px double、色は #rrggbb）/],
-    [{styles: [{range: 'A1', s: {size: '16'}}]}, /sheets\[0\]\.styles\[0\]\.s\.size "16"（6〜96 の数）/],
-    [{styles: [{range: 'A1', s: {numFmt: 'yyyy/m/d'}}]}, /sheets\[0\]\.styles\[0\]\.s\.numFmt "yyyy\/m\/d"（General \/ @ \/ 0 \/ 0\.00 \/ #,##0 \/ #,##0\.00 \/ 0% \/ 0\.00% \/ ¥#,##0 \/ yyyy\/mm\/dd）/],
+    [{styles: [{range: 'A1', s: {size: '16'}}]}, /sheets\[0\]\.styles\[0\]\.s\.size "16"（1〜409 の数（Excelのフォントサイズ））/],
+    [{styles: [{range: 'A1', s: {numFmt: 'mm:ss'}}]}, /sheets\[0\]\.styles\[0\]\.s\.numFmt "mm:ss"（General \/ @ \/ 0 \/ 0\.00 \/ #,##0 \/ #,##0\.00 \/ 0% \/ 0\.00% \/ ¥#,##0 \/ yyyy\/mm\/dd \/ 0\.0% \/ .* \/ yyyy\/m\/d \/ .* \/ h:mm:ss AM\/PM \/ \[h\]:mm:ss）/],
     [{cells: {A3: {t: 's', v: 'x', s: {fill: '#ddd'}}}}, /sheets\[0\]\.cells\.A3\.s\.fill "#ddd"（#rrggbb の6桁の色か none）/],
     [{cells: {A3: {t: 's', v: 'x', s: {color: 'black'}}}}, /sheets\[0\]\.cells\.A3\.s\.color "black"（#rrggbb の6桁の色）/],
     [{defaultStyle: {indent: 1.5}}, /sheets\[0\]\.defaultStyle\.indent 1\.5（0〜15 の整数）/],
@@ -264,10 +264,13 @@ test('a wrong style value stops with where it is and what is taken: the styles e
   assert.throws(() => C.validate(w), /defaultStyle\.font "A<B"（フォント名。100文字まで。< > ; \{ \} " \\ を含まない）/);
 });
 
-test('a freeze needs both rows and cols, and a freeze across a merged cell names the merged cell', () => {
-  assert.throws(() => C.validate(C.expand(book({freeze: {rows: 3}}))), /sheets\[0\]\.freeze（rows と cols の両方を、0 から行の数・列の数までの整数で書く。固定しない方は 0）/);
-  assert.throws(() => C.validate(C.expand(book({freeze: {rows: 0, cols: 1}, merges: ['A1:G1']}))), /結合をまたぐ固定は未対応（シート「Sheet1」の結合 A1:G1 が、固定した列（1列）の境目をまたぐ）/);
-  assert.throws(() => C.validate(C.expand(book({freeze: {rows: 1, cols: 0}, merges: ['A1:A2']}))), /結合をまたぐ固定は未対応（シート「Sheet1」の結合 A1:A2 が、固定した行（1行）の境目をまたぐ）/);
+test('a freeze needs both rows and cols, may start lower (topRow / leftCol, as Excel freezes while scrolled), and may cross a merged cell as in Excel', () => {
+  assert.throws(() => C.validate(C.expand(book({freeze: {rows: 3}}))), /sheets\[0\]\.freeze（rows と cols の両方を、0 から行の数・列の数までの整数で書く。固定しない方は 0。/);
+  assert.doesNotThrow(() => C.validate(C.expand(book({freeze: {rows: 0, cols: 1}, merges: ['A1:G1']}))), 'a merged title across the frozen column');
+  assert.doesNotThrow(() => C.validate(C.expand(book({freeze: {rows: 1, cols: 0}, merges: ['A1:A2']}))), 'a merged cell across the frozen row');
+  assert.doesNotThrow(() => C.validate(C.expand(book({freeze: {rows: 5, cols: 2, topRow: 3, leftCol: 1}}))));
+  for (const freeze of [{rows: 3, cols: 0, topRow: 3}, {rows: 0, cols: 0, topRow: 1}, {rows: 2, cols: 2, leftCol: 2}, {rows: 2, cols: 2, topRow: -1}, {rows: 2, cols: 2, topRow: 0.5}])
+    assert.throws(() => C.validate(C.expand(book({freeze}))), /topRow・leftCol は固定した部分の一番上の行・左の列/, JSON.stringify(freeze));
 });
 
 test('a book without its schema, id or revision says which one is missing', () => {
