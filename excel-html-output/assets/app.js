@@ -1024,8 +1024,10 @@
    for(const nm of before.values())next=Math.max(next,num(nm));C.eachDrawing(s,p=>{if(p.name)next=Math.max(next,num(p.name));});
    C.eachDrawing(s,p=>{if(p.name)return;const was=before.get(p.id);if(was!==undefined){if(was!==C.defaultDrawingName(p,now.get(p.id)))p.name=was;}else if(now.get(p.id)<=next)p.name=C.defaultDrawingName(p,++next);});}
  const seenOf=f=>({...f.item,flipH:f.flipH,flipV:f.flipV});
- function placeElement(el,s,f){const fz=freezeOf(s),root=f.root,inR=root.r>=fz.top&&root.r<fz.rows,inC=root.c>=fz.left&&root.c<fz.cols;el.dataset.freeze=(inR?'r':'')+(inC?'c':'');
-   Object.assign(el.style,{left:f.cx-f.w/2+ORIGIN+'px',top:f.cy-f.h/2+HEAD+'px',width:f.w+'px',height:f.h+'px',rotate:Math.round(f.rot*100)/100+'deg',zIndex:inR&&inC?'7':inR||inC?'5':'3'});}
+ // Only what changed is set, so that an object drawn again where it was is not laid out again.
+ function placeElement(el,s,f){const fz=freezeOf(s),root=f.root,inR=root.r>=fz.top&&root.r<fz.rows,inC=root.c>=fz.left&&root.c<fz.cols,fr=(inR?'r':'')+(inC?'c':'');if(el.dataset.freeze!==fr)el.dataset.freeze=fr;
+   setStyles(el,{left:f.cx-f.w/2+ORIGIN+'px',top:f.cy-f.h/2+HEAD+'px',width:f.w+'px',height:f.h+'px',rotate:Math.round(f.rot*100)/100+'deg',zIndex:inR&&inC?'7':inR||inC?'5':'3'});}
+ function setStyles(el,o){for(const k in o)if(el.style[k]!==o[k])el.style[k]=o[k];}
  // The handles of a chosen object, in its box before turning: white circles to size it, the circle above to turn it,
  // yellow ones to adjust its form, and a line's two ends (green when connected).
  function handlesHtml(w,h,{line=null,adjusts=[],picture=false}={}){let html='';const dot=(cls,data,x,y,title)=>{html+='<span class="'+cls+'" '+data+' style="left:'+x+'px;top:'+y+'px" title="'+title+'"></span>';};
@@ -1052,6 +1054,15 @@
      el._handles=handlesHtml(w,h,{line,adjusts:g.handles.map(q=>({x:seen.flipH?w-q.x:q.x,y:seen.flipV?h-q.y:q.y}))});}
    return el;
  }
+ // The elements of the shapes of the sheet drawn last, by id, with what each shows (sig): a shape whose form, look, text
+ // and state (chosen, typed in) are as they were keeps its element, and is only placed again. Making every element again
+ // took a drag over 193 shapes 0.3-0.4 s of script a step (2026-11-28).
+ let drawnShapes={sheet:null,els:new Map()};
+ function shapeSig(s,f,key){const p=f.item,{r,c,x,y,...form}=p,on=chosen.includes(p.id);
+   return JSON.stringify([form,f.w,f.h,f.rot,f.flipH,f.flipV,key,on,!!(shapeTyping&&on),zoomFactor(),S.isLine(p.shape)?'':C.shapeText(book,s,p,renderCache),document.fonts?.status]);}
+ // Makes the children of a layer the given elements in their order, moving and taking away only what differs.
+ function syncChildren(layer,want){const keep=new Set(want);for(const n of [...layer.childNodes])if(!keep.has(n))n.remove();
+   let at=layer.firstChild;for(const el of want){if(el===at)at=at.nextSibling;else layer.insertBefore(el,at);}}
  function textEffects(st){const px=v=>v*4/3,rgba=(h,a)=>'rgba('+[1,3,5].map(i=>parseInt(h.slice(i,i+2),16)).join(',')+','+Math.max(0,Math.min(1,a)).toFixed(2)+')',out=[],sh=st.shadow?S.shadowOf(st.shadow):null;
    if(sh&&!/^inner/.test(shadowName(st.shadow))){const a=sh.angle*Math.PI/180,d=px(sh.distance);out.push((d*Math.cos(a)).toFixed(1)+'px '+(d*Math.sin(a)).toFixed(1)+'px '+px(sh.blur).toFixed(1)+'px '+rgba(sh.color,1-sh.transparency));}
    if(st.glow)out.push('0 0 '+px(st.glow.size).toFixed(1)+'px '+rgba(st.glow.color,1-(st.glow.transparency??0.6)));return out.join(',');}
@@ -1061,14 +1072,16 @@
    if(on)el._handles=handlesHtml(f.w,f.h,{picture:true});return el;}
  // A chosen group is its frame with handles; the group whose objects are chosen shows its frame dashed.
  function groupFrame(s,f,on){const el=document.createElement('div');el.className='group-frame'+(on?' picked':' outer');el.dataset.group=f.item.id;placeElement(el,s,f);if(on)el.innerHTML=handlesHtml(f.w,f.h);return el;}
- function renderPictures(){const s=sheet(),layer=$('pictures'),L=C.drawingLayout(s);layer.replaceChildren();chosen=chosen.filter(id=>L.has(id));
-   let k=0;C.eachDrawing(s,p=>{const f=L.get(p.id),kind=kindOf(p);if(kind==='picture'){if(assets.has(p.asset))layer.append(pictureElement(s,f));}else if(kind==='shape')layer.append(shapeElement(s,f,'k'+(k++)));});
-   const parent=chosen.length?L.get(chosen[0]).parent:null;if(parent)layer.append(groupFrame(s,L.get(parent.id),false));
-   for(const id of chosen){const f=L.get(id);if(kindOf(f.item)==='group')layer.append(groupFrame(s,f,true));}
-   for(const el of [...layer.children])if(el._handles){const fr=document.createElement('div');fr.className='handle-frame';if(el.dataset.shape)fr.dataset.shape=el.dataset.shape;else fr.dataset.picture=el.dataset.picture;
-     fr.dataset.freeze=el.dataset.freeze;Object.assign(fr.style,{left:el.style.left,top:el.style.top,width:el.style.width,height:el.style.height,rotate:el.style.rotate,zIndex:'9'});fr.innerHTML=el._handles;layer.append(fr);}
-   $('selection').style.visibility=chosen.length?'hidden':'';stickPictures();updateShapeTab();if(chosen.length)paintPicked();}
- function stickPictures(){const z=(book.view?.zoom??100)/100,fz=freezeOf(sheet());for(const el of $('pictures').children){const f=el.dataset.freeze;el.style.translate=f?(f.includes('c')?viewport.scrollLeft/z-fz.offX:0)+'px '+(f.includes('r')?viewport.scrollTop/z-fz.offY:0)+'px':'';}placeShapeEditor();}
+ function renderPictures(){const s=sheet(),layer=$('pictures'),L=C.drawingLayout(s),want=[],before=drawnShapes.sheet===s.id?drawnShapes.els:new Map(),kept=new Map();chosen=chosen.filter(id=>L.has(id));
+   let k=0;C.eachDrawing(s,p=>{const f=L.get(p.id),kind=kindOf(p);if(kind==='picture'){if(assets.has(p.asset))want.push(pictureElement(s,f));}
+     else if(kind==='shape'){const key='k'+(k++),sig=shapeSig(s,f,key),old=before.get(p.id);let el;if(old&&old.sig===sig){el=old.el;placeElement(el,s,f);}else el=shapeElement(s,f,key);kept.set(p.id,{sig,el});want.push(el);}});
+   drawnShapes={sheet:s.id,els:kept};
+   const parent=chosen.length?L.get(chosen[0]).parent:null;if(parent)want.push(groupFrame(s,L.get(parent.id),false));
+   for(const id of chosen){const f=L.get(id);if(kindOf(f.item)==='group')want.push(groupFrame(s,f,true));}
+   for(const el of [...want])if(el._handles){const fr=document.createElement('div');fr.className='handle-frame';if(el.dataset.shape)fr.dataset.shape=el.dataset.shape;else fr.dataset.picture=el.dataset.picture;
+     fr.dataset.freeze=el.dataset.freeze;Object.assign(fr.style,{left:el.style.left,top:el.style.top,width:el.style.width,height:el.style.height,rotate:el.style.rotate,zIndex:'9'});fr.innerHTML=el._handles;want.push(fr);}
+   syncChildren(layer,want);$('selection').style.visibility=chosen.length?'hidden':'';stickPictures();updateShapeTab();if(chosen.length)paintPicked();}
+ function stickPictures(){const z=(book.view?.zoom??100)/100,fz=freezeOf(sheet());for(const el of $('pictures').children){const f=el.dataset.freeze,t=f?(f.includes('c')?viewport.scrollLeft/z-fz.offX:0)+'px '+(f.includes('r')?viewport.scrollTop/z-fz.offY:0)+'px':'';if(el.style.translate!==t)el.style.translate=t;}placeShapeEditor();}
  // The src of a picture's <img>. An SVG (kept as its text) is made a data URL once, not each time the pictures are drawn;
  // the data of an asset never changes, since a new picture gets a new asset. An SVG with a bind (core.js boundSvg) shows
  // the values of its cells as they are now, so it is made anew each time: the pictures are drawn again with the sheet.

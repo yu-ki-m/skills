@@ -243,3 +243,32 @@ test('90°回した図形をコピーしてセルに貼ると、見えている�
   assert.notEqual(copy.id, 'r');
   assert.ok(near(seen.l, f10.l, 1.5) && near(seen.t, f10.t, 1.5), `見えている左上が F10 ${JSON.stringify([seen, f10])}`);
 });
+
+// 図形の多いシート：描き直すときは、見た目が前と同じ図形の要素を使い回し、位置だけを直す（193個の図形を置いたシートで、
+// ドラッグの1回ごとにすべての要素を作り直していて、1回に 0.3〜0.4 秒かかっていた）。
+test('図形をドラッグしても、ほかの図形の要素は作り直さない。回した図形だけが描き直され、元に戻すと元の向きと位置に戻る', async t => {
+  const x = await env.open(t, blankBook({sheet: {shapes: [BOX, {id: 'b', shape: 'ellipse', r: 6, c: 4, x: 0, y: 0, w: 80, h: 60},
+    {id: 'c', shape: 'rightArrow', r: 12, c: 1, x: 0, y: 0, w: 100, h: 40}]}}));
+  const mark = () => x.evaluate(() => { for (const el of document.querySelectorAll('#pictures > .shape')) el.dataset.mark = 'kept'; });
+  const kept = () => x.evaluate(() => Object.fromEntries([...document.querySelectorAll('#pictures > .shape')].map(el => [el.dataset.shape, el.dataset.mark === 'kept'])));
+  const turned = id => x.evaluate(id => document.querySelector(`[data-shape="${id}"].shape`).style.rotate, id);
+  await choose(x, 'a');
+  await mark();
+  const a0 = await rect(x, '[data-shape="a"].shape');
+  await x.page.drag({x: a0.l + 20, y: a0.t + 40}, {x: a0.l + 80, y: a0.t + 70}, {steps: 6});
+  const a1 = await rect(x, '[data-shape="a"].shape');
+  assert.ok(a1.l > a0.l + 40 && a1.t > a0.t + 15, `A が動く ${JSON.stringify([a0, a1])}`);
+  assert.deepEqual(await kept(), {a: true, b: true, c: true}, '動かした図形も、ほかの図形も、同じ要素のまま');
+  await choose(x, 'b');
+  await mark();
+  await x.press('Alt+ArrowRight');
+  assert.equal(await turned('b'), '15deg', 'B が 15° 回る');
+  assert.deepEqual(await kept(), {a: true, b: false, c: true}, '回した図形だけを描き直す');
+  await x.press('Control+z');
+  assert.equal(await turned('b'), '0deg', '元に戻すと、B は回す前の向き');
+  await x.press('Control+z');
+  const a2 = await rect(x, '[data-shape="a"].shape');
+  assert.ok(near(a2.l, a0.l) && near(a2.t, a0.t), `もう一度元に戻すと、A は元の位置 ${JSON.stringify([a0, a2])}`);
+  const a = await item(x, 'a'), b = await item(x, 'b');
+  assert.deepEqual([a.r, a.c, a.x, a.y, b.rot], [6, 1, 0, 0, undefined], '保存される表も元どおり');
+});
