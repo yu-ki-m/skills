@@ -272,3 +272,126 @@ test('図形をドラッグしても、ほかの図形の要素は作り直さ�
   const a = await item(x, 'a'), b = await item(x, 'b');
   assert.deepEqual([a.r, a.c, a.x, a.y, b.rot], [6, 1, 0, 0, undefined], '保存される表も元どおり');
 });
+
+test('図形の一覧で選んだ後は、選んでいるセルのフィルハンドルの上から引いても、オートフィルせずに図形を描く', async t => {
+  const x = await env.open(t, blankBook({sheet: {cells: {B2: {t: 'n', v: 1}}}}));
+  await x.clickCell('B2');
+  const h = await at(x, '#fill-handle');
+  await x.click('[data-tab="insert"]');
+  await x.click('#insert-shape');
+  await x.click('#shape-gallery [title="正方形/長方形"]');
+  await x.page.drag({x: h.x, y: h.y}, {x: h.x + 150, y: h.y + 80});
+  const k = (await saved(x)).shapes?.[0];
+  assert.ok(k && near(k.w, 150, 3) && near(k.h, 80, 3), `図形が描かれる ${JSON.stringify(k)}`);
+  assert.deepEqual(Object.keys((await saved(x)).cells), ['B2'], 'セルは増えない');
+});
+
+// デスクトップ版Excel 16.0 の画面を取り込んで確かめた（2026-12-01）：画像は選択の緑の枠とフィルハンドルより手前に
+// 描かれる。編集中のセルの入力欄は画像より手前に出る。
+test('画像と図形は、選んだセルの緑の枠とフィルハンドルより手前に描き、押すと画像が選ばれる。入力欄は画像より手前', async t => {
+  for (const freeze of [undefined, {rows: 2, cols: 1}]) {
+    const x = await env.open(t, blankBook({assets: {p: PNG_1PX}, sheet: {freeze, images: [{id: 'p1', asset: 'p', r: 3, c: 1, x: 0, y: 0, w: 200, h: 110}]}}));
+    await x.select('C5');
+    const under = await x.evaluate(() => {
+      const z = el => Number(getComputedStyle(el).zIndex), handle = document.getElementById('fill-handle').getBoundingClientRect();
+      const hit = document.elementFromPoint(handle.left + handle.width / 2, handle.top + handle.height / 2);
+      return {selection: z(document.getElementById('selection')), picture: z(document.querySelector('[data-picture="p1"]')), hit: !!hit.closest('[data-picture]')};
+    });
+    // 同じ重なりの順位なら、ページで後に置いた画像が手前になる。
+    assert.ok(under.selection <= under.picture && under.hit, JSON.stringify({freeze, under}));
+    await x.type('a');
+    const editor = await x.evaluate(() => { const r = document.getElementById('cell-editor').getBoundingClientRect(); return document.elementFromPoint(r.left + 5, r.top + 5)?.id; });
+    assert.equal(editor, 'cell-editor');
+    await x.press('Escape');
+  }
+});
+
+test('図形が無い所の選択の枠は、固定した行と列のセルより手前に見える', async t => {
+  const x = await env.open(t, blankBook({sheet: {freeze: {rows: 3, cols: 2}}}));
+  for (const a of ['A1', 'D2', 'A6', 'E8']) {
+    await x.clickCell(a);
+    const z = await x.evaluate(a => ({selection: Number(getComputedStyle(document.getElementById('selection')).zIndex), cell: Number(getComputedStyle(document.getElementById('cell-' + a)).zIndex) || 0}), a);
+    assert.ok(z.selection >= z.cell, `${a} ${JSON.stringify(z)}`);
+  }
+});
+
+test('画像の右下を引いて大きさを変えても、左上は元のセルのまま（左の列の幅を変えても画像はついて動く）', async t => {
+  const x = await env.open(t, blankBook({assets: {p: PNG_1PX}, sheet: {images: [{id: 'p1', asset: 'p', r: 1, c: 1, x: 0, y: 0, w: 300, h: 180}]}}));
+  await x.page.click(await at(x, '[data-picture="p1"]'));
+  for (const [dx, dy] of [[-33, -7], [-41, -13], [17, 5]]) {
+    const se = await at(x, '.handle-frame .shape-handle.se');
+    await x.page.drag(se, {x: se.x + dx, y: se.y + dy}, {steps: 5});
+    const p = await item(x, 'p1');
+    assert.deepEqual([p.r, p.c, p.x, p.y], [1, 1, 0, 0], JSON.stringify(p));
+  }
+});
+
+test('画像の右クリックには「テキストの編集」を出さず、画像のダブルクリックで「図の形式」タブを開く', async t => {
+  const x = await env.open(t, blankBook({assets: {p: PNG_1PX}, sheet: {images: [{id: 'p1', asset: 'p', r: 3, c: 1, x: 0, y: 0, w: 120, h: 60}], shapes: [BOX]}}));
+  const menu = () => x.evaluate(() => [...document.querySelectorAll('#popup-menu button')].filter(b => b.getClientRects().length).map(b => b.querySelector('.label')?.textContent));
+  await x.page.click(await at(x, '[data-picture="p1"]'), {button: 'right'});
+  assert.ok(!(await menu()).includes('テキストの編集'), JSON.stringify(await menu()));
+  await x.press('Escape');
+  await choose(x, 'a', {button: 'right'});
+  assert.ok((await menu()).includes('テキストの編集'), '図形には出す');
+  await x.press('Escape');
+  await x.clickCell('H2');
+  await x.page.dblclick(await at(x, '[data-picture="p1"]'));
+  assert.equal(await x.evaluate(() => document.getElementById('ribbon-shape').hidden), false);
+});
+
+// デスクトップ版Excel 16.0 で、テキスト ボックスをクリックで置いて測った（2026-12-01）：塗りも枠線もなく、
+// 折り返さず、文字に合わせて幅と高さが広がる。ドラッグで描いたものは白地に灰色の枠で、大きさは変わらない。
+test('クリックで置いたテキスト ボックスは、塗りと枠線がなく、打った文字に合わせて広がる。ドラッグで描いたものは大きさが変わらない', async t => {
+  const x = await env.open(t, blankBook({sheet: {}}));
+  const textbox = async (from, to) => {
+    await x.click('[data-tab="insert"]');
+    await x.click('[data-action="textbox"]');
+    if (to) await x.page.drag(from, to); else await x.page.click(from);
+  };
+  const last = async () => (await saved(x)).shapes.at(-1);
+  await textbox(await at(x, '#cell-B3'));
+  const empty = await rect(x, '#pictures > .shape');
+  assert.ok(empty.w < 40 && empty.h < 45, `空のうちは小さい ${JSON.stringify(empty)}`);
+  await x.type('短い');
+  const short = await rect(x, '#pictures > .shape');
+  await x.type('文章を打ち続けると、折り返さずに右へ広がる');
+  const long = await rect(x, '#pictures > .shape');
+  assert.ok(long.w > short.w + 150 && near(long.h, short.h, 2) && near(long.l, short.l) && near(long.t, short.t), JSON.stringify({short, long}));
+  await x.press('Enter');
+  await x.type('二行目');
+  const two = await rect(x, '#pictures > .shape');
+  assert.ok(two.h > long.h + 15 && near(two.w, long.w, 2), JSON.stringify({long, two}));
+  await x.press('Escape');
+  await x.press('Escape');
+  let k = await last();
+  assert.deepEqual([k.s.fill, k.s.line, k.r, k.c], ['none', 'none', 2, 1]);
+  assert.ok(near(k.w, two.w) && near(k.h, two.h), `閉じた後も同じ大きさ ${JSON.stringify([k, two])}`);
+  const lines = await x.evaluate(() => { const span = document.querySelector('#pictures .shape-text span'); const range = document.createRange(); range.selectNodeContents(span); return new Set([...range.getClientRects()].map(r => Math.round(r.top))).size; });
+  assert.equal(lines, 2, '改行した所だけで行が変わる');
+  await x.page.click(await at(x, '#pictures > .shape .shape-hit path'));
+  await x.press('F2');
+  await x.type('長く'.repeat(20));
+  await x.press('Escape');
+  assert.ok((await last()).w > k.w + 100, '打ち直しても広がる');
+  await x.press('Control+z');
+  assert.deepEqual([(await last()).w, (await last()).text], [k.w, k.text], '元に戻すと文字も大きさも戻る');
+  await x.press('Escape');
+  await textbox(await at(x, '#cell-B10'), await at(x, '#cell-D12'));
+  const drawn = await rect(x, '#pictures > .shape:nth-of-type(2)');
+  await x.type('ドラッグで描いた箱の中の長い文章は、箱の幅で折り返して、箱の大きさは変わらない');
+  await x.press('Escape');
+  k = await last();
+  assert.ok(near(k.w, drawn.w) && near(k.h, drawn.h), JSON.stringify([k, drawn]));
+  assert.equal(k.s?.fill, undefined);
+});
+
+test('図形を選んだままシートを切り替えると、ステータスバーは「準備完了」に戻る', async t => {
+  const book = blankBook({sheet: {shapes: [BOX]}});
+  book.sheets.push({id: 's2', name: 'Sheet2', rows: 30, cols: 12, cells: {}, merges: [], rowHeights: [], colWidths: []});
+  const x = await env.open(t, book);
+  await choose(x, 'a');
+  assert.match(await x.status(), /選択しました/);
+  await x.click('#sheet-tabs [data-sheet="s2"]');
+  assert.equal(await x.status(), '準備完了');
+});

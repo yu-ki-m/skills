@@ -304,6 +304,14 @@ const rels = list => HEAD + `<Relationships xmlns="${PACKAGE_REL}">` + list.map(
   `<Relationship Id="${id}" Type="${type}" Target="${attr(target)}"${external ? ' TargetMode="External"' : ''}/>`).join('') + '</Relationships>';
 
 /** The worksheet part of sheet s (the index-th sheet), and the parts it refers to. */
+// Whether the cell at (r, c) makes a row without a height higher than the default: letters larger than 11pt, or
+// wrapped text. Excel fits no row to a merged cell over several rows, nor to wrapped text in a merged cell.
+function needsHeight(w, s, r, c) {
+  const cell = s.cells[C.addr(r, c)], m = C.mergeAt(s, r, c);
+  if (!cell || m && m.r1 !== m.r2) return false;
+  const st = C.style(w, s, cell);
+  return st.size > C.DEFAULT.size && (cell.t === 'f' || cell.v !== '') || !m && st.wrap && (cell.t === 'f' || cell.v !== '');
+}
 function sheetParts(w, s, index, ctx) {
   // Each sheet has its own view (zoom and selection) as in Excel; an older book has one, of the sheet that opens first,
   // and one zoom for every sheet (core.js sheetView).
@@ -326,7 +334,9 @@ function sheetParts(w, s, index, ctx) {
     // 11pt), and ignores a height that is not marked as set (desktop Excel 16.0), so the page's 22px would be lost.
     const h = s.rowHeights[r];
     if (h == null && !cells) continue;
-    rows.push(`<row r="${r + 1}" ht="${num((h ?? DEFAULT_ROW_PX) * 0.75)}" customHeight="1"` + (cells ? `>${cells}</row>` : '/>'));
+    // Except a row without a height whose letters need more than the default: Excel is left to fit it, as the page does.
+    const fits = h == null && [...(used.get(r) || [])].some(c => needsHeight(w, s, r, c));
+    rows.push(`<row r="${r + 1}"` + (fits ? '' : ` ht="${num((h ?? DEFAULT_ROW_PX) * 0.75)}" customHeight="1"`) + (cells ? `>${cells}</row>` : '/>'));
   }
   // Columns: one <col> for each run of columns with the same width. A column without a width is the page's 96px.
   const cols = [];

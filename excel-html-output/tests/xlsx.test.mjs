@@ -225,6 +225,14 @@ test('列幅と行の高さは、指定のない列・行も含めて、HTMLと�
   assert.deepEqual({height: s.defaultRowHeight, custom: s.customDefaultHeight}, {height: 16.5, custom: true}, '書かない行の高さも、HTMLの既定の22px');
 });
 
+test('高さのない行に大きい文字か折り返した文章があれば、高さを書かず、Excelが中の文字に合わせて広げるようにする', () => {
+  const x = read(blankBook({sheet: {rows: 5, cols: 3, rowHeights: [null, null, null, 24], cells: {A1: {t: 's', v: '題名', s: {size: 20}},
+    A2: {t: 's', v: '折り返す文章', s: {wrap: true}}, A3: {t: 's', v: 'ふつう'}, A4: {t: 's', v: '手で決めた行', s: {size: 20}}}}}));
+  const s = x.sheets[0];
+  assert.deepEqual([1, 2].map(r => s.rows[r]), [{ht: undefined, customHeight: false}, {ht: undefined, customHeight: false}]);
+  assert.deepEqual([3, 4].map(r => s.rows[r]), [{ht: 16.5, customHeight: true}, {ht: 18, customHeight: true}]);
+});
+
 test('枠の固定・枠線の表示・倍率・最初に開くシート・選択している範囲を書く', () => {
   const book = blankBook({activeSheet: 's3', view: {zoom: 120, active: [3, 2], selection: {r1: 3, c1: 2, r2: 4, c2: 3}}});
   const base = book.sheets[0];

@@ -244,3 +244,74 @@ test('範囲の端の行を削除すると、Excelと同じく範囲が縮み、
   assert.deepEqual([cells.B1.f, cells.C1.f], ['=SUM(A2:A2)', '=SUM(#REF!)'], '測った値: =SUM(A2:A5) は5行目の削除で =SUM(A2:A4)、さらに2〜3行目の削除で =SUM(A2:A2)');
   assert.equal(await x.text('B1'), '3');
 });
+
+// デスクトップ版Excel 16.0 で、画面のセルに同じ文字を打って測った（2026-11-30）。COM の Formula は文字のまま
+// 入れるので、画面の入力とは違う。+C4*2 は =+C4*2、-C4 は =-C4、+1+2 は =1+2、－１ は -1 になる。
+// Excelが #NAME? にする「- item」のような文字は、このHTMLでは文字のまま入れる。
+test('+ や - で始めた式は、Excelの画面の入力と同じく数式になる。数でも式でもない文字は文字のまま', async t => {
+  const x = await env.open(t, table);
+  const typed = ['+B2*2', '-C2', '+1+2', '＋Ｂ２', '-sum(b2:c2)', '- item', '-abc', '+81-090-1234', '-5', '--'];
+  for (const [i, text] of typed.entries()) await x.enter('H' + (i + 1), text);
+  const cells = await x.cells();
+  assert.deepEqual(typed.map((_, i) => cells['H' + (i + 1)].f ?? cells['H' + (i + 1)].v),
+    ['=+B2*2', '=-C2', '=1+2', '=+B2', '=-SUM(B2:C2)', '- item', '-abc', '+81-090-1234', -5, '--']);
+  assert.equal(await x.text('H1'), '20');
+});
+
+test('全角の ＝ や + の後も、Excelと同じく矢印とクリックでセルを指せる', async t => {
+  const x = await env.open(t, table);
+  await x.clickCell('H2');
+  await x.type('＝');
+  await x.clickCell('B2');
+  await x.type('＋');
+  await x.clickCell('C2');
+  assert.equal(await x.formula(), '＝B2＋C2');
+  await x.press('Enter');
+  await x.clickCell('H3');
+  await x.type('+');
+  await x.press('ArrowLeft');
+  await x.press('Enter');
+  const cells = await x.cells();
+  assert.deepEqual([cells.H2.f, cells.H3.f], ['=B2+C2', '=+G3']);
+});
+
+test('数式の途中で列見出し・行見出しをクリックやドラッグすると、その列・行の範囲が入る', async t => {
+  const x = await env.open(t, table);
+  await x.clickCell('H2');
+  await x.type('=SUM(');
+  await x.click('#grid th[data-col="1"]');
+  assert.equal(await x.formula(), '=SUM(B1:B40', '列Bの全体');
+  await x.click('#grid th[data-col="2"]');
+  assert.equal(await x.formula(), '=SUM(C1:C40', '指し直すと置き換わる');
+  await x.press('Enter');
+  await x.clickCell('H8');
+  await x.type('=SUM(');
+  const from = await x.point('#grid th[data-row="2"]'), to = await x.point('#grid th[data-row="3"]');
+  await x.page.drag({x: from.x - 5, y: from.y}, {x: to.x - 5, y: to.y});
+  assert.equal(await x.formula(), '=SUM(A3:T4', '行3〜4の全体');
+  await x.press('Enter');
+  const cells = await x.cells();
+  assert.deepEqual([cells.H2.f, cells.H8.f], ['=SUM(C1:C40)', '=SUM(A3:T4)']);
+  assert.equal(await x.dialog(), null);
+});
+
+test('入力モードの Home・PageDown・End は、Excelと同じく確定してから移る', async t => {
+  const x = await env.open(t, table);
+  await x.clickCell('H12');
+  await x.type('abc');
+  await x.press('Home');
+  assert.equal(await x.editing(), false);
+  assert.equal(await x.nameBox(), 'A12');
+  await x.clickCell('H13');
+  await x.type('de');
+  await x.press('PageDown');
+  assert.equal(await x.editing(), false);
+  assert.notEqual(await x.nameBox(), 'H13');
+  await x.clickCell('H14');
+  await x.type('fg');
+  await x.press('End');
+  assert.equal(await x.editing(), false, 'End でも確定する');
+  assert.equal(await x.nameBox(), 'H14');
+  const cells = await x.cells();
+  assert.deepEqual([cells.H12.v, cells.H13.v, cells.H14.v], ['abc', 'de', 'fg']);
+});

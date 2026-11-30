@@ -92,3 +92,14 @@ test('拡大した表でも、上や左へ移ったセルは見出しに隠れ�
   await press(x, 'ArrowLeft', 28);
   assert.equal(await hidden(x), null, '←で戻ったとき');
 });
+
+test('画面外へスクロールしてから打ち始めても、編集欄は文字の高さのままで、中にスクロールバーを出さない', async t => {
+  const x = await env.open(t, blankBook({sheet: {rows: 60, cols: 8, rowHeights: [22], cells: {A1: {t: 's', v: '題名', s: {size: 20}}}}}));
+  await x.clickCell('A1');
+  await x.evaluate(() => { document.getElementById('viewport').scrollTop = 600; });
+  await x.frames();
+  await x.type('x');
+  await x.frames();
+  const box = await x.evaluate(() => { const e = document.getElementById('cell-editor'); return {content: e.scrollHeight, shown: e.clientHeight}; });
+  assert.ok(box.content <= box.shown, JSON.stringify(box));
+});

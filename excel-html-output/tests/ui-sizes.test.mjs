@@ -113,3 +113,65 @@ test('列幅・行高・フォントサイズの欄に範囲外の値を入れ�
   const s = await sheet(x);
   assert.deepEqual([s.colWidths[1] ?? null, s.rowHeights[1] ?? null], [null, null], '大きさは変わらない');
 });
+
+// デスクトップ版Excel 16.0 で測った（2026-11-30）：高さを手で決めていない行は、文字の大きさを 24pt にすると
+// 18 → 39pt に広がり、11pt に戻すと 18pt に戻る。折り返しを有効にすると広がり、無効にすると戻る。結合セルや
+// 空のセルの大きい文字でも広がる。手で高さを決めた行は変わらない。
+test('高さを決めていない行は、Excelと同じく文字の大きさと折り返しに合わせて広がり、戻すと元の高さになる', async t => {
+  const long = {t: 's', v: '非常に長いテキストを入力して列幅を超える文章です'};
+  const x = await env.open(t, blankBook({sheet: {rows: 10, cols: 6, cells: {A2: {t: 's', v: '大'}, A4: long, A6: {t: 's', v: '手で決めた高さ'}},
+    rowHeights: [null, null, null, null, null, 40]}}));
+  const height = async a => (await x.cell(a)).rect.height;
+  await x.clickCell('A2');
+  await x.setControl('font-size', '24');
+  await x.frames();
+  const big = await height('A2');
+  assert.ok(big >= 38, `24pt の行は広がる（${big}px）`);
+  await x.setControl('font-size', '11');
+  await x.frames();
+  assert.equal(await height('A2'), 22, '11pt に戻すと元の高さ');
+  await x.clickCell('A4');
+  await x.click('[data-style="wrap"]');
+  await x.frames();
+  assert.ok(await height('A4') >= 60, '折り返すと広がる');
+  await x.click('[data-style="wrap"]');
+  await x.frames();
+  assert.equal(await height('A4'), 22, '折り返しをやめると戻る');
+  await x.clickCell('A6');
+  await x.setControl('font-size', '24');
+  await x.frames();
+  assert.equal(await height('A6'), 40, '手で決めた高さは変えない');
+  for (let i = 0; i < 5; i++) await x.press('Control+z');
+  assert.equal(await height('A2'), 22);
+  assert.deepEqual((await sheet(x)).rowHeights.filter(h => h != null), [40], '元に戻すと、高さの指定も元どおり');
+});
+
+test('折り返すセルに入力したときと、その列の幅を変えたときも、行の高さが文章に合わせて変わる', async t => {
+  const x = await env.open(t, blankBook({sheet: {rows: 6, cols: 5, cells: {B2: {t: 's', v: '', s: {wrap: true}}}}}));
+  const height = async () => (await x.cell('B2')).rect.height;
+  await x.enter('B2', '非常に長いテキストを入力して列幅を超える文章です');
+  const typed = await height();
+  assert.ok(typed >= 60, `入力すると広がる（${typed}px）`);
+  const col = await grip(x, '[data-resize-col="1"]');
+  await x.page.drag(col, {x: col.x + 300, y: col.y}, {steps: 4});
+  await x.frames();
+  assert.equal(await height(), 22, '列を広げて1行に収まると、元の高さ');
+  await x.press('Control+z');
+  assert.equal(await height(), typed, '元に戻すと、列幅も高さも戻る');
+  await x.clickCell('B2');
+  await x.press('Delete');
+  await x.frames();
+  assert.equal(await height(), 22, '値を消すと元の高さ');
+});
+
+test('開いたとき、高さを決めていない行の大きい文字と折り返した文章は、欠けない高さで表示する', async t => {
+  const x = await env.open(t, blankBook({sheet: {rows: 6, cols: 4, merges: [{r1: 0, c1: 0, r2: 0, c2: 3}], cells: {
+    A1: {t: 's', v: '題名', s: {size: 20, bold: true}}, A2: {t: 's', v: '改行の\nある文章\nです', s: {wrap: true}},
+    A3: {t: 's', v: 'ふつう'}, A4: {t: 's', v: '手で決めた行', s: {size: 20}}}, rowHeights: [null, null, null, 24]}}));
+  const heights = [];
+  for (const a of ['A1', 'A2', 'A3', 'A4']) heights.push((await x.cell(a)).rect.height);
+  assert.ok(heights[0] >= 34, `題名の行 ${heights}`);
+  assert.ok(heights[1] >= 55, `折り返した行 ${heights}`);
+  assert.deepEqual(heights.slice(2), [22, 24]);
+  assert.equal(await x.textOf('#dirty-state'), '書き出し済み / 元の状態', '開いただけでは編集ありにしない');
+});

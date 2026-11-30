@@ -293,3 +293,49 @@ test('Ctrl+A は1回目でアクティブセルを囲む表（空の行と列で
   await x.press('Control+a');
   assert.equal(await x.selection(), 'A1:J30', '周りが空のセルでは、1回目でシート全体');
 });
+
+// デスクトップ版Excel 16.0 で、キーを送って測った（2026-11-30）：A1:F1 の結合へ B2 から ↑ で入って ↓ を押すと
+// B2、A7 から → で B6:C8 の結合へ入ってもう一度 → を押すと D7、C9 から ↑ で入って ↑ を押すと C5。
+test('結合セルを矢印で通り抜けると、Excelと同じく入ってきた行・列のまま進む', async t => {
+  const x = await env.open(t, blankBook({sheet: {rows: 20, cols: 8, merges: [{r1: 0, c1: 0, r2: 0, c2: 5}, {r1: 5, c1: 1, r2: 7, c2: 2}]}}));
+  const walk = async (from, keys) => {
+    await x.clickCell(from);
+    const seen = [];
+    for (const key of keys) { await x.press(key); seen.push(await x.nameBox()); }
+    return seen;
+  };
+  assert.deepEqual(await walk('B3', ['ArrowUp', 'ArrowUp', 'ArrowDown', 'ArrowDown']), ['B2', 'A1', 'B2', 'B3']);
+  assert.deepEqual(await walk('A7', ['ArrowRight', 'ArrowRight']), ['B6', 'D7']);
+  assert.deepEqual(await walk('C9', ['ArrowUp', 'ArrowUp']), ['B6', 'C5']);
+  assert.deepEqual(await walk('A6', ['Tab', 'Tab']), ['B6', 'D6']);
+});
+
+test('名前ボックスに「シート名!番地」を入れると、そのシートへ移ってそのセルを選ぶ', async t => {
+  const book = blankBook();
+  book.sheets.push({id: 's2', name: '集計 表', rows: 30, cols: 12, cells: {}, merges: [], rowHeights: [], colWidths: []});
+  const x = await env.open(t, book);
+  await x.select("'集計 表'!B2:C3");
+  assert.equal(await x.dialog(), null);
+  assert.equal(await x.nameBox(), 'B2');
+  assert.equal(await x.selection(), 'B2:C3');
+  assert.equal((await x.state()).book.activeSheet, 's2');
+  await x.select('sheet1!D4');
+  assert.equal(await x.nameBox(), 'D4');
+  assert.equal((await x.state()).book.activeSheet, 'main');
+});
+
+test('ステータスバーの知らせは、コピーを Esc でやめたときと、ほかのセルを選んだときに「準備完了」へ戻る', async t => {
+  const x = await env.open(t, blankBook({sheet: {cells: {A1: {t: 's', v: 'a'}}}}));
+  await x.clickCell('A1');
+  await x.copy();
+  await x.clickCell('B2');
+  assert.match(await x.status(), /コピーしました/, 'コピー中は、ほかのセルを選んでも案内を残す');
+  await x.press('Escape');
+  assert.equal(await x.status(), '準備完了');
+  await x.type('z');
+  await x.press('Enter');
+  await x.press('Control+z');
+  assert.match(await x.status(), /元に戻しました/);
+  await x.clickCell('C3');
+  assert.equal(await x.status(), '準備完了');
+});

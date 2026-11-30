@@ -52,6 +52,26 @@ def height_px(sheet, r):
     return heights[r] if r < len(heights) and heights[r] is not None else 22
 
 
+def fitted_rows(workbook, sheet):
+    """The rows (0-based) without a height whose letters need more than the default, as scripts/xlsx.cjs finds them."""
+    heights = sheet.get('rowHeights') or []
+    base = {**(workbook.get('defaultStyle') or {}), **(sheet.get('defaultStyle') or {})}
+    rows = set()
+    for address, cell in (sheet.get('cells') or {}).items():
+        letters, number = re.fullmatch(r'([A-Z]+)(\d+)', address).groups()
+        r, c = int(number) - 1, 0
+        for letter in letters:
+            c = c * 26 + ord(letter) - 64
+        merge = next((m for m in sheet.get('merges') or [] if m['r1'] <= r <= m['r2'] and m['c1'] <= c - 1 <= m['c2']), None)
+        if (r < len(heights) and heights[r] is not None) or (merge and merge['r1'] != merge['r2']):
+            continue
+        style = {**base, **(cell.get('s') or {})}
+        shown = cell.get('t') == 'f' or cell.get('v') != ''
+        if shown and (style.get('size', 11) > 11 or not merge and style.get('wrap')):
+            rows.add(r)
+    return rows
+
+
 def anchor(sheet, picture):
     """The cell (0-based) and offset in px where the picture's top-left corner lies, as scripts/xlsx.cjs places it."""
     r, c, x, y = picture['r'], picture['c'], picture['x'], picture['y']
@@ -112,10 +132,13 @@ def check_sheet(workbook, sheet, info, source_notes=None, drawings=None):
         if abs(got - want) > SIZE_TOLERANCE:
             letter = paste.col_name(c + 1)
             differ(f'列 {letter} の幅（pt）', want, got, col_reason.get(letter) or reasons.get('colWidthAll'))
+    # A written file leaves such rows to Excel to fit (scripts/xlsx.cjs needsHeight); the page fits them on screen.
+    fitted = set() if source_notes is not None else fitted_rows(workbook, sheet)
     for r, got in enumerate(heights):
         want = height_px(sheet, r) * 0.75
         if abs(got - want) > SIZE_TOLERANCE:
-            differ(f'{r + 1} 行目の高さ（pt）', want, got, row_reason.get(r + 1) or reasons.get('rowHeightAll'))
+            fit = 'Excelが中の文字に合わせて決める高さ' if r in fitted else None
+            differ(f'{r + 1} 行目の高さ（pt）', want, got, row_reason.get(r + 1) or reasons.get('rowHeightAll') or fit)
     freeze = sheet.get('freeze') or {}
     rows, cols = freeze.get('rows', 0), freeze.get('cols', 0)
     # Excel's SplitRow / SplitColumn count the frozen rows and columns, which start at topRow / leftCol when the panes

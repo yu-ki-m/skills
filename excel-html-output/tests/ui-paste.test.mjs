@@ -125,3 +125,12 @@ test('Markdown の表は、Markdown として別の意味になる文字をエ�
   assert.match(lines[2], /^\| a\\\|b\\\\\\\|c +\| \\\*強調\\\* \\_x\\_ \\`code\\` \\<b\\>tag\\<\/b\\> \\~\\~消\\~\\~ \\\[l\\\]\(u\) \\&amp; \|$/);
   assert.match(lines[3], /^\| 1行目<br>2行目 +\| \[サイト\]\(https:\/\/example\.com\/a%20b\) +\|$/, '改行は <br>、リンクはそのまま');
 });
+
+test('表も文字も画像もないクリップボード（ファイルのコピーなど）を貼り付けても、選んだセルは消えない', async t => {
+  const x = await env.open(t, blankBook({sheet: {cells: {A1: {t: 's', v: '残る'}}}}));
+  await x.clickCell('A1');
+  await x.paste({});
+  await x.pasteFile({name: 'a.pdf', type: 'application/pdf', content: 'x'});
+  assert.equal(await x.text('A1'), '残る');
+  assert.match(await x.status(), /貼り付けられる内容がありません/);
+});

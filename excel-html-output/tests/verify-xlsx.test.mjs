@@ -55,6 +55,15 @@ test('元のxlsxとの照合でも、理由のない差・修復・シートの�
   assert.deepEqual(items(rows.expected).slice(-1), [['2 行目の高さ（pt）', '標準のフォントに合う行の高さは近い値']], '行ごとの理由がない行は、ブック全体の行の高さの理由');
 });
 
+test('高さのない行の大きい文字や折り返した文章の行は、Excelが文字に合わせて決めた高さを、仕様どおりの差にする', () => {
+  const book = blankBook({sheet: {name: 'S', rows: 3, cols: 1, cells: {A1: {t: 's', v: '題名', s: {size: 20}}, A2: {t: 's', v: '折り返し', s: {wrap: true}}}}});
+  const info = {repairs: [], sheetNames: ['S'], activeSheet: 'S', colWidths: [72], rowHeights: [33, 54, 20], freeze: false, gridlines: true, zoom: 100,
+    page: {paperSize: 9, orientation: 1, zoom: false, fitWide: 1, fitTall: false}, objects: []};
+  const {problems, expected} = checkSheet(book, info);
+  assert.deepEqual(items(problems), ['3 行目の高さ（pt）']);
+  assert.deepEqual(items(expected).map(d => d[0]), ['1 行目の高さ（pt）', '2 行目の高さ（pt）']);
+});
+
 test('セルの差は、読み込みが置き換えたと伝えた項目なら仕様どおりの差にし、日本語の文字に英語のフォントを付けたセルでExcelがフォント名を答えないことは差にしない', () => {
   // Excelの中で、日本語の文字のセルにArialを付けると、日本語の文字は別のフォントで描かれ、フォント名は答えない（None）。
   const book = blankBook({sheet: {cells: {A1: {t: 's', v: '文字', s: {font: 'Arial'}}, A2: {t: 's', v: '文字', s: {font: 'Arial'}}, B1: {t: 'n', v: 1}}}});
